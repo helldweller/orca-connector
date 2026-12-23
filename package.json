@@ -1,0 +1,30 @@
+{
+  "name": "orca-connector",
+  "version": "0.1.0",
+  "description": "Unofficial self-hosted connector server for Orca",
+  "private": true,
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24"
+  },
+  "bin": {
+    "orca-connector": "dist/src/cli/main.js"
+  },
+  "files": [
+    "dist/src",
+    "src/contract/LICENSE"
+  ],
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "tsc && node --test \"dist/test/*.test.js\""
+  },
+  "dependencies": {
+    "zod": "~4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^24.19.5",
+    "typescript": "~7.1.2"
+  }
+}

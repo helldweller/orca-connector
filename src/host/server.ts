@@ -1,0 +1,356 @@
+// The connector routes an Orca computer calls. Its client retries whatever it can't read and never gives
+// up, so each answer's exact shape matters: 204 with no body for acks and events, and a bare 404 (no
+// JSON) for a feature this server doesn't have.
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import { setTimeout as sleep } from 'node:timers/promises'
+import { z } from 'zod'
+import { CONNECTOR_LIMITS } from '../contract/connector-limits.js'
+import { ConnectorAcksRequestSchema } from '../contract/delivery-messages.js'
+import { ConnectorReplyRequestSchema } from '../contract/event-messages.js'
+import { ConnectorBotSchema } from '../contract/hello-messages.js'
+import { ConnectorBotSlackAppRequestSchema } from '../contract/slack-bot-messages.js'
+import { SequenceSchema } from '../contract/wire-scalars.js'
+import { TEST_TEAM_ID, testAppId, testBotUserId, type Bot, type Store } from '../store/store.js'
+import { readEvents } from './events.js'
+
+// What this server takes beyond the base contract. Orca sends or offers nothing that isn't listed.
+//   threads.owner   a chat deleted in Orca frees its conversation, and the next message starts a new one
+//   answers.long    answers up to 32 KB
+//   replies.outbox  answers come as reply events, tied to the messages they answer
+const FEATURES = ['threads.owner', 'answers.long', 'replies.outbox']
+
+const Hello = z.object({
+  v: z.literal(1),
+  orcaVersion: z.string().max(64),
+  bots: z.array(z.unknown()).max(CONNECTOR_LIMITS.maxHelloBots).optional()
+})
+const HelloBot = ConnectorBotSchema.pick({ id: true, agent: true, members: true })
+const Poll = z.object({ v: z.literal(1), helloRev: SequenceSchema })
+const Acks = Poll.extend({ acks: z.array(z.unknown()) })
+const Ack = ConnectorAcksRequestSchema.shape.acks.element
+const Events = z.object({
+  v: z.union([z.literal(1), z.literal(2)]),
+  helloRev: SequenceSchema,
+  seq: SequenceSchema,
+  events: z.array(z.unknown())
+})
+const Action = z.object({ v: z.literal(1), verb: z.string() })
+
+export type Log = (event: string, facts: Record<string, string | number | undefined>) => void
+
+export type ConnectorServerOptions = {
+  store: Store
+  log: Log
+  /** Where a browser reaches this server; Orca opens a page there to finish Connect Slack. */
+  publicUrl: () => string
+  holdMs?: number
+  tickMs?: number
+  now?: () => number
+}
+
+type Answer = { status: number; body?: unknown }
+const NO_CONTENT: Answer = { status: 204 }
+const NO_SUCH_ROUTE: Answer = { status: 404 }
+const refusal = (status: number, error: string): Answer => ({ status, body: { error } })
+const INVALID = refusal(400, 'invalid_request')
+const HELLO_REQUIRED = refusal(409, 'hello_required')
+
+const CONNECTED_PAGE = `<!doctype html><meta charset="utf-8"><title>Connected</title>
+<p>This bot is connected to your connector server. You can close this page and go back to Orca.</p>`
+
+export function createConnectorServer(options: ConnectorServerOptions): {
+  server: Server
+  /** Answers held polls and stops taking requests. */
+  stop: () => Promise<void>
+} {
+  const { store, log, publicUrl, now = Date.now, tickMs = 250 } = options
+  const holdMs = options.holdMs ?? CONNECTOR_LIMITS.initialPollHoldMs
+  let stopping = false
+
+  const hello = (computer: number, body: unknown): Answer => {
+    const said = Hello.safeParse(body)
+    if (!said.success) {
+      return INVALID
+    }
+    const { bots, orcaVersion } = said.data
+    // An unreadable bot counts as not listed, so no one can wake it.
+    const read = bots?.flatMap((bot) => HelloBot.safeParse(bot).data ?? [])
+    const helloRev = store.hello(computer, read)
+    log('hello', { computer, helloRev, orcaVersion, bots: read?.length })
+    return { status: 200, body: { helloRev, features: FEATURES } }
+  }
+
+  // ponytail: each held poll asks the database every 250 ms, which also sees messages the CLI queued,
+  // ended leases and new hellos. Wake polls directly if this ever serves hundreds of computers.
+  const poll = async (computer: number, body: unknown, response: ServerResponse): Promise<Answer> => {
+    const asked = Poll.safeParse(body)
+    if (!asked.success) {
+      return INVALID
+    }
+    const answer = (more: object): Answer => ({
+      status: 200,
+      body: { v: 1, serverNow: now(), holdMs, deliveries: [], ...more }
+    })
+    const until = performance.now() + holdMs
+    // A computer that hung up must not be handed work.
+    while (!response.destroyed) {
+      const work = store.poll(computer, asked.data.helloRev, now())
+      if (!work) {
+        return HELLO_REQUIRED
+      }
+      const { unsettled, deliveries } = work
+      if (unsettled.length || deliveries.length) {
+        for (const { deliveryId, kind } of deliveries) {
+          log('delivery', { computer, deliveryId, kind })
+        }
+        return answer({
+          deliveries,
+          unsettled: unsettled.map(([deliveryId, externalId]) => ({
+            deliveryId,
+            conversation: { source: 'slack', externalId }
+          }))
+        })
+      }
+      if (stopping) {
+        return answer({ control: { reconnect: true } })
+      }
+      if (performance.now() >= until) {
+        break
+      }
+      await sleep(tickMs)
+    }
+    return answer({})
+  }
+
+  const acks = (computer: number, body: unknown): Answer => {
+    const sent = Acks.safeParse(body)
+    if (!sent.success) {
+      return INVALID
+    }
+    const read = sent.data.acks.flatMap((ack) => Ack.safeParse(ack).data ?? [])
+    if (!store.acks(computer, sent.data.helloRev, read)) {
+      return HELLO_REQUIRED
+    }
+    for (const ack of read) {
+      const outcome = ack.step === 'done' ? ack.result.outcome : undefined
+      log('ack', { computer, deliveryId: ack.deliveryId, step: ack.step, outcome })
+    }
+    return NO_CONTENT
+  }
+
+  const events = (computer: number, body: unknown): Answer => {
+    const sent = Events.safeParse(body)
+    if (!sent.success) {
+      return INVALID
+    }
+    const { helloRev, seq } = sent.data
+    const read = readEvents(sent.data.events)
+    if (!store.events(computer, helloRev, seq, read.events)) {
+      return HELLO_REQUIRED
+    }
+    const kinds = read.events.map((event) => event.kind).join(',')
+    log('events', { computer, seq, kinds, dropped: read.dropped })
+    return NO_CONTENT
+  }
+
+  const replies = (computer: number, body: unknown): Answer => {
+    const reply = ConnectorReplyRequestSchema.safeParse(body)
+    if (!reply.success) {
+      return INVALID
+    }
+    const id = store.postReply(computer, reply.data)
+    log('reply', { computer, saved: id ?? undefined })
+    return id === null
+      ? refusal(409, 'not_this_hosts_thread')
+      : { status: 200, body: { status: 'posted', messageId: String(id) } }
+  }
+
+  // Not announced in the hello, since a bot has nowhere to act yet: Orca turns `orca slack` down itself.
+  const actions = (body: unknown): Answer => {
+    const action = Action.safeParse(body)
+    if (!action.success) {
+      return INVALID
+    }
+    return {
+      status: 200,
+      body:
+        action.data.verb === 'capabilities'
+          ? { ok: true, result: { sources: [] } }
+          : {
+              ok: false,
+              refusal: 'unsupported',
+              message: 'This connector server cannot act in Slack yet. Nothing was done.'
+            }
+    }
+  }
+
+  const slackState = (bot: Bot): object => ({
+    state: 'installed',
+    teamId: TEST_TEAM_ID,
+    teamName: 'Test workspace (no Slack yet)',
+    appId: testAppId(bot.id),
+    botUserId: testBotUserId(bot.id),
+    installerUserId: bot.owner,
+    // Orca polls only for a bot it has a Slack app on record for, and it writes that record when the
+    // owner presses the button this flag puts in Connect Slack.
+    ...(bot.connected ? {} : { updateNeeded: true })
+  })
+
+  const botRoute = (
+    computer: number,
+    bot: Bot,
+    route: string,
+    query: URLSearchParams,
+    body: unknown
+  ): Answer => {
+    const team = query.get('team')
+    switch (route) {
+      case 'GET slack':
+        return {
+          status: 200,
+          body: team && team !== TEST_TEAM_ID ? { state: 'not_created' } : slackState(bot)
+        }
+      case 'DELETE slack':
+        if (!team || team === TEST_TEAM_ID) {
+          store.setConnected(computer, bot.id, false)
+          log('disconnected', { computer, bot: bot.id })
+        }
+        return NO_CONTENT
+      case 'POST slack/apps': {
+        const asked = ConnectorBotSlackAppRequestSchema.safeParse(body)
+        if (!asked.success) {
+          return INVALID
+        }
+        if (asked.data.teamId !== TEST_TEAM_ID) {
+          return refusal(409, 'wrong_workspace')
+        }
+        store.setConnected(computer, bot.id, true)
+        log('connected', { computer, bot: bot.id })
+        return {
+          status: 200,
+          body: { appId: testAppId(bot.id), authorizeUrl: `${publicUrl()}/connected` }
+        }
+      }
+      case 'GET slack/members':
+        return { status: 200, body: { members: [], complete: true } }
+      default:
+        return NO_SUCH_ROUTE
+    }
+  }
+
+  const answerTo = async (request: IncomingMessage, response: ServerResponse): Promise<Answer> => {
+    const token = /^Bearer (\S+)$/.exec(request.headers.authorization ?? '')?.[1]
+    const computer = token ? store.authenticate(token) : null
+    if (computer === null) {
+      return refusal(401, 'invalid_token')
+    }
+    const url = new URL(request.url ?? '/', 'http://connector')
+    const route = `${request.method} ${url.pathname}`
+    const [, botPart, rest = ''] = /^\/v1\/connector\/bots\/([^/]+)\/(.+)$/.exec(url.pathname) ?? []
+    const bot = botPart === undefined ? undefined : store.botOf(computer, decoded(botPart))
+    if (bot === null) {
+      return refusal(404, 'unknown_bot')
+    }
+    // A picture may be larger than the body limit, and there is nowhere to show it.
+    if (bot && request.method === 'PUT' && rest === 'avatar') {
+      return NO_CONTENT
+    }
+    const body = await readBody(request)
+    if (body === TOO_LARGE) {
+      return refusal(413, 'request_too_large')
+    }
+    if (bot) {
+      return botRoute(computer, bot, `${request.method} ${rest}`, url.searchParams, body)
+    }
+    switch (route) {
+      case 'PUT /v1/connector/hello':
+        return hello(computer, body)
+      case 'POST /v1/connector/poll':
+        return poll(computer, body, response)
+      case 'POST /v1/connector/acks':
+        return acks(computer, body)
+      case 'POST /v1/connector/events':
+        return events(computer, body)
+      case 'POST /v1/connector/replies':
+        return replies(computer, body)
+      case 'POST /v1/connector/actions':
+        return actions(body)
+      // Orca asks every five minutes.
+      case 'GET /v1/connector/access-requests':
+        return { status: 200, body: { requests: [] } }
+      default:
+        return NO_SUCH_ROUTE
+    }
+  }
+
+  const server = createServer(async (request, response) => {
+    if (request.method === 'GET' && request.url === '/connected') {
+      response.setHeader('content-type', 'text/html; charset=utf-8')
+      response.end(CONNECTED_PAGE)
+      return
+    }
+    let answer: Answer
+    try {
+      answer = await answerTo(request, response)
+    } catch (error) {
+      // Only what an error is and where: its message may quote what someone wrote.
+      const { name, code, stack } = error as NodeJS.ErrnoException
+      const at = stack?.split('\n').find((line) => line.startsWith('    at '))?.trim()
+      log('error', { name, code, at })
+      answer = refusal(500, 'internal_error')
+    }
+    response.statusCode = answer.status
+    if (stopping) {
+      response.setHeader('connection', 'close')
+    }
+    if (answer.body === undefined) {
+      response.end()
+      return
+    }
+    response.setHeader('content-type', 'application/json')
+    response.end(JSON.stringify(answer.body))
+  })
+  // Longer than a proxy keeps its side open, so a request never lands on a socket just closed here.
+  server.keepAliveTimeout = 75_000
+
+  return {
+    server,
+    stop: () =>
+      new Promise((resolve) => {
+        stopping = true
+        server.close(() => resolve())
+        server.closeIdleConnections()
+      })
+  }
+}
+
+function decoded(part: string): string {
+  try {
+    return decodeURIComponent(part)
+  } catch {
+    return ''
+  }
+}
+
+const TOO_LARGE = Symbol('too large')
+
+/** The request's JSON; undefined for none or unreadable, which every schema refuses. */
+async function readBody(request: IncomingMessage): Promise<unknown> {
+  const chunks: Buffer[] = []
+  let size = 0
+  for await (const chunk of request as AsyncIterable<Buffer>) {
+    size += chunk.length
+    // The rest is still read, so the answer reaches a client that is still sending.
+    if (size <= CONNECTOR_LIMITS.maxRequestBytes) {
+      chunks.push(chunk)
+    }
+  }
+  if (size > CONNECTOR_LIMITS.maxRequestBytes) {
+    return TOO_LARGE
+  }
+  try {
+    return JSON.parse(Buffer.concat(chunks).toString('utf8'))
+  } catch {
+    return undefined
+  }
+}
