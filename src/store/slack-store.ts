@@ -1,0 +1,410 @@
+// What the Slack side keeps: each bot's app, the messages Slack sent, and what is still to be shown there.
+import { mayAsk, Refused, type SlackApp, type SlackSource, type Store } from './store.js'
+
+export type InboxMessage = {
+  channel: string
+  ts: string
+  threadTs: string | null
+  userId: string
+  /** Null from someone who may not ask. */
+  text: string | null
+  mentioned: boolean
+  kind: SlackSource['place']
+}
+export type WaitingReply = {
+  id: number
+  externalId: string
+  channel: string
+  threadTs: string | null
+  outcome: string
+  text: string | null
+  detail: string | null
+}
+export type Thread = { externalId: string; channel: string; threadTs: string | null }
+export type Reaction = { id: string; channel: string; ts: string; shown: string; wanted: string }
+
+const THREAD = 'c.external_id AS externalId, c.channel, c.thread_ts AS threadTs'
+// A request still going on: taken by its computer, not yet over.
+const RUNNING = `d.slack_ts IS NOT NULL AND d.ended IS NULL AND d.state IN ('received', 'done')`
+// A computer polls at least once a minute; one quiet for longer isn't working on anything we know of.
+const COMPUTER_GONE_MS = 3 * 60_000
+// Orca reports the end of every request; one that went quiet with no turn running was lost there.
+const LOST_AFTER_MS = 15 * 60_000
+
+/** One per conversation: a thread in a channel, or a person's direct messages. */
+export const conversationId = (
+  { teamId, botUserId }: SlackApp,
+  channel: string,
+  thread: string | null
+): string => `${teamId}:${channel}:${thread ?? channel}:${botUserId}`
+
+export class SlackStore {
+  constructor(private readonly store: Store) {}
+
+  // --- A bot's app ---
+
+  /** Gives a bot its Slack app. A new one waits for Connect Slack in Orca, which keeps the app's id. */
+  setApp(botId: string, app: SlackApp): void {
+    this.store.tx(() => {
+      const bot = this.store.bot(botId)
+      if (!bot) {
+        throw new Refused(`no bot ${botId}; add it with: bot add`)
+      }
+      const taken = this.store.get<{ id: string }>(
+        `SELECT id FROM bots WHERE id <> ? AND slack ->> 'appId' = ?`,
+        botId,
+        app.appId
+      )
+      if (taken) {
+        throw new Refused(`that Slack app already belongs to ${taken.id}; each bot needs its own`)
+      }
+      if (bot.slack?.appId !== app.appId || bot.slack.teamId !== app.teamId) {
+        this.leaveSlack(botId)
+      }
+      this.store.run('UPDATE bots SET slack = ? WHERE id = ?', JSON.stringify(app), botId)
+      this.takeBackOutside(botId, app)
+    })
+  }
+
+  /** Changes who may ask and where, at once. */
+  setLimits(botId: string, limits: Pick<SlackApp, 'onlyOwner' | 'channels'>): void {
+    this.store.tx(() => {
+      const app = this.store.bot(botId)?.slack
+      if (!app) {
+        throw new Refused(`${botId} has no Slack app`)
+      }
+      this.setApp(botId, { ...app, ...limits })
+    })
+  }
+
+  removeApp(botId: string): void {
+    this.store.tx(() => {
+      this.leaveSlack(botId)
+      this.store.run('UPDATE bots SET slack = NULL WHERE id = ?', botId)
+    })
+  }
+
+  /** Another app can't go on with this one's threads, so nothing of them is left to do. */
+  private leaveSlack(botId: string): void {
+    const { store } = this
+    store.takeBack(botId)
+    store.run('UPDATE bots SET connected = 0 WHERE id = ?', botId)
+    const theirs = 'external_id IN (SELECT external_id FROM conversations WHERE bot_id = ?)'
+    store.run(`UPDATE replies SET posted = 2 WHERE posted = 0 AND ${theirs}`, botId)
+    store.run(`UPDATE deliveries SET slack_ts = NULL WHERE slack_ts IS NOT NULL AND ${theirs}`, botId)
+    store.run('UPDATE conversations SET channel = NULL, status_on = 0 WHERE bot_id = ?', botId)
+    store.run('UPDATE slack_inbox SET handled = 1, text = NULL WHERE bot_id = ? AND handled = 0', botId)
+  }
+
+  /** Narrower limits also hold for what is already waiting. */
+  private takeBackOutside(botId: string, { channels }: SlackApp): void {
+    this.store.blockLostAccess(botId)
+    if (channels.length) {
+      this.store.run(
+        `UPDATE deliveries SET state = 'blocked', ended = 'blocked'
+         WHERE state IN ('queued', 'leased') AND external_id IN (
+           SELECT external_id FROM conversations WHERE bot_id = ? AND channel IS NOT NULL
+             AND iif(channel LIKE 'D%', 'dm', channel) NOT IN (SELECT value FROM json_each(?)))`,
+        botId,
+        JSON.stringify(channels)
+      )
+    }
+  }
+
+  // --- From Slack ---
+
+  /** Whether the bot already takes part in a thread, or is about to. */
+  takesPart(botId: string, app: SlackApp, channel: string, thread: string): boolean {
+    return (
+      this.store.get(
+        `SELECT 1 FROM conversations WHERE external_id = ?1 AND bot_id = ?2
+         UNION ALL
+         SELECT 1 FROM slack_inbox WHERE bot_id = ?2 AND handled = 0 AND text IS NOT NULL
+           AND channel = ?3 AND coalesce(thread_ts, ts) = ?4`,
+        conversationId(app, channel, thread),
+        botId,
+        channel,
+        thread
+      ) !== undefined
+    )
+  }
+
+  /** Keeps a message for handling; false when Slack sent it before, as itself or as a mention. */
+  receive(botId: string, message: InboxMessage, now: number): boolean {
+    const { channel, ts, threadTs, userId, text, mentioned, kind } = message
+    return (
+      this.store.run(
+        `INSERT INTO slack_inbox
+           (bot_id, channel, ts, thread_ts, user_id, text, mentioned, kind, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+        botId,
+        channel,
+        ts,
+        threadTs,
+        userId,
+        text,
+        Number(mentioned),
+        kind,
+        now
+      ) > 0
+    )
+  }
+
+  nextMessage(botId: string): InboxMessage | null {
+    const row = this.store.get(
+      `SELECT * FROM slack_inbox WHERE bot_id = ? AND handled = 0 ORDER BY created_at, ts LIMIT 1`,
+      botId
+    )
+    return row
+      ? {
+          channel: String(row.channel),
+          ts: String(row.ts),
+          threadTs: row.thread_ts as string | null,
+          userId: String(row.user_id),
+          text: row.text as string | null,
+          mentioned: row.mentioned === 1,
+          kind: row.kind as SlackSource['place']
+        }
+      : null
+  }
+
+  /** Marks a message handled together with what `run` does for it, so it is never done twice. */
+  handle<T>(botId: string, { channel, ts }: InboxMessage, run: () => T): T {
+    return this.store.tx(() => {
+      this.store.run(
+        'UPDATE slack_inbox SET handled = 1, text = NULL WHERE bot_id = ? AND channel = ? AND ts = ?',
+        botId,
+        channel,
+        ts
+      )
+      return run()
+    })
+  }
+
+  /** What the chat has seen of a thread: up to when, null for a chat yet to start, and which of its messages were requests. */
+  seenInThread(botId: string, app: SlackApp, channel: string, thread: string) {
+    const externalId = conversationId(app, channel, thread)
+    const chat = this.store.get<{ last_ts: string | null }>(
+      `SELECT last_ts FROM conversations c WHERE external_id = ? AND (has_chat = 1 OR EXISTS (
+         SELECT 1 FROM deliveries d WHERE d.external_id = c.external_id AND d.kind = 'start'
+           AND d.state IN ('queued', 'leased', 'received')))`,
+      externalId
+    )
+    const asked = this.store.all<{ ts: string }>(
+      `SELECT slack_ts AS ts FROM deliveries WHERE external_id = ? AND slack_ts IS NOT NULL
+       UNION SELECT ts FROM slack_inbox WHERE bot_id = ? AND channel = ? AND thread_ts = ? AND handled = 0
+         AND text IS NOT NULL`,
+      externalId,
+      botId,
+      channel,
+      thread
+    )
+    const notices = this.store.all<{ ts: string }>(
+      `SELECT ts FROM slack_posts WHERE external_id = ? AND ts IS NOT NULL AND key NOT LIKE 'reply:%'`,
+      externalId
+    )
+    return {
+      since: chat?.last_ts ?? null,
+      asked: new Set(asked.map(({ ts }) => ts)),
+      notices: new Set(notices.map(({ ts }) => ts))
+    }
+  }
+
+  // --- To Slack ---
+
+  nextReply(botId: string): WaitingReply | null {
+    return (
+      this.store.get<WaitingReply>(
+        `SELECT r.id, ${THREAD}, r.outcome, r.text, r.detail FROM replies r
+         JOIN conversations c ON c.external_id = r.external_id
+         WHERE r.posted = 0 AND c.bot_id = ? ORDER BY r.id LIMIT 1`,
+        botId
+      ) ?? null
+    )
+  }
+
+  replyDone(id: number, posted: boolean): void {
+    this.store.run('UPDATE replies SET posted = ? WHERE id = ?', posted ? 1 : 2, id)
+  }
+
+  /** Open questions their thread hasn't been told of. */
+  untoldPrompts(botId: string): (Thread & { key: string })[] {
+    return this.store.all(
+      `SELECT ${THREAD}, 'prompt:' || c.external_id || ':' || p.prompt_id AS key FROM prompts p
+       JOIN conversations c ON c.external_id = p.external_id
+       WHERE p.open = 1 AND c.bot_id = ? AND c.channel IS NOT NULL AND NOT EXISTS (
+         SELECT 1 FROM slack_posts s WHERE s.ts IS NOT NULL
+           AND s.key = 'prompt:' || c.external_id || ':' || p.prompt_id)`,
+      botId
+    )
+  }
+
+  /** Messages whose reaction doesn't say how their request stands: eyes while it goes on, done after. */
+  staleReactions(botId: string): Reaction[] {
+    return this.store.all(
+      `SELECT * FROM (
+         SELECT d.id, c.channel, d.slack_ts AS ts, d.reaction AS shown,
+           CASE WHEN d.ended IS NULL THEN 'eyes' WHEN d.ended = 'answered' THEN 'done' ELSE '' END
+             AS wanted
+         FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
+         WHERE c.bot_id = ? AND d.slack_ts IS NOT NULL)
+       WHERE shown <> wanted LIMIT 50`,
+      botId
+    )
+  }
+
+  reactionShown(id: string, shown: string): void {
+    this.store.run('UPDATE deliveries SET reaction = ? WHERE id = ?', shown, id)
+  }
+
+  /** Conversations whose "Working on it" message should appear, or go. */
+  staleStatuses(botId: string, now: number): (Thread & { wanted: boolean; key: string })[] {
+    return this.store
+      .all<Thread & { wanted: number; shown: number; no: number }>(
+        `SELECT * FROM (
+           SELECT ${THREAD}, c.status_on AS shown, c.status_no AS no,
+             k.seen_at > ? AND EXISTS (
+               SELECT 1 FROM deliveries d WHERE d.external_id = c.external_id AND ${RUNNING}) AS wanted
+           FROM conversations c JOIN bots b ON b.id = c.bot_id JOIN computers k ON k.id = b.computer_id
+           WHERE c.bot_id = ? AND c.channel IS NOT NULL)
+         WHERE shown <> wanted`,
+        now - COMPUTER_GONE_MS,
+        botId
+      )
+      .map(({ externalId, channel, threadTs, wanted, no }) => ({
+        externalId,
+        channel,
+        threadTs,
+        wanted: wanted === 1,
+        key: `status:${externalId}:${wanted ? no + 1 : no}`
+      }))
+  }
+
+  /** Noted before the message is posted, so one that did get posted is always taken down again. */
+  statusShown(externalId: string, shown: boolean): void {
+    this.store.run(
+      `UPDATE conversations SET status_on = ?1, status_no = status_no + ?1 WHERE external_id = ?2`,
+      Number(shown),
+      externalId
+    )
+  }
+
+  /** A post's record: undefined before the first try, ts null when a try may or may not have landed. */
+  post(key: string): { ts: string | null; started_at: number } | undefined {
+    return this.store.get('SELECT ts, started_at FROM slack_posts WHERE key = ?', key)
+  }
+
+  postStarted(key: string, externalId: string, now: number): void {
+    this.store.run(
+      `INSERT INTO slack_posts (key, external_id, started_at) VALUES (?, ?, ?)
+       ON CONFLICT (key) DO UPDATE SET started_at = excluded.started_at`,
+      key,
+      externalId,
+      now
+    )
+  }
+
+  /** `others`: more messages Slack made of the same post. */
+  postLanded(key: string, externalId: string, ts: string, others: string[], now: number): void {
+    this.store.tx(() => {
+      this.store.run('UPDATE slack_posts SET ts = ? WHERE key = ?', ts, key)
+      for (const other of others.filter((each) => each !== ts)) {
+        this.store.run(
+          'INSERT INTO slack_posts (key, external_id, ts, started_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING',
+          `${key}:${other}`,
+          externalId,
+          other,
+          now
+        )
+      }
+    })
+  }
+
+  /** Slack will never take it: kept as posted nowhere, so it isn't tried again. */
+  postGivenUp(key: string): void {
+    this.store.run(`UPDATE slack_posts SET ts = '' WHERE key = ?`, key)
+  }
+
+  postNeverLanded(key: string): void {
+    this.store.run('DELETE FROM slack_posts WHERE key = ? AND ts IS NULL', key)
+  }
+
+  isOurPost(externalId: string, ts: string): boolean {
+    return (
+      this.store.get('SELECT 1 FROM slack_posts WHERE external_id = ? AND ts = ?', externalId, ts) !==
+      undefined
+    )
+  }
+
+  // --- On a timer ---
+
+  /** Who is still waiting on the bot, and where they asked. */
+  waitingAuthors(botId: string): { author: string; channel: string }[] {
+    return this.store.all(
+      `SELECT DISTINCT d.author, c.channel FROM deliveries d
+       JOIN conversations c ON c.external_id = d.external_id
+       WHERE c.bot_id = ? AND c.channel IS NOT NULL AND d.state IN ('queued', 'leased')`,
+      botId
+    )
+  }
+
+  mayAsk(botId: string, userId: string): boolean {
+    const bot = this.store.bot(botId)
+    return bot !== null && mayAsk(bot, userId)
+  }
+
+  /** Ends requests Orca lost without a word, so nothing is shown as working for ever. */
+  endLost(now: number): void {
+    this.store.run(
+      `UPDATE deliveries AS d SET ended = 'lost' WHERE ${RUNNING} AND EXISTS (
+         SELECT 1 FROM conversations c WHERE c.external_id = d.external_id
+           AND c.turn_id IS NULL AND c.active_at < ?)`,
+      now - LOST_AFTER_MS
+    )
+  }
+
+  /**
+   * Deletes everything older than `keepMs` that is over, or can only have been forgotten. While more
+   * than `maxBytes` is in use, newer things that are over go too, oldest first. A conversation keeps its
+   * row, which holds no words, so its thread still goes on. Returns how many deliveries and replies went.
+   */
+  clean(now: number, keepMs: number, maxBytes: number): number {
+    const oldest = now - keepMs
+    let gone = this.deleteOver(oldest, oldest)
+    for (let older = keepMs / 2; this.store.size() > maxBytes && older > 60_000; older /= 2) {
+      gone += this.deleteOver(now - older, oldest)
+    }
+    // Slack may repeat a message for hours: what was handled is remembered a day, without its words.
+    this.store.run(
+      'DELETE FROM slack_inbox WHERE handled = 1 AND created_at < ?',
+      Math.min(oldest, now - 24 * 60 * 60_000)
+    )
+    return gone
+  }
+
+  private deleteOver(before: number, oldest: number): number {
+    const { store } = this
+    return store.tx(() => {
+      store.run('DELETE FROM prompts WHERE open = 0')
+      store.run(
+        `DELETE FROM slack_posts WHERE started_at < ? AND key NOT IN (
+           SELECT 'status:' || external_id || ':' || status_no FROM conversations WHERE status_on = 1
+           UNION ALL SELECT 'prompt:' || external_id || ':' || prompt_id FROM prompts)`,
+        before
+      )
+      return (
+        store.run(
+          'DELETE FROM replies WHERE created_at < ? OR (created_at < ? AND posted IS NOT 0)',
+          oldest,
+          before
+        ) +
+        store.run(
+          `DELETE FROM deliveries WHERE state IN ('done', 'expired', 'blocked') AND (created_at < ?
+             OR (created_at < ? AND (slack_ts IS NULL OR ended IS NOT NULL)))`,
+          oldest,
+          before
+        )
+      )
+    })
+  }
+}
