@@ -111,6 +111,37 @@ test('tokens are read from standard input or a file, checked with Slack, and kep
   await refused(/lacks permissions: app_mentions:read, reactions:write/)
 })
 
+test('a bot is opened to others or to every channel only by saying so', async (t) => {
+  const { cli } = await setUp(t)
+  const limits = (out: string): unknown[] => {
+    const { onlyOwner, channels } = JSON.parse(out)
+    return [onlyOwner, channels]
+  }
+  const add = (...flags: string[]) => cli(['slack', 'add', 'bot-1', ...flags], both)
+  const limit = (...flags: string[]) => cli(['slack', 'limit', 'bot-1', ...flags])
+  await assert.rejects(add(), /--channel .* or --all-channels/)
+  // Only its owner, unless told otherwise.
+  assert.deepEqual(limits(await add('--channel', CHANNEL)), [true, [CHANNEL]])
+  assert.deepEqual(limits(await add()), [true, [CHANNEL]], 'new tokens, same limits')
+  assert.deepEqual(limits(await limit('--channel', 'C0OTHER')), [true, ['C0OTHER']])
+  assert.deepEqual(limits(await limit('--allow-listed')), [false, ['C0OTHER']])
+  assert.deepEqual(limits(await limit('--only-owner')), [true, ['C0OTHER']])
+  assert.deepEqual(limits(await limit('--all-channels')), [true, []])
+  assert.deepEqual(limits(await limit()), [true, []])
+  await assert.rejects(limit('--all-channels', '--channel', CHANNEL), /not both/)
+  await assert.rejects(limit('--only-owner', '--allow-listed'), /not both/)
+})
+
+test('a damaged token file is refused without quoting it', async (t) => {
+  const { db, cli } = await setUp(t)
+  writeFileSync(`${db}.slack.json`, `{"bot-1":{"bot":${TOKENS.bot}}}`)
+  await assert.rejects(cli(['serve', '--port', '0']), (error: Error) => {
+    assert.match(error.message, /slack\.json/)
+    assert.doesNotMatch(error.message, /xoxb|secret/)
+    return true
+  })
+})
+
 test('from Slack to Orca and back, with the server killed on the way', { timeout: 30_000 }, async (t) => {
   const { slack, cli, token, serve, kill } = await setUp(t)
   await cli(['slack', 'add', 'bot-1', '--only-owner', '--channel', CHANNEL], both)

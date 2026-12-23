@@ -1,5 +1,4 @@
 // Slack's Web API, as far as a bot needs it. Errors carry only Slack's code, never what was sent.
-import { setTimeout as sleep } from 'node:timers/promises'
 
 const TIMEOUT_MS = 15_000
 const MAX_RETRY_AFTER_MS = 5 * 60_000
@@ -21,7 +20,9 @@ export class SlackError extends Error {
     readonly method: string,
     readonly code: string,
     /** The call may have gone through, or would if made again; otherwise Slack refused it. */
-    readonly unsure: boolean
+    readonly unsure: boolean,
+    /** Slack takes the method again after this. */
+    readonly retryMs = 0
   ) {
     super(`${method}: ${code}`)
   }
@@ -38,50 +39,54 @@ export type SlackCall = (
   args?: Record<string, string | number | boolean | undefined>
 ) => Promise<SlackAnswer>
 
-/** Calls with one token. Waits out a rate limit, which is per method, and only that. */
+/**
+ * Calls with one token. A rate limit, which is per method, comes back as an error at once: whoever calls
+ * must look again whether the call should still be made once it is over. Until then the method isn't tried.
+ */
 export function slackApi(
   token: string,
   options: { url: string; signal?: AbortSignal; onLimit?: (method: string, ms: number) => void }
 ): SlackCall {
   const { url, signal, onLimit } = options
+  const limitedUntil = new Map<string, number>()
   return async (method, args = {}) => {
+    const left = (limitedUntil.get(method) ?? 0) - performance.now()
+    if (left > 0) {
+      throw new SlackError(method, 'ratelimited', false, left)
+    }
     const body = new URLSearchParams()
     for (const [name, value] of Object.entries(args)) {
       if (value !== undefined) {
         body.set(name, String(value))
       }
     }
-    for (;;) {
-      const timeout = AbortSignal.timeout(TIMEOUT_MS)
-      let response: Response
-      let answer: SlackAnswer
-      try {
-        response = await fetch(new URL(method, url), {
-          method: 'POST',
-          headers: { authorization: `Bearer ${token}` },
-          body,
-          redirect: 'error',
-          signal: signal ? AbortSignal.any([signal, timeout]) : timeout
-        })
-        answer = (await response.json().catch(() => ({}))) as SlackAnswer
-      } catch {
-        throw new SlackError(method, signal?.aborted ? 'stopped' : 'unreachable', true)
-      }
-      if (response.status === 429 || answer.error === 'ratelimited' || answer.error === 'rate_limited') {
-        const seconds = Number(response.headers.get('retry-after')) || 1
-        const ms = Math.min(seconds * 1000, MAX_RETRY_AFTER_MS)
-        onLimit?.(method, ms)
-        await sleep(ms, undefined, signal ? { signal } : {}).catch(() => {
-          throw new SlackError(method, 'stopped', true)
-        })
-        continue
-      }
-      if (answer.ok === true) {
-        const scopes = response.headers.get('x-oauth-scopes')
-        return scopes === null ? answer : { ...answer, scopes: scopes.split(/\s*,\s*/) }
-      }
-      const code = typeof answer.error === 'string' ? answer.error : `http_${response.status}`
-      throw new SlackError(method, code, response.status >= 500 || UNSURE.has(code) || !answer.error)
+    const timeout = AbortSignal.timeout(TIMEOUT_MS)
+    let response: Response
+    let answer: SlackAnswer
+    try {
+      response = await fetch(new URL(method, url), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body,
+        redirect: 'error',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      })
+      answer = (await response.json().catch(() => ({}))) as SlackAnswer
+    } catch {
+      throw new SlackError(method, signal?.aborted ? 'stopped' : 'unreachable', true)
     }
+    if (response.status === 429 || answer.error === 'ratelimited' || answer.error === 'rate_limited') {
+      const seconds = Number(response.headers.get('retry-after')) || 1
+      const ms = Math.min(seconds * 1000, MAX_RETRY_AFTER_MS)
+      onLimit?.(method, ms)
+      limitedUntil.set(method, performance.now() + ms)
+      throw new SlackError(method, 'ratelimited', false, ms)
+    }
+    if (answer.ok === true) {
+      const scopes = response.headers.get('x-oauth-scopes')
+      return scopes === null ? answer : { ...answer, scopes: scopes.split(/\s*,\s*/) }
+    }
+    const code = typeof answer.error === 'string' ? answer.error : `http_${response.status}`
+    throw new SlackError(method, code, response.status >= 500 || UNSURE.has(code) || !answer.error)
   }
 }

@@ -37,6 +37,8 @@ export class FakeSlack {
     ].map((user) => [user.id, user])
   )
   members = [...this.users.keys()]
+  /** What conversations.info says of a channel beside the usual. */
+  readonly channels = new Map<string, object>()
   messages: Message[] = []
   readonly ephemeral: { channel: string; user: string; text: string; thread_ts?: string }[] = []
   readonly reactions = new Map<string, string[]>()
@@ -46,7 +48,8 @@ export class FakeSlack {
   readonly sockets = new Set<WebSocket>()
   readonly acked = new Set<string>()
   socketApp = APP
-  scopes = 'app_mentions:read,chat:write,groups:history,groups:read,im:history,reactions:write,users:read'
+  scopes =
+    'app_mentions:read,chat:write,groups:history,groups:read,im:history,reactions:write,users:read'
   private clock = 1_800_000_000
   private envelopes = 0
   private readonly http = createServer((request, response) => void this.answer(request, response))
@@ -171,6 +174,11 @@ export class FakeSlack {
         return { ok: true, url: this.url.replace('http', 'ws') }
       case 'users.info':
         return this.users.has(user) ? { ok: true, user: this.users.get(user) } : no('user_not_found')
+      case 'conversations.info':
+        return {
+          ok: true,
+          channel: { id: channel, is_member: true, is_ext_shared: false, ...this.channels.get(channel) }
+        }
       case 'conversations.members':
         return { ok: true, members: this.members }
       case 'conversations.replies':
@@ -184,6 +192,9 @@ export class FakeSlack {
             each.ts > oldest &&
             each.ts < latest
         )
+        if (args.include_all_metadata !== 'true') {
+          return { ok: true, messages: messages.map(({ metadata: _, ...message }) => message) }
+        }
         return { ok: true, messages }
       }
       case 'chat.postMessage': {
@@ -192,6 +203,7 @@ export class FakeSlack {
           // By the wall clock, as Slack's are.
           ts: `${(Date.now() / 1000).toFixed(3)}${String(this.clock++ % 1000).padStart(3, '0')}`,
           bot_id: 'B0BOT',
+          ...(args.metadata ? { metadata: JSON.parse(args.metadata) } : {}),
           ...(args.thread_ts ? { thread_ts: args.thread_ts } : {})
         })
         return { ok: true, channel, ts: posted.ts }

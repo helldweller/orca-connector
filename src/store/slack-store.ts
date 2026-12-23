@@ -2,6 +2,7 @@
 import { mayAsk, Refused, type SlackApp, type SlackSource, type Store } from './store.js'
 
 export type InboxMessage = {
+  receivedAt: number
   channel: string
   ts: string
   threadTs: string | null
@@ -13,6 +14,9 @@ export type InboxMessage = {
 }
 export type WaitingReply = {
   id: number
+  /** `answer:` for the answer to a request, `reply:` for what the agent posts itself meanwhile. */
+  key: string
+  turnId: number | null
   externalId: string
   channel: string
   threadTs: string | null
@@ -130,7 +134,7 @@ export class SlackStore {
   }
 
   /** Keeps a message for handling; false when Slack sent it before, as itself or as a mention. */
-  receive(botId: string, message: InboxMessage, now: number): boolean {
+  receive(botId: string, message: Omit<InboxMessage, 'receivedAt'>, now: number): boolean {
     const { channel, ts, threadTs, userId, text, mentioned, kind } = message
     return (
       this.store.run(
@@ -150,22 +154,22 @@ export class SlackStore {
     )
   }
 
-  nextMessage(botId: string): InboxMessage | null {
-    const row = this.store.get(
-      `SELECT * FROM slack_inbox WHERE bot_id = ? AND handled = 0 ORDER BY created_at, ts LIMIT 1`,
-      botId
-    )
-    return row
-      ? {
-          channel: String(row.channel),
-          ts: String(row.ts),
-          threadTs: row.thread_ts as string | null,
-          userId: String(row.user_id),
-          text: row.text as string | null,
-          mentioned: row.mentioned === 1,
-          kind: row.kind as SlackSource['place']
-        }
-      : null
+  waitingMessages(botId: string): InboxMessage[] {
+    return this.store
+      .all(
+        'SELECT * FROM slack_inbox WHERE bot_id = ? AND handled = 0 ORDER BY created_at, ts LIMIT 200',
+        botId
+      )
+      .map((row) => ({
+        receivedAt: Number(row.created_at),
+        channel: String(row.channel),
+        ts: String(row.ts),
+        threadTs: row.thread_ts as string | null,
+        userId: String(row.user_id),
+        text: row.text as string | null,
+        mentioned: row.mentioned === 1,
+        kind: row.kind as SlackSource['place']
+      }))
   }
 
   /** Marks a message handled together with what `run` does for it, so it is never done twice. */
@@ -212,14 +216,39 @@ export class SlackStore {
 
   // --- To Slack ---
 
-  nextReply(botId: string): WaitingReply | null {
+  waitingReplies(botId: string): WaitingReply[] {
+    return this.store.all(
+      `SELECT r.id, r.key, r.turn_id AS turnId, ${THREAD}, r.outcome, r.text, r.detail FROM replies r
+       JOIN conversations c ON c.external_id = r.external_id
+       WHERE r.posted = 0 AND c.bot_id = ? ORDER BY r.id LIMIT 50`,
+      botId
+    )
+  }
+
+  /** How much was posted before a reply: by the agent itself in the same turn, and of any kind lately. */
+  postedBefore({ id, externalId, turnId }: WaitingReply, since: number) {
+    // A post's key is reply:<reply id>:<part>.
+    const posts = `FROM slack_posts s JOIN replies r ON r.id = CAST(substr(s.key, 7) AS INTEGER)
+      WHERE s.external_id = ?1 AND s.key LIKE 'reply:%' AND r.id <> ?2`
+    return this.store.get<{ inTurn: number; lately: number }>(
+      `SELECT (SELECT count(*) ${posts} AND r.key LIKE 'reply:%' AND r.turn_id IS ?3) AS inTurn,
+         (SELECT count(*) ${posts} AND s.started_at > ?4) AS lately`,
+      externalId,
+      id,
+      turnId,
+      since
+    )!
+  }
+
+  /** Whose direct messages a channel is. */
+  lastAsker(botId: string, channel: string): string | null {
     return (
-      this.store.get<WaitingReply>(
-        `SELECT r.id, ${THREAD}, r.outcome, r.text, r.detail FROM replies r
-         JOIN conversations c ON c.external_id = r.external_id
-         WHERE r.posted = 0 AND c.bot_id = ? ORDER BY r.id LIMIT 1`,
-        botId
-      ) ?? null
+      this.store.get<{ author: string }>(
+        `SELECT d.author FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
+         WHERE c.bot_id = ? AND c.channel = ? ORDER BY d.rowid DESC LIMIT 1`,
+        botId,
+        channel
+      )?.author ?? null
     )
   }
 
@@ -263,7 +292,7 @@ export class SlackStore {
       .all<Thread & { wanted: number; shown: number; no: number }>(
         `SELECT * FROM (
            SELECT ${THREAD}, c.status_on AS shown, c.status_no AS no,
-             k.seen_at > ? AND EXISTS (
+             b.connected = 1 AND k.seen_at > ? AND EXISTS (
                SELECT 1 FROM deliveries d WHERE d.external_id = c.external_id AND ${RUNNING}) AS wanted
            FROM conversations c JOIN bots b ON b.id = c.bot_id JOIN computers k ON k.id = b.computer_id
            WHERE c.bot_id = ? AND c.channel IS NOT NULL)
@@ -329,7 +358,7 @@ export class SlackStore {
     this.store.run('DELETE FROM slack_posts WHERE key = ? AND ts IS NULL', key)
   }
 
-  isOurPost(externalId: string, ts: string): boolean {
+  isOnRecord(externalId: string, ts: string): boolean {
     return (
       this.store.get('SELECT 1 FROM slack_posts WHERE external_id = ? AND ts = ?', externalId, ts) !==
       undefined

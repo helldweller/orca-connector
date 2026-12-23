@@ -4,18 +4,25 @@ import { setTimeout as sleep } from 'node:timers/promises'
 import { ZodError } from 'zod'
 import { BARE_MENTION_TEXT, type ConnectorContextItem } from '../contract/delivery-messages.js'
 import type { Log } from '../host/server.js'
-import { conversationId, SlackStore, type InboxMessage, type Thread } from '../store/slack-store.js'
+import {
+  conversationId,
+  SlackStore,
+  type InboxMessage,
+  type Thread,
+  type WaitingReply
+} from '../store/slack-store.js'
 import { Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
 import { slackApi, SlackError, type SlackAnswer, type SlackCall } from './api.js'
-import { hears, readSlackEvent } from './events.js'
+import { hears, plainText, readSlackEvent } from './events.js'
 import { runSocket } from './socket.js'
-import { replyText, splitPosts, withoutBroadcasts } from './text.js'
+import { replyText, splitPosts, withFewMentions, withoutBroadcasts } from './text.js'
 
 export const SLACK_API = 'https://slack.com/api/'
 export type SlackTokens = { bot: string; app: string }
 
 const WORKING = '_Working on it…_'
 const QUESTION = '_The agent has a question. Answer it in Orca and it will go on._'
+const TOO_MUCH = '_The bot wrote more than it may post here. The rest is in Orca._'
 const NOTES: Record<RefusalCode, string> = {
   not_allowed: "You can't ask this bot. Its owner decides who can.",
   not_connected: "This bot isn't connected in Orca yet.",
@@ -26,7 +33,19 @@ const NOTES: Record<RefusalCode, string> = {
 }
 const NOTE_AGAIN_MS = 10 * 60_000
 const PERSON_KNOWN_MS = 5 * 60_000
-const RECHECK_MS = 5 * 60_000
+const RECHECK_MS = 60_000
+// How old what Slack said of a channel may be, for hearing in it and for reactions.
+const PLACE_KNOWN_MS = 5_000
+// A thread Slack fails to give for this long goes unread; a message that fails for an hour is dropped.
+const UNREAD_AFTER_MS = 2 * 60_000
+const DROPPED_AFTER_MS = 60 * 60_000
+const MAX_HOLD_MS = 5 * 60_000
+// What the agent may post by itself in one turn, and all it may post in a thread in ten minutes. The
+// answer to a request always fits: at 32 KB it is three or four posts, and requests have a limit too.
+const MAX_POSTS_IN_TURN = 10
+const MAX_POSTS_LATELY = 40
+const LATELY_MS = 10 * 60_000
+const POST_EVENT = 'orca_connector_post'
 const MAX_CONTEXT = 20
 const MAX_CONTEXT_CHARS = 4_000
 const EMOJI: Record<string, string> = { eyes: 'eyes', done: 'white_check_mark' }
@@ -49,12 +68,19 @@ export type SlackBotOptions = {
 
 type Person = { name: string | undefined; member: boolean; at: number }
 
+/** Slack's plain no: making the call again would change nothing. */
+const isRefusal = (error: unknown): error is SlackError =>
+  error instanceof SlackError && !error.unsure && !error.badToken && !error.retryMs
+
 export class SlackBot {
   private readonly slack: SlackStore
   private readonly call: SlackCall
   private readonly stopping = new AbortController()
   private readonly people = new Map<string, Person>()
   private readonly noted = new Map<string, number>()
+  private readonly places = new Map<string, { open: boolean; at: number }>()
+  /** What failed and waits for its next try, so that nothing else waits with it. */
+  private readonly held = new Map<string, { until: number; tries: number }>()
   private readonly now: () => number
   private running: Promise<unknown> = Promise.resolve()
 
@@ -150,9 +176,59 @@ export class SlackBot {
   }
 
   private async takeMessages(): Promise<void> {
-    const { botId } = this.options
-    for (let next; (next = this.slack.nextMessage(botId)) && !this.stopping.signal.aborted; ) {
-      await this.take(next)
+    const { botId, log } = this.options
+    await this.each(
+      this.slack.waitingMessages(botId),
+      ({ channel, threadTs, ts }) => `in:${channel}:${threadTs ?? (channel.startsWith('D') ? '' : ts)}`,
+      async (message) => {
+        try {
+          await this.take(message)
+        } catch (error) {
+          // Better never than long after its author stopped waiting.
+          if (this.now() - message.receivedAt > DROPPED_AFTER_MS && error instanceof SlackError) {
+            this.slack.handle(botId, message, () => {})
+            log('slack-message-dropped', { bot: botId, channel: message.channel, code: error.code })
+          }
+          throw error
+        }
+      }
+    )
+  }
+
+  /** Does each in turn. One that Slack fails is tried again later, and only those of its key wait for it. */
+  private async each<T>(
+    items: readonly T[],
+    keyOf: (item: T) => string,
+    run: (item: T) => Promise<void>
+  ): Promise<void> {
+    const { log, botId: bot, landMs = 5_000 } = this.options
+    const waiting = new Set<string>()
+    for (const item of items) {
+      const key = keyOf(item)
+      const hold = this.held.get(key)
+      if (this.stopping.signal.aborted) {
+        return
+      }
+      if (waiting.has(key) || (hold && hold.until > this.now())) {
+        waiting.add(key)
+        continue
+      }
+      try {
+        await run(item)
+        this.held.delete(key)
+      } catch (error) {
+        if (!(error instanceof SlackError) || error.badToken || this.stopping.signal.aborted) {
+          throw error
+        }
+        const tries = (hold?.tries ?? 0) + 1
+        const wait = Math.max(error.retryMs, Math.min(MAX_HOLD_MS, landMs * 2 ** Math.min(tries - 1, 10)))
+        if (this.held.size > 5_000) {
+          this.held.clear()
+        }
+        this.held.set(key, { until: this.now() + wait, tries })
+        waiting.add(key)
+        log('slack-error', { bot, method: error.method, code: error.code })
+      }
     }
   }
 
@@ -173,9 +249,9 @@ export class SlackBot {
     } else {
       // Direct messages outside a thread are one conversation; in a channel each message starts a thread.
       const root = threadTs ?? (kind === 'direct_message' ? null : ts)
-      const context = threadTs ? await this.context(app, channel, threadTs, ts) : []
-      // Its channels may have been narrowed since the message came.
-      if (!this.app || !hears(this.app, channel)) {
+      const context = threadTs ? await this.context(app, message, threadTs) : []
+      // Asked last: its channels may have been narrowed since the message came, or this one shared.
+      if (await this.barred(channel, 'hear')) {
         return this.slack.handle(botId, message, () => {})
       }
       try {
@@ -227,6 +303,9 @@ export class SlackBot {
     }
     this.noted.set(key, this.now())
     try {
+      if (await this.barred(channel, 'hear')) {
+        return
+      }
       await this.call('chat.postEphemeral', {
         channel,
         user: userId,
@@ -244,9 +323,9 @@ export class SlackBot {
   }
 
   /** Who someone is. A member is a full member of the bot's own workspace, and a person. */
-  private async person(app: SlackApp, userId: string, fresh = false): Promise<Person> {
+  private async person(app: SlackApp, userId: string, maxAge = PERSON_KNOWN_MS): Promise<Person> {
     const known = this.people.get(userId)
-    if (known && !fresh && this.now() - known.at < PERSON_KNOWN_MS) {
+    if (known && this.now() - known.at < maxAge) {
       return known
     }
     let user: SlackAnswer = {}
@@ -254,7 +333,7 @@ export class SlackBot {
       user = (await this.call('users.info', { user: userId })).user ?? {}
     } catch (error) {
       // Not known to Slack is not a member; not reachable is not an answer.
-      if (!(error instanceof SlackError) || error.unsure || error.badToken) {
+      if (!isRefusal(error)) {
         throw error
       }
     }
@@ -269,12 +348,71 @@ export class SlackBot {
     return person
   }
 
+  /**
+   * Why the bot may not hear or speak in a channel at this moment, or null when it may. Asked before each
+   * thing it shows there; before its words, Slack is asked anew. Throws when Slack doesn't say, and then
+   * nothing may be shown yet.
+   */
+  private async barred(channel: string, to: 'hear' | 'speak'): Promise<string | null> {
+    const { store, botId } = this.options
+    const isOff = (): boolean => {
+      const bot = store.bot(botId)
+      return !bot?.slack || !bot.connected || !hears(bot.slack, channel)
+    }
+    const { app } = this
+    const maxAge = to === 'speak' ? 0 : PLACE_KNOWN_MS
+    if (!app || isOff()) {
+      return 'bot_is_off_here'
+    }
+    if (!channel.startsWith('D')) {
+      if (!(await this.isOpen(channel, maxAge))) {
+        return 'channel_not_for_bots'
+      }
+    } else if (to === 'speak') {
+      const asker = this.slack.lastAsker(botId, channel)
+      const may = asker && (await this.person(app, asker, maxAge)).member
+      if (!may || !this.slack.mayAsk(botId, asker)) {
+        return 'asker_lost_access'
+      }
+    }
+    // The answers above took time.
+    return isOff() ? 'bot_is_off_here' : null
+  }
+
+  /** Whether a channel is this workspace's own, and the bot is in it. */
+  private async isOpen(channel: string, maxAge: number): Promise<boolean> {
+    const known = this.places.get(channel)
+    if (known && this.now() - known.at < maxAge) {
+      return known.open
+    }
+    let open = false
+    try {
+      const { channel: info } = await this.call('conversations.info', { channel })
+      open =
+        info?.id === channel &&
+        info.is_member !== false &&
+        // Pending: invited, and maybe not yet accepted. Shared within one organization is not outside it.
+        !info.is_ext_shared &&
+        !info.is_pending_ext_shared &&
+        (!info.is_shared || info.is_org_shared === true) &&
+        !info.is_mpim &&
+        !info.is_archived
+    } catch (error) {
+      if (!isRefusal(error) || error.code === 'missing_scope') {
+        throw error instanceof SlackError && error.code === 'missing_scope'
+          ? new SlackError(error.method, error.code, true)
+          : error
+      }
+    }
+    this.places.set(channel, { open, at: this.now() })
+    return open
+  }
+
   /** What was said in the thread that the chat hasn't seen, each under whose words they are. */
   private async context(
     app: SlackApp,
-    channel: string,
-    thread: string,
-    until: string
+    { channel, ts: until, receivedAt }: InboxMessage,
+    thread: string
   ): Promise<ConnectorContextItem[]> {
     const { botId } = this.options
     const { since, asked, notices } = this.slack.seenInThread(botId, app, channel, thread)
@@ -299,7 +437,8 @@ export class SlackBot {
         }
       }
     } catch (error) {
-      if (!(error instanceof SlackError) || error.unsure || error.badToken) {
+      const tooLong = error instanceof SlackError && this.now() - receivedAt > UNREAD_AFTER_MS
+      if (!isRefusal(error) && !tooLong) {
         throw error
       }
       return [{ kind: 'unreadable' }]
@@ -318,8 +457,8 @@ export class SlackBot {
     for (const { user, bot_id: bot, bot_profile: profile, text: words, ...rest } of unseen.slice(
       -MAX_CONTEXT
     )) {
-      const text = String(words).slice(0, MAX_CONTEXT_CHARS)
-      if (bot || typeof user !== 'string') {
+      const text = plainText(String(words)).slice(0, MAX_CONTEXT_CHARS)
+      if (bot || rest.app_id || typeof user !== 'string') {
         // The bot's own posts are in its chat already, unless this starts a new one.
         if (user !== app.botUserId || since === null) {
           const name = clean(String(profile?.name ?? '')).slice(0, 80)
@@ -340,27 +479,36 @@ export class SlackBot {
     return more || unseen.length > MAX_CONTEXT ? [{ kind: 'more' }, ...items] : items
   }
 
-  /** People lose access without a word from Slack: someone deactivated, or no longer in the channel.
-   *  What they asked while the bot's computer was away must not wake it. */
+  /** Access is lost without a word from Slack: someone deactivated or gone from the channel, the bot put
+   *  out of it, the channel shared. What was asked while the bot's computer was away must not wake it. */
   private async recheckWaiting(): Promise<void> {
     const { store, botId, log } = this.options
     const { app } = this
     if (!app) {
       return
     }
-    for (const { author, channel } of this.slack.waitingAuthors(botId)) {
-      const { member } = await this.person(app, author, true)
-      if (!member || !(await this.isIn(channel, author))) {
-        store.takeBack(botId, author, member ? channel : undefined)
+    await this.each(
+      this.slack.waitingAuthors(botId),
+      ({ author, channel }) => `waiting:${channel}:${author}`,
+      async ({ author, channel }) => {
+        const { member } = await this.person(app, author, 0)
+        if (!member) {
+          store.takeBack(botId, author)
+        } else if (channel.startsWith('D')) {
+          return
+        } else if (!(await this.isOpen(channel, PLACE_KNOWN_MS))) {
+          store.takeBack(botId, undefined, channel)
+        } else if (!(await this.isIn(channel, author))) {
+          store.takeBack(botId, author, channel)
+        } else {
+          return
+        }
         log('slack-access-lost', { bot: botId, channel })
       }
-    }
+    )
   }
 
   private async isIn(channel: string, userId: string): Promise<boolean> {
-    if (channel.startsWith('D')) {
-      return true
-    }
     try {
       let cursor: string | undefined
       do {
@@ -370,14 +518,12 @@ export class SlackBot {
         }
         cursor = answer.response_metadata?.next_cursor || undefined
       } while (cursor)
-      return false
     } catch (error) {
-      // Without the permission to look, there is nothing to hold against them.
-      if (error instanceof SlackError && error.code === 'missing_scope') {
-        return true
+      if (!isRefusal(error)) {
+        throw error
       }
-      throw error
     }
+    return false
   }
 
   // --- To Slack ---
@@ -385,59 +531,76 @@ export class SlackBot {
   /** Brings Slack in line with the database: replies, questions, reactions, "Working on it". */
   private async show(): Promise<void> {
     const { botId } = this.options
-    const { app } = this
-    if (!app) {
+    if (!this.app) {
       return
     }
-    for (let reply; (reply = this.slack.nextReply(botId)); ) {
-      if (!hears(app, reply.channel)) {
-        this.slack.replyDone(reply.id, false)
-        continue
-      }
-      const text = replyText(reply)
-      const parts = text === null ? [] : splitPosts(withoutBroadcasts(text))
-      let posted = true
-      for (const [index, part] of parts.entries()) {
-        posted = (await this.postOnce(`reply:${reply.id}:${index}`, reply, part)) !== null
-        if (!posted) {
-          break
+    const byThread = ({ externalId }: Thread): string => `out:${externalId}`
+    await this.each(this.slack.waitingReplies(botId), byThread, (reply) => this.postReply(reply))
+    await this.each(this.slack.untoldPrompts(botId), byThread, async (prompt) => {
+      await this.postOnce(prompt.key, prompt, QUESTION)
+    })
+    await this.each(
+      this.slack.staleReactions(botId),
+      ({ id }) => `reaction:${id}`,
+      async ({ id, channel, ts, shown, wanted }) => {
+        if (shown) {
+          await this.react('reactions.remove', channel, ts, shown)
+          this.slack.reactionShown(id, '')
+        }
+        if (wanted) {
+          await this.react('reactions.add', channel, ts, wanted)
+          this.slack.reactionShown(id, wanted)
         }
       }
-      this.slack.replyDone(reply.id, posted)
-    }
-    for (const prompt of this.slack.untoldPrompts(botId).filter((each) => hears(app, each.channel))) {
-      await this.postOnce(prompt.key, prompt, QUESTION)
-    }
-    for (const { id, channel, ts, shown, wanted } of this.slack.staleReactions(botId)) {
-      if (shown) {
-        await this.react('reactions.remove', channel, ts, shown)
-        this.slack.reactionShown(id, '')
+    )
+    await this.each(
+      this.slack.staleStatuses(botId, this.now()),
+      ({ externalId }) => `status:${externalId}`,
+      async (status) => {
+        if (status.wanted) {
+          this.slack.statusShown(status.externalId, true)
+          await this.postOnce(status.key, status, WORKING)
+        } else {
+          await this.takeDown(status.key, status)
+          this.slack.statusShown(status.externalId, false)
+        }
       }
-      if (wanted) {
-        await this.react('reactions.add', channel, ts, wanted)
-        this.slack.reactionShown(id, wanted)
+    )
+  }
+
+  private async postReply(reply: WaitingReply): Promise<void> {
+    const text = replyText(reply)
+    const parts = text === null ? [] : splitPosts(withFewMentions(withoutBroadcasts(text)))
+    if (parts.length && !reply.key.startsWith('answer:')) {
+      const { inTurn, lately } = this.slack.postedBefore(reply, this.now() - LATELY_MS)
+      const own = reply.key.startsWith('reply:') ? inTurn : 0
+      if (own + parts.length > MAX_POSTS_IN_TURN || lately + parts.length > MAX_POSTS_LATELY) {
+        const window = lately + parts.length > MAX_POSTS_LATELY ? `lately` : `turn-${reply.turnId}`
+        await this.postOnce(`limit:${reply.externalId}:${window}`, reply, TOO_MUCH)
+        this.slack.replyDone(reply.id, false)
+        return
       }
     }
-    for (const status of this.slack.staleStatuses(botId, this.now())) {
-      if (status.wanted && !hears(app, status.channel)) {
-        continue
-      }
-      if (status.wanted) {
-        this.slack.statusShown(status.externalId, true)
-        await this.postOnce(status.key, status, WORKING)
-      } else {
-        await this.takeDown(status.key, status)
-        this.slack.statusShown(status.externalId, false)
+    let posted = true
+    for (const [index, part] of parts.entries()) {
+      posted = (await this.postOnce(`reply:${reply.id}:${index}`, reply, part)) !== null
+      if (!posted) {
+        break
       }
     }
+    this.slack.replyDone(reply.id, posted)
   }
 
   private async react(method: string, channel: string, timestamp: string, name: string): Promise<void> {
+    // Taking its own reaction away is always right.
+    if (method === 'reactions.add' && (await this.barred(channel, 'hear'))) {
+      return
+    }
     try {
       await this.call(method, { channel, timestamp, name: EMOJI[name] })
     } catch (error) {
       // Already there, already gone, or the message is: nothing left to do.
-      if (!(error instanceof SlackError) || error.unsure || error.badToken) {
+      if (!isRefusal(error)) {
         throw error
       }
       if (!['already_reacted', 'no_reaction', 'message_not_found'].includes(error.code)) {
@@ -448,8 +611,8 @@ export class SlackBot {
 
   /**
    * Posts a message once, however often it is called for one key. Slack has no way to repeat a post
-   * safely, so one whose answer was lost is looked for in its thread first. Returns its ts, or null when
-   * it can't be posted.
+   * safely, so one whose result was lost is looked for in its thread first. Returns its ts, or null when
+   * it can't be posted, or may not be any more.
    */
   private async postOnce(key: string, thread: Thread, text: string): Promise<string | null> {
     const { log, botId: bot, paceMs = 1_000 } = this.options
@@ -461,13 +624,21 @@ export class SlackBot {
         return ts || null
       }
     }
+    const barred = await this.barred(channel, 'speak')
     this.slack.postStarted(key, externalId, this.now())
+    if (barred) {
+      log('slack-not-posted', { bot, key, code: barred })
+      this.slack.postGivenUp(key)
+      return null
+    }
     let answer: SlackAnswer
     try {
       answer = await this.call('chat.postMessage', {
         channel,
         thread_ts: threadTs ?? undefined,
         markdown_text: text,
+        // By which it is known again. Everyone in the workspace may read it, so it says nothing more.
+        metadata: JSON.stringify({ event_type: POST_EVENT, event_payload: { key } }),
         link_names: false,
         // Slack fetching a link would tell its site what the bot wrote.
         unfurl_links: false,
@@ -477,7 +648,7 @@ export class SlackBot {
       if (!(error instanceof SlackError) || error.unsure) {
         throw error
       }
-      if (error.badToken) {
+      if (!isRefusal(error)) {
         this.slack.postNeverLanded(key)
         throw error
       }
@@ -494,8 +665,8 @@ export class SlackBot {
   }
 
   /**
-   * Finds a post whose answer was lost: the bot's one message there that isn't on record. Null when it
-   * never landed; '' when that can't be told, and then it isn't posted again.
+   * Finds a post whose result was lost, by the key it carries. Null when it never landed; '' when that
+   * can't be told, and then it isn't posted again.
    */
   private async findLost(key: string, thread: Thread, startedAt: number): Promise<string | null> {
     const { landMs = 5_000, log, botId: bot } = this.options
@@ -507,20 +678,26 @@ export class SlackBot {
     // A minute of room for clocks that differ.
     const oldest = ((startedAt - 60_000) / 1000).toFixed(6)
     try {
+      const where = { channel, oldest, limit: 200, include_all_metadata: true }
       const { messages } = threadTs
-        ? await this.call('conversations.replies', { channel, ts: threadTs, oldest, limit: 200 })
-        : await this.call('conversations.history', { channel, oldest, limit: 200 })
-      const found = (Array.isArray(messages) ? messages : []).find(
+        ? await this.call('conversations.replies', { ...where, ts: threadTs })
+        : await this.call('conversations.history', where)
+      const unknown: SlackAnswer[] = (Array.isArray(messages) ? messages : []).filter(
         ({ user, ts }: SlackAnswer) =>
-          user === this.app?.botUserId && ts > oldest && !this.slack.isOurPost(externalId, ts)
+          user === this.app?.botUserId && ts > oldest && !this.slack.isOnRecord(externalId, ts)
       )
+      const found = unknown.find(({ metadata }) => metadata?.event_payload?.key === key)
       if (!found) {
+        // A post of ours that Slack shows without its key could be this one.
+        if (unknown.some(({ metadata }) => metadata?.event_type !== POST_EVENT)) {
+          throw new SlackError('chat.postMessage', 'post_without_key', false)
+        }
         return null
       }
       this.slack.postLanded(key, externalId, found.ts, [], this.now())
       return found.ts
     } catch (error) {
-      if (!(error instanceof SlackError) || error.unsure || error.badToken) {
+      if (!isRefusal(error)) {
         throw error
       }
       log('slack-post-unknown', { bot, key, code: error.code })
@@ -538,7 +715,7 @@ export class SlackBot {
     try {
       await this.call('chat.delete', { channel: thread.channel, ts })
     } catch (error) {
-      if (!(error instanceof SlackError) || error.unsure || error.badToken) {
+      if (!isRefusal(error)) {
         throw error
       }
       if (error.code !== 'message_not_found') {

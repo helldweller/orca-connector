@@ -188,12 +188,13 @@ test('one person cannot flood a bot', async (t) => {
 })
 
 test('disconnecting Slack in Orca clears what waits, for good', async (t) => {
-  const { slack, orca, server } = await startSlack(t)
+  const { slack, orca, server, settle } = await startSlack(t)
   await slack.say('U0OWNER', `${AT} old`)
   await until('queued', () => server.store.show('bot-1').length === 1)
   await orca.call('DELETE', '/v1/connector/bots/bot-1/slack')
   await slack.say('U0OWNER', `${AT} while disconnected`)
-  await until('told', () => slack.ephemeral.length === 1)
+  await settle()
+  assert.deepEqual(slack.ephemeral, [])
   server.store.setConnected(1, 'bot-1', true)
   assert.deepEqual(await orca.deliveries(), [])
 })

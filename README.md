@@ -37,6 +37,17 @@ npm install --prefix ~/orca-connector --omit=dev ./orca-connector-0.1.0.tgz
 ~/orca-connector/node_modules/.bin/orca-connector serve
 ```
 
+### Keep it away from the agents
+
+An agent runs commands. One that runs as the same user as this server, or in the same container, can read
+the Slack tokens and the database, and can lift every limit below with one command. A message written to
+trick it is enough. So:
+
+- Run this server as its own user, in its own container, or on another machine. Orca reaches it by its
+  address, and needs nothing else of it.
+- Share no directory between the two that either can write to, and run no script from one as root.
+- Let it out only to `slack.com` and `*.slack.com` on port 443, if you can. It calls nothing else.
+
 ## Connect a bot to Slack
 
 Each bot needs its own Slack app.
@@ -50,7 +61,7 @@ Each bot needs its own Slack app.
    line, where other programs can read them.
 
    ```sh
-   orca-connector slack add <bot id> --tokens tokens.txt --only-owner --channel C0123ABCD
+   orca-connector slack add <bot id> --tokens tokens.txt --channel C0123ABCD
    rm tokens.txt
    orca-connector serve
    ```
@@ -70,8 +81,8 @@ Restart the server after `slack add` or `slack remove`.
 | `chat:write` | Answering, the "Working on it" message, private notes |
 | `reactions:write` | 👀 on a message being worked on, ✅ once it is answered |
 | `users:read` | Telling full members from guests, bots and people of other companies |
-| `groups:history`, `groups:read` | Private channels: going on in a thread without a mention, reading what was said in it before, checking that someone is still in the channel |
-| `channels:history`, `channels:read` | The same in public channels |
+| `groups:history`, `groups:read` | Private channels: going on in a thread without a mention, reading what was said in it before, and checking before each answer that the channel isn't shared with another company and who is in it |
+| `channels:history`, `channels:read` | The same in public channels. Without them the bot doesn't work there |
 | `im:history` | Direct messages |
 
 Slack sends an app every message of the channels it is in. This server drops those that aren't for the bot
@@ -90,21 +101,25 @@ without storing or logging them.
 
 A bot can run commands on its computer, and Orca trusts this server to decide who may ask it.
 
-- The owner given to `bot add` may ask, and the people Orca lists under the bot's "Who can ask".
-- With `--only-owner`, Orca's list counts for nothing.
+- The owner given to `bot add` may ask. No one else may, unless you say `--allow-listed`: then the people
+  Orca lists under the bot's "Who can ask" may too. `--only-owner` takes that back.
 - Guests, bots, deactivated accounts and people of other companies may never ask, even when listed.
 - With `--channel`, the bot is silent everywhere else. Repeat it for more channels. `--channel dm` stands
-  for direct messages, which are off too unless listed.
-- `slack limit <bot id>` changes both at once, without a restart. It sets the whole of it: what you leave
-  out is lifted.
+  for direct messages, which are off too unless listed. `--all-channels` lifts this.
+- `slack limit <bot id>` changes these without a restart. What you leave out stays as it is, there and when
+  `slack add` brings new tokens. It holds for answers still on their way too.
+- A channel shared with another company, or a group direct message, is never heard and never answered. If
+  Slack doesn't say what a channel is, the answer waits.
 - Anyone else who mentions the bot gets a short note only they can see. What they wrote isn't stored; the
   agent may later read it in the thread, marked as from someone without access.
 - Someone who loses access, or a bot that is disconnected, also loses the messages that are still waiting.
-- One person can send a bot 30 messages in ten minutes.
+- One person can send a bot 30 messages in ten minutes. A bot can post 10 messages of its own in a turn
+  besides its answer, and one answer can mention five people.
 - A bot belongs to one computer. Another computer's token can't reach it.
 - Running `bot add` again changes a bot's owner or computer, and takes back every message still waiting.
 
-Everyone in a channel can read the answers. In a channel shared with another company, so can they.
+Everyone in a channel can read the answers. In a thread the bot takes part in, each message of someone who
+may ask is a request to it, also one meant for somebody else.
 
 ## Security
 

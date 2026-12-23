@@ -8,6 +8,15 @@ const ZERO_WIDTH_SPACE = '\u200b'
 const BROADCAST_TAG = /(<|&lt;|&#0*60;|&#x0*3c;)(?=\\*!|&excl;|&#0*33;|&#x0*21;)/gi
 const BROADCAST_NAME = /(@|&commat;|&#0*64;|&#x0*40;)(?=(?:channel|here|everyone)\b)/gi
 
+const MAX_MENTIONS = 5
+const MENTION = /(<|&lt;|&#0*60;|&#x0*3c;)(?=\\*@|&commat;|&#0*64;|&#x0*40;)/gi
+
+/** Lets one answer call on a few people; the rest are only named by their ids. */
+export function withFewMentions(text: string): string {
+  let left = MAX_MENTIONS
+  return text.replace(MENTION, (start) => (left-- > 0 ? start : `${start}${ZERO_WIDTH_SPACE}`))
+}
+
 /** Keeps a bot's words from calling a whole channel or a user group: `<!channel>`, `<!subteam^S1>`,
  *  `@here`. They read the same, with an invisible space inside. */
 export function withoutBroadcasts(text: string): string {

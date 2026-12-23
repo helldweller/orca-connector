@@ -52,7 +52,8 @@ export async function runSocket(options: SocketOptions): Promise<void> {
       const code = error instanceof SlackError ? error.code : (error as Error).message
       const stuck = (error instanceof SlackError && error.badToken) || code === 'wrong_app'
       failures++
-      wait = stuck ? NEEDS_A_PERSON_MS : delay(failures, backoffMs)
+      const limited = error instanceof SlackError ? error.retryMs : 0
+      wait = stuck ? NEEDS_A_PERSON_MS : Math.max(limited, delay(failures, backoffMs))
       if (!signal.aborted) {
         log('slack-connect-failed', { app: options.appId, code })
       }

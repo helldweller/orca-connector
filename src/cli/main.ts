@@ -6,18 +6,21 @@ import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot } from '../slack/bot.js'
 import { checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
 import { SlackStore } from '../store/slack-store.js'
-import { Refused, Store } from '../store/store.js'
+import { Refused, Store, type SlackApp } from '../store/store.js'
 
 const USAGE = `orca-connector: an unofficial connector server for Orca
 
   token issue <computer>                 make a computer's token; it is shown once
   token revoke <computer>
   bot add <bot id> --computer <computer> --owner <user id>
-  slack add <bot id> [--tokens <file>] [--only-owner] [--channel <channel id>|dm ...]
-                                         give a bot its Slack app; reads the xoxb- and xapp- tokens
-                                         from the file, or from standard input
-  slack limit <bot id> [--only-owner] [--channel <channel id>|dm ...]
-                                         set who may ask and where, at once; what is left out is lifted
+  slack add <bot id> [--tokens <file>] [limits]
+                                         give a bot its Slack app, or new tokens; reads the xoxb- and
+                                         xapp- tokens from the file, or from standard input
+  slack limit <bot id> [limits]          change who may ask and where, at once; prints the result
+    --only-owner                         only the bot's owner may ask; so it is unless you say:
+    --allow-listed                       the people Orca lists for the bot may ask too
+    --channel <channel id>|dm            only here, instead of where it was before; repeat for more
+    --all-channels                       everywhere the bot is a member, and in direct messages
   slack remove <bot id>
   serve [--host 127.0.0.1] [--port 8787] [--public-url <url>] [--keep-days 7] [--max-db-mb 500]
 
@@ -51,8 +54,10 @@ async function run(): Promise<void> {
       option: { type: 'string' },
       prompt: { type: 'string' },
       tokens: { type: 'string' },
-      'only-owner': { type: 'boolean', default: false },
-      channel: { type: 'string', multiple: true, default: [] },
+      'only-owner': { type: 'boolean' },
+      'allow-listed': { type: 'boolean' },
+      channel: { type: 'string', multiple: true },
+      'all-channels': { type: 'boolean' },
       'keep-days': { type: 'string', default: '7' },
       'max-db-mb': { type: 'string', default: '500' },
       help: { type: 'boolean', short: 'h' }
@@ -83,8 +88,24 @@ async function run(): Promise<void> {
     }
     return Number(value)
   }
-  const limits = { onlyOwner: values['only-owner'], channels: values.channel }
-  const wrong = limits.channels.find((channel) => channel !== 'dm' && !/^[CG][A-Z0-9]{2,31}$/.test(channel))
+  if (values['only-owner'] && values['allow-listed']) {
+    throw new Refused('--only-owner or --allow-listed, not both')
+  }
+  if (values.channel && values['all-channels']) {
+    throw new Refused('--channel or --all-channels, not both')
+  }
+  /** What the flags say, over what holds now: leaving one out never opens a bot to more. */
+  const limitsOver = (now: SlackApp | null): Pick<SlackApp, 'onlyOwner' | 'channels'> => {
+    const channels = values['all-channels'] ? [] : (values.channel ?? now?.channels)
+    if (!channels) {
+      throw new Refused('say where the bot may work: --channel <channel id>, or --all-channels')
+    }
+    return {
+      onlyOwner: values['only-owner'] || (!values['allow-listed'] && (now?.onlyOwner ?? true)),
+      channels
+    }
+  }
+  const wrong = values.channel?.find((channel) => channel !== 'dm' && !/^[CG][A-Z0-9]{2,31}$/.test(channel))
   if (wrong) {
     throw new Refused(`--channel is a channel id, such as C0123ABCD, or dm; not ${wrong}`)
   }
@@ -130,8 +151,11 @@ async function run(): Promise<void> {
         if (!bot) {
           throw new Refused(`no bot ${botId}; add it with: bot add`)
         }
+        limitsOver(bot.slack)
         const tokens = readTokenText(readFileSync(values.tokens ?? 0, 'utf8'))
         const { app, missing } = await checkTokens(tokens, bot.owner, SLACK_API)
+        // Channels of another workspace say nothing about this one's.
+        const limits = limitsOver(bot.slack?.teamId === app.teamId ? bot.slack : null)
         slack.setApp(botId, { ...app, ...limits })
         tokenFile.set(botId, tokens)
         print({ ...app, ...limits, notPermitted: missing })
@@ -140,6 +164,7 @@ async function run(): Promise<void> {
       }
       case 'slack limit': {
         const botId = need(args[0], 'a bot id')
+        const limits = limitsOver(store.bot(botId)?.slack ?? null)
         slack.setLimits(botId, limits)
         print(limits)
         break

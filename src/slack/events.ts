@@ -9,6 +9,7 @@ const Payload = z.object({
   type: z.literal('event_callback'),
   api_app_id: z.string(),
   team_id: z.string().optional(),
+  is_ext_shared_channel: z.boolean().nullish(),
   authorizations: z.array(z.object({ team_id: z.string().nullish() })).optional(),
   event: z.object({
     type: z.enum(['app_mention', 'message']),
@@ -20,6 +21,7 @@ const Payload = z.object({
     channel_type: z.string().optional(),
     subtype: z.string().optional(),
     bot_id: z.unknown().optional(),
+    app_id: z.unknown().optional(),
     edited: z.unknown().optional(),
     hidden: z.unknown().optional(),
     team: z.string().nullish(),
@@ -32,6 +34,10 @@ const Payload = z.object({
 /** Whether a bot listens and speaks in a channel; direct messages count as one, `dm`. */
 export const hears = ({ channels }: SlackApp, channel: string): boolean =>
   !channels.length || channels.includes(channel.startsWith('D') ? 'dm' : channel)
+
+/** Slack writes these three characters of what people type as entities, and no others. */
+export const plainText = (text: string): string =>
+  text.replace(/&(lt|gt|amp);/g, (_, name: string) => ({ lt: '<', gt: '>' })[name] ?? '&')
 
 // A message with no subtype is a person's own words; so are these. Every other one is Slack's notice of
 // something else: an edit, a deletion, a join, a bot's post.
@@ -48,12 +54,12 @@ export function readSlackEvent(
     mayAsk: (userId: string) => boolean
     takesPart: (channel: string, thread: string) => boolean
   }
-): InboxMessage | null {
+): Omit<InboxMessage, 'receivedAt'> | null {
   const read = Payload.safeParse(payload)
   if (!read.success || read.data.api_app_id !== app.appId) {
     return null
   }
-  const { event, team_id: outerTeam, authorizations } = read.data
+  const { event, team_id: outerTeam, authorizations, is_ext_shared_channel: shared } = read.data
   // The app may be installed in another workspace too; this bot's token is for one.
   if (authorizations?.length && !authorizations.some((each) => each.team_id === app.teamId)) {
     return null
@@ -61,7 +67,11 @@ export function readSlackEvent(
   const { channel, user, ts, subtype, channel_type: type } = event
   if (
     (subtype !== undefined && !SPOKEN.has(subtype)) ||
+    // Another company would read the answer.
+    shared ||
     event.bot_id ||
+    // An app can post in a person's name; those aren't the person's words.
+    event.app_id ||
     event.edited ||
     event.hidden ||
     user === app.botUserId ||
@@ -103,7 +113,7 @@ export function readSlackEvent(
   const files = (event.files ?? [])
     .slice(0, 10)
     .map(({ name }) => `[file: ${(name ?? 'unnamed').replace(/[\r\n\]]+/g, ' ').slice(0, 200)}]`)
-  const words = [event.text.replace(mention, ' ').trim(), ...files].filter(Boolean).join('\n')
+  const words = [plainText(event.text.replace(mention, ' ')).trim(), ...files].filter(Boolean).join('\n')
   if (!words && !mentioned) {
     return null
   }

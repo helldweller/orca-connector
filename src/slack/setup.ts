@@ -73,7 +73,12 @@ export class TokenFile {
       return {}
     }
     chmodSync(this.path, 0o600)
-    return JSON.parse(readFileSync(this.path, 'utf8')) as Record<string, SlackTokens>
+    try {
+      return JSON.parse(readFileSync(this.path, 'utf8')) as Record<string, SlackTokens>
+    } catch {
+      // The parser's own words would quote the file.
+      throw new Refused(`${this.path} is damaged; delete it and add the bots' Slack apps again`)
+    }
   }
 
   set(botId: string, tokens: SlackTokens | undefined): void {
