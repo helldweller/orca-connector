@@ -1053,6 +1053,177 @@ async function requestConnector(request, schema) {
   return parsed.success ? { ok: true, value: parsed.data } : failure(null);
 }
 
+// src/main/connector-cloud/connector-outbox.ts
+var RETRY_BASE_MS = 1e3;
+var RETRY_MAX_MS = 3e4;
+function connectorRetryDelayMs(failures, failure2, random, maxMs = RETRY_MAX_MS) {
+  const ceiling = Math.min(maxMs, RETRY_BASE_MS * 2 ** failures);
+  const retryAfterMs = Math.min(failure2.retryAfterMs ?? 0, CONNECTOR_MAX_RETRY_AFTER_MS);
+  return Math.max(retryAfterMs, ceiling * (0.5 + random() / 2));
+}
+var ConnectorOutbox = class {
+  constructor(options) {
+    this.options = options;
+    this.items = options.initial ?? [];
+  }
+  options;
+  items;
+  stamp = null;
+  get size() {
+    return this.items.length;
+  }
+  /** Whether an item still owed matches. */
+  holds(match) {
+    return this.items.some(match);
+  }
+  push(...items) {
+    this.replace([...this.items, ...items]);
+  }
+  /** Numbering starts again from 0 with `first` in front, keeping what `keep` accepts. */
+  restart(first, keep) {
+    this.stamp = null;
+    this.replace([...first, ...this.items.filter(keep)]);
+  }
+  /**
+   * What to send under `helloRev`. The cloud skips a number it has seen, so an untaken head goes again with
+   * the same number and items; only a taken one, or a new hello, numbers the next.
+   */
+  next(helloRev) {
+    let stamp = this.stamp;
+    if (stamp?.helloRev !== helloRev || stamp.size === 0) {
+      if (this.items.length === 0) {
+        return null;
+      }
+      stamp = this.stamp = {
+        helloRev,
+        seq: stamp?.helloRev === helloRev ? stamp.seq + 1 : 0,
+        size: Math.max(1, Math.min(this.options.headSize(this.items), this.items.length))
+      };
+      this.options.onStamped?.(this.items.slice(0, stamp.size), stamp);
+    }
+    return { stamp, batch: this.items.slice(0, stamp.size) };
+  }
+  /** The cloud took `stamp`'s head under the hello still current; a superseded stamp changes nothing. */
+  accepted(stamp) {
+    if (this.stamp !== stamp) {
+      return;
+    }
+    const batch = this.items.splice(0, stamp.size);
+    this.stamp = { ...stamp, size: 0 };
+    this.notify();
+    this.options.onAccepted?.(batch, stamp);
+  }
+  /**
+   * The cloud refused `stamp`'s head as too large or malformed, which no retry fixes: it goes again as its
+   * first half, same number. A single item is dropped instead; returns it so the caller can say so.
+   */
+  refused(stamp, failure2) {
+    if (this.stamp !== stamp) {
+      return null;
+    }
+    if (stamp.size > 1) {
+      const halved = this.stamp = { ...stamp, size: Math.ceil(stamp.size / 2) };
+      this.options.onSplit?.(this.items.slice(0, stamp.size), stamp, halved);
+      return null;
+    }
+    const [dropped] = this.items.splice(0, 1);
+    this.stamp = { ...stamp, size: 0 };
+    this.notify();
+    if (dropped !== void 0) {
+      this.options.onDropped?.(dropped, stamp, failure2);
+    }
+    return dropped ?? null;
+  }
+  replace(items) {
+    this.items = this.options.bound ? this.options.bound(items, this.stamp?.size ?? 0) : items;
+    this.notify();
+  }
+  notify() {
+    this.options.onChange?.(this.items);
+  }
+};
+var isRefusedAsSent = (failure2) => failure2.status === 413 || failure2.status === 400 || failure2.error === "reply_not_accepted";
+var ConnectorOutboxSender = class {
+  constructor(outbox, send, helloRev, random) {
+    this.outbox = outbox;
+    this.send = send;
+    this.helloRev = helloRev;
+    this.random = random;
+  }
+  outbox;
+  send;
+  helloRev;
+  random;
+  sending = false;
+  warned = false;
+  failures = 0;
+  retry = null;
+  /** Sends what is owed, unless a backoff is pending. */
+  flush() {
+    if (!this.retry) {
+      void this.drain();
+    }
+  }
+  /** A new hello: send now, whatever the last one's backoff. */
+  resume() {
+    this.failures = 0;
+    this.stop();
+    void this.drain();
+  }
+  stop() {
+    if (this.retry) {
+      clearTimeout(this.retry);
+      this.retry = null;
+    }
+  }
+  async drain() {
+    if (this.sending) {
+      return;
+    }
+    this.sending = true;
+    try {
+      for (let helloRev = this.helloRev(); helloRev !== null; helloRev = this.helloRev()) {
+        const head = this.outbox.next(helloRev);
+        if (!head) {
+          return;
+        }
+        const failure2 = await this.send(head.batch, helloRev, head.stamp.seq);
+        if (this.helloRev() !== helloRev) {
+          continue;
+        }
+        if (failure2 && isRefusedAsSent(failure2)) {
+          this.dropped(this.outbox.refused(head.stamp, failure2));
+          continue;
+        }
+        if (failure2) {
+          this.scheduleRetry(failure2);
+          return;
+        }
+        this.failures = 0;
+        this.outbox.accepted(head.stamp);
+      }
+    } finally {
+      this.sending = false;
+    }
+  }
+  dropped(item) {
+    if (item !== null && !this.warned) {
+      this.warned = true;
+      console.warn("[connector] Orca Cloud refused an item that cannot be sent; dropped it");
+    }
+  }
+  scheduleRetry(failure2) {
+    this.retry = setTimeout(
+      () => {
+        this.retry = null;
+        void this.drain();
+      },
+      connectorRetryDelayMs(this.failures++, failure2, this.random)
+    );
+    this.retry.unref?.();
+  }
+};
+
 // src/shared/connector-action-contract.ts
 import * as z16 from "zod";
 
@@ -2056,6 +2227,8 @@ export {
   ConnectorBotSlackViaOrcaResponse,
   ConnectorDelivery,
   ConnectorHelloResponse,
+  ConnectorOutbox,
+  ConnectorOutboxSender,
   ConnectorPollResponse,
   ConnectorReplyResponse,
   requestConnector

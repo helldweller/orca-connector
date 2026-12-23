@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtempSync, rmSync, statSync } from 'node:fs'
+import { chmodSync, mkdtempSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
@@ -51,8 +51,12 @@ test('end to end through the command line, across a killed server', { timeout: 6
   // Killed after handing the message out; Orca confirms it to the next process.
   server!.kill('SIGKILL')
   await once(server!, 'exit')
+  // As a file restored from a backup may be, with the log a killed server leaves beside it.
+  const files = [db, `${db}-wal`, `${db}-shm`]
+  files.forEach((file) => chmodSync(file, 0o644))
   orca.origin = await serve()
   await orca.accept(start)
+  assert.deepEqual(files.map((file) => statSync(file).mode & 0o777), [0o600, 0o600, 0o600])
   await orca.answer(start, 'General Kenobi.')
 
   const [shown] = JSON.parse(await cli('show', 'bot-1', '--conversation', sent.conversation))

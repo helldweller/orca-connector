@@ -65,6 +65,7 @@ A bot can run commands on its computer, and Orca trusts this server to decide wh
 - The people Orca lists under the bot's "Who can ask" may too. Orca sends that list; this server only
   reads it. Someone taken off it also loses the messages that are still waiting.
 - A bot belongs to one computer. Another computer's token can't reach it.
+- Running `bot add` again changes a bot's owner or computer, and takes back every message still waiting.
 
 The commands above are for whoever runs the server: `--as` says who is asking, and nothing proves it.
 
@@ -77,8 +78,8 @@ The commands above are for whoever runs the server: `--as` says who is asking, a
   server with `--public-url https://connector.example.net`. The proxy must allow a response to stay
   silent for 60 seconds, and request bodies of 4 MB.
 - Logs hold ids and outcomes, never tokens or message text.
-- The database does hold message text, and nothing is deleted from it yet. It is created readable only by
-  the user who runs the server.
+- The database does hold message text, and nothing is deleted from it yet. Every command makes it
+  readable only by the user who runs it.
 
 ## What works
 

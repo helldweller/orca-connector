@@ -24,6 +24,15 @@ const Hello = z.object({
   orcaVersion: z.string().max(64),
   bots: z.array(z.unknown()).max(CONNECTOR_LIMITS.maxHelloBots).optional()
 })
+// Bounds on one request's work, all above what Orca v1.4.321 sends: 100 acks, and as many events as fit
+// in 1 MB, where the smallest it queues without bound takes about 230 bytes. A batch over its bound gets
+// 413, which Orca answers by sending the first half, so even a larger one would get through.
+const MAX_ACKS = 1_000
+const MAX_EVENTS = 5_000
+// Orca puts no bound on what an agent posts. This holds a 32 KB answer with thirty review notes folded in.
+const MAX_REPLY_BYTES = 128 * 1024
+const STOP_GRACE_MS = 3_000
+
 const HelloBot = ConnectorBotSchema.pick({ id: true, agent: true, members: true })
 const Poll = z.object({ v: z.literal(1), helloRev: SequenceSchema })
 const Acks = Poll.extend({ acks: z.array(z.unknown()) })
@@ -52,7 +61,9 @@ type Answer = { status: number; body?: unknown }
 const NO_CONTENT: Answer = { status: 204 }
 const NO_SUCH_ROUTE: Answer = { status: 404 }
 const refusal = (status: number, error: string): Answer => ({ status, body: { error } })
+const INVALID_TOKEN = refusal(401, 'invalid_token')
 const INVALID = refusal(400, 'invalid_request')
+const TOO_LARGE = refusal(413, 'request_too_large')
 const HELLO_REQUIRED = refusal(409, 'hello_required')
 
 const CONNECTED_PAGE = `<!doctype html><meta charset="utf-8"><title>Connected</title>
@@ -60,12 +71,14 @@ const CONNECTED_PAGE = `<!doctype html><meta charset="utf-8"><title>Connected</t
 
 export function createConnectorServer(options: ConnectorServerOptions): {
   server: Server
-  /** Answers held polls and stops taking requests. */
+  /** Answers held polls and stops taking requests, dropping any still unfinished after 3 seconds. */
   stop: () => Promise<void>
 } {
   const { store, log, publicUrl, now = Date.now, tickMs = 250 } = options
   const holdMs = options.holdMs ?? CONNECTOR_LIMITS.initialPollHoldMs
   let stopping = false
+  // Orca holds one poll at a time, so a computer's newer poll means it gave the older one up.
+  const held = new Map<number, AbortController>()
 
   const hello = (computer: number, body: unknown): Answer => {
     const said = Hello.safeParse(body)
@@ -92,8 +105,9 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       body: { v: 1, serverNow: now(), holdMs, deliveries: [], ...more }
     })
     const until = performance.now() + holdMs
+    const mine = new AbortController()
     // A computer that hung up must not be handed work.
-    while (!response.destroyed) {
+    while (!response.destroyed && !mine.signal.aborted) {
       const work = store.poll(computer, asked.data.helloRev, now())
       if (!work) {
         return HELLO_REQUIRED
@@ -117,9 +131,17 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       if (performance.now() >= until) {
         break
       }
-      await sleep(tickMs)
+      if (held.get(computer) !== mine) {
+        held.get(computer)?.abort()
+        held.set(computer, mine)
+      }
+      await sleep(tickMs, undefined, { signal: mine.signal }).catch(() => {})
     }
-    return answer({})
+    if (held.get(computer) === mine) {
+      held.delete(computer)
+    }
+    // Were it still listening after all, it waits up to 20 s before it polls again.
+    return answer(mine.signal.aborted ? { control: { reconnect: true } } : {})
   }
 
   const acks = (computer: number, body: unknown): Answer => {
@@ -127,11 +149,15 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     if (!sent.success) {
       return INVALID
     }
+    if (sent.data.acks.length > MAX_ACKS) {
+      return TOO_LARGE
+    }
     const read = sent.data.acks.flatMap((ack) => Ack.safeParse(ack).data ?? [])
-    if (!store.acks(computer, sent.data.helloRev, read)) {
+    const applied = store.acks(computer, sent.data.helloRev, read)
+    if (!applied) {
       return HELLO_REQUIRED
     }
-    for (const ack of read) {
+    for (const ack of applied) {
       const outcome = ack.step === 'done' ? ack.result.outcome : undefined
       log('ack', { computer, deliveryId: ack.deliveryId, step: ack.step, outcome })
     }
@@ -143,13 +169,16 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     if (!sent.success) {
       return INVALID
     }
+    if (sent.data.events.length > MAX_EVENTS) {
+      return TOO_LARGE
+    }
     const { helloRev, seq } = sent.data
     const read = readEvents(sent.data.events)
     if (!store.events(computer, helloRev, seq, read.events)) {
       return HELLO_REQUIRED
     }
-    const kinds = read.events.map((event) => event.kind).join(',')
-    log('events', { computer, seq, kinds, dropped: read.dropped })
+    const kinds = [...new Set(read.events.map((event) => event.kind))].join(',')
+    log('events', { computer, seq, count: read.events.length, kinds, dropped: read.dropped })
     return NO_CONTENT
   }
 
@@ -157,6 +186,9 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     const reply = ConnectorReplyRequestSchema.safeParse(body)
     if (!reply.success) {
       return INVALID
+    }
+    if (Buffer.byteLength(reply.data.text) > MAX_REPLY_BYTES) {
+      return TOO_LARGE
     }
     const id = store.postReply(computer, reply.data)
     log('reply', { computer, saved: id ?? undefined })
@@ -241,8 +273,8 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   const answerTo = async (request: IncomingMessage, response: ServerResponse): Promise<Answer> => {
     const token = /^Bearer (\S+)$/.exec(request.headers.authorization ?? '')?.[1]
     const computer = token ? store.authenticate(token) : null
-    if (computer === null) {
-      return refusal(401, 'invalid_token')
+    if (!token || computer === null) {
+      return INVALID_TOKEN
     }
     const url = new URL(request.url ?? '/', 'http://connector')
     const route = `${request.method} ${url.pathname}`
@@ -256,8 +288,12 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       return NO_CONTENT
     }
     const body = await readBody(request)
-    if (body === TOO_LARGE) {
-      return refusal(413, 'request_too_large')
+    // A body can take minutes to arrive, and the token may have been revoked meanwhile.
+    if (store.authenticate(token) !== computer) {
+      return INVALID_TOKEN
+    }
+    if (body === OVERSIZED) {
+      return TOO_LARGE
     }
     if (bot) {
       return botRoute(computer, bot, `${request.method} ${rest}`, url.searchParams, body)
@@ -320,6 +356,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
         stopping = true
         server.close(() => resolve())
         server.closeIdleConnections()
+        setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS).unref()
       })
   }
 }
@@ -332,7 +369,7 @@ function decoded(part: string): string {
   }
 }
 
-const TOO_LARGE = Symbol('too large')
+const OVERSIZED = Symbol('oversized')
 
 /** The request's JSON; undefined for none or unreadable, which every schema refuses. */
 async function readBody(request: IncomingMessage): Promise<unknown> {
@@ -346,7 +383,7 @@ async function readBody(request: IncomingMessage): Promise<unknown> {
     }
   }
   if (size > CONNECTOR_LIMITS.maxRequestBytes) {
-    return TOO_LARGE
+    return OVERSIZED
   }
   try {
     return JSON.parse(Buffer.concat(chunks).toString('utf8'))

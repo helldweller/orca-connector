@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import { ConnectorEventSchema, ConnectorPendingPromptSchema } from '../contract/event-messages.js'
+import { CONNECTOR_LIMITS } from '../contract/connector-limits.js'
 import { ConnectorConversationSchema } from '../contract/connector-wire-scalars.js'
 import { EpochMsSchema, OpaqueIdSchema } from '../contract/wire-scalars.js'
 import type { ReadEvent } from '../store/store.js'
@@ -27,7 +28,9 @@ export function readEvents(raw: readonly unknown[]): { events: ReadEvent[]; drop
       dropped++
       return []
     }
-    const conversations = snapshot.data.conversations.flatMap((entry) => {
+    // As many as Orca puts in one, newest first.
+    const listed = snapshot.data.conversations.slice(0, CONNECTOR_LIMITS.maxSnapshotConversations)
+    const conversations = listed.flatMap((entry) => {
       const read = SnapshotEntry.safeParse(entry)
       if (!read.success) {
         dropped++

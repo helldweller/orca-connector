@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Copies the connector protocol out of Orca at one release tag:
 #   src/contract/               the schemas the server uses, as they are but for one import path
-#   test/orca-client.generated.mjs  the reader Orca's own client puts answers through, bundled
+#   test/orca-client.generated.mjs  how Orca's own client reads answers and sends batches, bundled
 # Usage: scripts/update-contract.sh v1.4.321
 set -euo pipefail
 tag=${1:?usage: scripts/update-contract.sh <orca release tag>}
@@ -36,9 +36,10 @@ Copied from [stablyai/orca](https://github.com/stablyai/orca) at tag \`$tag\` (c
 [LICENSE](LICENSE). Do not edit by hand: run \`scripts/update-contract.sh <tag>\`.
 EOF
 
-# Orca's client-side reader, for the tests only.
+# Orca's client side, for the tests only.
 cat > entry.ts <<'EOF'
 export { requestConnector } from './src/main/connector-cloud/connector-cloud-request'
+export { ConnectorOutbox, ConnectorOutboxSender } from './src/main/connector-cloud/connector-outbox'
 export {
   ConnectorDelivery,
   ConnectorHelloResponse,

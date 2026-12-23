@@ -1,4 +1,5 @@
 #!/usr/bin/env -S node --disable-warning=ExperimentalWarning
+import { chmodSync, existsSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
 import { createConnectorServer, type Log } from '../host/server.js'
@@ -60,6 +61,11 @@ function run(): void {
 
   // The file holds people's messages: only its owner may read it.
   process.umask(0o077)
+  for (const file of [values.db, `${values.db}-wal`, `${values.db}-shm`]) {
+    if (existsSync(file)) {
+      chmodSync(file, 0o600)
+    }
+  }
   const store = new Store(values.db)
   if (command === 'serve') {
     serve(store, values.host, Number(values.port), values['public-url'])

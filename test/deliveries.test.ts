@@ -169,6 +169,58 @@ test('losing access takes back what is still waiting', async (t) => {
   assert.deepEqual(server.states(conversation), ['start blocked'])
 })
 
+test('changing the owner takes back what is waiting, so no one is delivered as the owner they were', async (t) => {
+  const server = await startServer(t)
+  const orca = await connectOrca(server, [OWNER])
+  const { conversation } = server.ask('one')
+  const [start] = await orca.deliveries()
+  await orca.accept(start!)
+  server.store.addBot('bot-1', 'desk', OWNER)
+  server.ask('taken by Orca', conversation)
+  const [send] = await orca.deliveries()
+  await orca.ack(received(send!))
+  const waiting = server.ask('still waiting')
+
+  server.store.addBot('bot-1', 'desk', 'U0NEWOWNER')
+  assert.deepEqual(await orca.deliveries(), [])
+  assert.deepEqual(server.states(waiting.conversation), ['start blocked'])
+  // The chat turns out to be gone: the restart says who the author is now.
+  await orca.ack(done(send!, { outcome: 'refused', reason: 'chat_gone' }))
+  const [restart] = await orca.deliveries()
+  assert.equal((restart!.asker as { role: string }).role, 'member')
+})
+
+test('a message taken back is not restarted when its chat turns out to be gone', async (t) => {
+  const server = await startServer(t)
+  const orca = await connectOrca(server, [OWNER])
+  const { conversation } = server.ask('one')
+  const [start] = await orca.deliveries()
+  await orca.accept(start!)
+  server.ask('two', conversation)
+  const [send] = await orca.deliveries()
+  server.store.addBot('bot-1', 'desk', 'U0NEWOWNER')
+  await orca.ack(done(send!, { outcome: 'refused', reason: 'chat_gone' }))
+  assert.deepEqual(await orca.deliveries(), [])
+})
+
+test('moving a bot to another computer runs nothing twice', async (t) => {
+  const server = await startServer(t)
+  const orca = await connectOrca(server)
+  const { conversation } = server.ask('once only')
+  const waiting = server.ask('not taken yet')
+  const [first] = await orca.deliveries()
+  const token = server.store.issueToken('laptop')
+  server.store.addBot('bot-1', 'laptop', OWNER)
+  await orca.accept(first!)
+  const other = await connectOrca({ origin: server.origin, token })
+  server.clock.ahead += 30_000
+  assert.deepEqual(await other.deliveries(), [])
+  assert.deepEqual(
+    [conversation, waiting.conversation].flatMap(server.states),
+    ['start blocked', 'start blocked']
+  )
+})
+
 test('a bot is woken only while its computer lists it and its Slack is connected', async (t) => {
   const server = await startServer(t)
   assert.throws(() => server.ask('too early'), /not connected yet/)

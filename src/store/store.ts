@@ -73,6 +73,11 @@ CREATE TABLE IF NOT EXISTS replies (
   text TEXT,
   UNIQUE (external_id, key)
 ) STRICT;
+-- The words are in the index so that finding a reply never means reading a whole turn's replies.
+CREATE INDEX IF NOT EXISTS replies_by_turn ON replies (external_id, turn_id, text)
+  WHERE turn_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS replies_by_answer ON replies (external_id, answer_delivery_id, text)
+  WHERE answer_delivery_id IS NOT NULL;
 `
 
 // Until there is a Slack to ask, a bot's workspace, app and user are made up from its id.
@@ -180,13 +185,22 @@ export class Store {
     }
   }
 
-  /** Adds a bot, or changes its owner or computer. */
+  /** Adds a bot, or changes its owner or computer. A change takes back what is still waiting: it was
+   *  asked with the old owner's say, and the old computer may already be running it. */
   addBot(botId: string, computer: string, owner: string): void {
     this.tx(() => {
       const row = this.get<{ id: number }>('SELECT id FROM computers WHERE name = ?', computer)
       if (!row) {
         throw new Refused(`no computer named ${computer}; issue it a token first`)
       }
+      this.run(
+        `UPDATE deliveries SET state = 'blocked' WHERE state IN ('queued', 'leased')
+           AND external_id IN (SELECT c.external_id FROM conversations c JOIN bots b ON b.id = c.bot_id
+             WHERE b.id = ? AND (b.owner <> ? OR b.computer_id <> ?))`,
+        botId,
+        owner,
+        row.id
+      )
       // On another computer the bot waits for that one's hello and Connect Slack.
       this.run(
         `INSERT INTO bots (id, computer_id, owner) VALUES (?, ?, ?)
@@ -198,7 +212,6 @@ export class Store {
         row.id,
         owner
       )
-      this.blockLostAccess(botId)
     })
   }
 
@@ -253,7 +266,7 @@ export class Store {
     if (!mayAsk(bot, userId)) {
       throw new Refused(`${userId} may not ask ${botId}`)
     }
-    return { bot, role: userId === bot.owner ? 'owner' : 'member' }
+    return { bot, role: roleOf(bot, userId) }
   }
 
   /** What someone asked before losing access must not wake the bot after. */
@@ -530,12 +543,17 @@ export class Store {
     })
   }
 
-  /** False under any hello but the current one, with nothing applied. */
-  acks(computerId: number, helloRev: number, acks: ConnectorAcksRequest['acks']): boolean {
+  /** The acks that changed something; null under any hello but the current one, with nothing applied. */
+  acks(
+    computerId: number,
+    helloRev: number,
+    acks: ConnectorAcksRequest['acks']
+  ): ConnectorAcksRequest['acks'] | null {
     return this.tx(() => {
       if (!this.isCurrent(computerId, helloRev)) {
-        return false
+        return null
       }
+      const applied: ConnectorAcksRequest['acks'] = []
       for (const ack of acks) {
         const delivery = this.get<{ external_id: string; body: string; author: string; state: string }>(
           `SELECT d.* FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
@@ -544,9 +562,10 @@ export class Store {
           computerId
         )
         // The first done wins, and a received that lands after it changes nothing.
-        if (!delivery || delivery.state === 'done') {
+        if (!delivery || delivery.state === 'done' || delivery.state === ack.step) {
           continue
         }
+        applied.push(ack)
         if (ack.step === 'received') {
           this.run(`UPDATE deliveries SET state = 'received' WHERE id = ?`, ack.deliveryId)
           continue
@@ -556,17 +575,17 @@ export class Store {
           JSON.stringify(ack.result),
           ack.deliveryId
         )
-        this.settle(JSON.parse(delivery.body) as ConnectorDelivery, delivery.author, ack.result)
+        this.settle(delivery, ack.result)
       }
-      return true
+      return applied
     })
   }
 
   private settle(
-    delivery: ConnectorDelivery,
-    author: string,
+    { body, author, state }: { body: string; author: string; state: string },
     result: ConnectorDeliveryResult
   ): void {
+    const delivery = JSON.parse(body) as ConnectorDelivery
     const { externalId } = delivery.conversation
     const accepted = result.outcome === 'accepted'
     const reason = result.outcome === 'refused' ? result.reason : null
@@ -589,8 +608,9 @@ export class Store {
       const bot = this.readBot(
         this.get('SELECT * FROM bots WHERE id = ?', this.botIdOf(externalId))
       )
-      if (bot?.agent && mayAsk(bot, author)) {
-        const { text, asker, askedAt, expiresAt, seq } = delivery
+      if (bot?.agent && state !== 'blocked' && mayAsk(bot, author)) {
+        const { text, askedAt, expiresAt, seq } = delivery
+        const asker = delivery.asker && { ...delivery.asker, role: roleOf(bot, author) }
         this.enqueue(
           externalId,
           author,
@@ -783,13 +803,17 @@ export class Store {
   ): number {
     const { key, turnId, answerDeliveryId, outcome, text } = reply
     const saved = this.get<{ id: number }>(
-      `SELECT id FROM replies WHERE external_id = ?
-         AND (key = ? OR (text = ? AND (turn_id = ? OR answer_delivery_id = ?)))`,
+      `SELECT id FROM replies WHERE external_id = ?1 AND key = ?2
+       UNION ALL
+       SELECT id FROM replies WHERE external_id = ?1 AND turn_id = ?3 AND text = ?5
+       UNION ALL
+       SELECT id FROM replies WHERE external_id = ?1 AND answer_delivery_id = ?4 AND text = ?5
+       LIMIT 1`,
       externalId,
       key,
-      text ?? '',
       turnId ?? -1,
-      answerDeliveryId ?? ''
+      answerDeliveryId ?? '',
+      text ?? ''
     )
     return (
       saved?.id ??
@@ -839,6 +863,9 @@ function startOf(bot: Bot) {
 
 const mayAsk = (bot: Bot, userId: string): boolean =>
   canAskBot({ ownerUserId: bot.owner, members: bot.members }, userId)
+
+const roleOf = (bot: Bot, userId: string): ConnectorAsker['role'] =>
+  userId === bot.owner ? 'owner' : 'member'
 
 const optionsOf = (prompt: ConnectorPendingPrompt): string[] =>
   prompt.kind === 'unsupported' ? [] : prompt.options.map((option) => option.id)
