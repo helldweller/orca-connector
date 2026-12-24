@@ -115,11 +115,11 @@ export class FakeSlack {
   }
 
   /** Sends an event the way Slack does: to one connection, again while it isn't acknowledged. */
-  async deliver(payload: object, tries = 40): Promise<void> {
+  async deliver(payload: object, type = 'events_api', tries = 40): Promise<void> {
     const envelope_id = `e${this.envelopes++}`
     for (let left = tries; left > 0; left--) {
       const socket = [...this.sockets].at(-1)
-      socket?.send(JSON.stringify({ type: 'events_api', envelope_id, payload }))
+      socket?.send(JSON.stringify({ type, envelope_id, payload }))
       for (let wait = 0; wait < 10; wait++) {
         await sleep(5)
         if (this.acked.has(envelope_id)) {
@@ -135,6 +135,57 @@ export class FakeSlack {
     const message = this.write(user, text, more)
     await this.deliver(this.event({ channel_type: 'group', ...message }))
     return message
+  }
+
+  /** What a message of the bot's says, block by block, as one text. */
+  read(message: Message): string {
+    const texts: string[] = []
+    const walk = (node: unknown): void => {
+      if (Array.isArray(node)) {
+        node.forEach(walk)
+      } else if (typeof node === 'object' && node !== null) {
+        const { type, text, user_id: user } = node as Record<string, unknown>
+        if (type !== 'button') {
+          texts.push(typeof text === 'string' ? text : user ? `<@${String(user)}>` : '')
+          Object.values(node).forEach(walk)
+        }
+      }
+    }
+    walk((message.blocks as object[]).filter((block) => (block as { type: string }).type !== 'context'))
+    return texts.join('')
+  }
+
+  buttons(message: Message | undefined): { action_id: string; value: string; text: { text: string } }[] {
+    const blocks = (message?.blocks ?? []) as { type: string; elements: never[] }[]
+    return blocks.filter(({ type }) => type === 'actions').flatMap(({ elements }) => elements)
+  }
+
+  /** The event Slack makes of a press of a button that says `label`. */
+  press(message: Message, label: string, user: string, more: object = {}) {
+    const button = this.buttons(message).find(({ text }) => text.text === label)
+    if (!button) {
+      throw new Error(`no button ${label}`)
+    }
+    return {
+      type: 'block_actions',
+      api_app_id: APP,
+      team: { id: TEAM },
+      user: { id: user, team_id: TEAM },
+      container: {
+        type: 'message',
+        channel_id: message.channel,
+        message_ts: message.ts,
+        thread_ts: message.thread_ts,
+        is_ephemeral: false
+      },
+      actions: [{ type: 'button', action_id: button.action_id, value: button.value, action_ts: this.nextTs() }],
+      ...more
+    }
+  }
+
+  /** Someone presses a button, and the bot hears of it. */
+  click(message: Message, label: string, user = 'U0OWNER'): Promise<void> {
+    return this.deliver(this.press(message, label, user), 'interactive')
   }
 
   private async answer(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -200,15 +251,24 @@ export class FakeSlack {
         return { ok: true, messages }
       }
       case 'chat.postMessage': {
-        const posted = this.write(BOT, args.markdown_text ?? '', {
+        const posted = this.write(BOT, args.markdown_text ?? args.text ?? '', {
           channel,
           // By the wall clock, as Slack's are.
           ts: `${(Date.now() / 1000).toFixed(3)}${String(this.clock++ % 1000).padStart(3, '0')}`,
           bot_id: 'B0BOT',
+          ...(args.blocks ? { blocks: JSON.parse(args.blocks) } : {}),
           ...(args.metadata ? { metadata: JSON.parse(args.metadata) } : {}),
           ...(args.thread_ts ? { thread_ts: args.thread_ts } : {})
         })
         return { ok: true, channel, ts: posted.ts }
+      }
+      case 'chat.update': {
+        const message = this.messages.find((each) => each.channel === channel && each.ts === ts)
+        if (!message) {
+          return no('message_not_found')
+        }
+        Object.assign(message, { text: args.text, blocks: JSON.parse(args.blocks!) })
+        return { ok: true, channel, ts }
       }
       case 'chat.postEphemeral':
         this.ephemeral.push({ channel, user, text: args.text!, thread_ts: args.thread_ts! })

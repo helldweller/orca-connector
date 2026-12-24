@@ -6,7 +6,7 @@ service, so messages for your bots go through a machine you run. It connects bot
 > **Unofficial.** This project is not made or supported by the makers of Orca or Slack. It speaks Orca's
 > internal connector protocol, which can change in any release. It is written against Orca v1.4.321.
 
-> **Early.** Slack works in words: mentions, threads, direct messages, answers. Buttons, files,
+> **Early.** Mentions, threads, direct messages, answers, and buttons for questions and Stop work. Files,
 > `orca slack` commands and Slack automations don't work yet.
 
 Orca itself has no setting for another connector server. You need a build of Orca that sends its
@@ -75,7 +75,8 @@ Each bot needs its own Slack app.
    starts asking for messages only after this step.
 6. Invite the bot to its channel: `/invite @My Orca bot`.
 
-Restart the server after `slack add` or `slack remove`.
+Restart the server after `slack add` or `slack remove`. If you made the app before there were buttons, turn
+on Interactivity & Shortcuts in its settings; it needs no address and no new token.
 
 | Permission | What it is for |
 | --- | --- |
@@ -98,8 +99,15 @@ names the permission to add. Install the app again after adding it.
 - Mention the bot to start. It answers in the thread, and goes on there without another mention. Direct
   messages need none.
 - In a thread, the agent is also given what was said before, marked by who may ask it and who may not.
-- "Working on it…" goes once there is an answer. An ending without one is said in words.
-- When the agent asks for a decision, the thread says so. Answer it in Orca.
+- "Working on it…" goes once there is an answer. An ending without one is said in words. Its **Stop** button
+  stops the turn that was running when it was pressed, and no later one.
+- When the agent asks for permission or a choice, the thread shows the question with a button for each
+  option. Once it is answered, in Slack or in Orca, or its turn is over, the buttons go and the message says
+  what was chosen and by whom.
+- Words are never an answer. "Yes" in the thread is a message like any other: Orca keeps it until the
+  question is closed, then gives it to the agent.
+- A question shown only in part can't be answered from Slack. Orca cuts long commands, and nobody should
+  allow what they can't see. Characters that would hide part of a command are written out.
 - A bot's words never notify a whole channel or a user group.
 
 ## Who can wake a bot
@@ -116,6 +124,9 @@ A bot can run commands on its computer, and Orca trusts this server to decide wh
   with Slack first. Taking one away, or going back to `--only-owner`, asks nothing and works offline.
 - A channel shared with another company, or a group direct message, is never heard and never answered. If
   Slack doesn't say what a channel is, the answer waits.
+- Only the owner can press the buttons, whoever else may ask. The server goes by who Slack says pressed, and
+  checks again that they are a full member and that the bot is still allowed in the channel. Anyone else gets
+  a note only they can see.
 - Anyone else who mentions the bot gets a short note only they can see. What they wrote isn't stored; the
   agent may later read it in the thread, marked as from someone without access.
 - Someone who loses access, or a bot that is disconnected, also loses the messages that are still waiting.

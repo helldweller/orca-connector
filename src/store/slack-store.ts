@@ -1,5 +1,6 @@
 // What the Slack side keeps: each bot's app, the messages Slack sent, and what is still to be shown there.
-import { mayAsk, Refused, type SlackApp, type SlackSource, type Store } from './store.js'
+import type { ConnectorPendingPrompt } from '../contract/event-messages.js'
+import { mayAsk, Refused, STOPPING, type SlackApp, type SlackSource, type Store } from './store.js'
 
 export type InboxMessage = {
   receivedAt: number
@@ -24,10 +25,35 @@ export type WaitingReply = {
   text: string | null
   detail: string | null
 }
+/** A button someone pressed; what it was for is looked up by its message. */
+export type Press = {
+  channel: string
+  messageTs: string
+  actionTs: string
+  userId: string
+  threadTs: string | null
+  action: 'answer' | 'stop'
+  value: string
+}
+export type WaitingPress = Press & { turnId: number | null; receivedAt: number }
+/** A question and all that decides what its card says. */
+export type PromptRow = Thread & {
+  key: string
+  promptId: string
+  body: string
+  open: number
+  closed: 'answered' | 'elsewhere' | 'gone' | null
+  answeredWith: string | null
+  shown: string | null
+  /** Of the last answer given from here. */
+  answer: { state: string; outcome: string | null; optionId: string; by: string } | null
+}
 export type Thread = { externalId: string; channel: string; threadTs: string | null }
 export type Reaction = { id: string; channel: string; ts: string; shown: string; wanted: string }
 
 const THREAD = 'c.external_id AS externalId, c.channel, c.thread_ts AS threadTs'
+// Of the message that shows question `p` of conversation `c`.
+const PROMPT_KEY = `'prompt:' || c.external_id || ':' || p.prompt_id`
 // A request still going on: taken by its computer, not yet over.
 const RUNNING = `d.slack_ts IS NOT NULL AND d.ended IS NULL AND d.state IN ('received', 'done')`
 // A computer polls at least once a minute; one quiet for longer isn't working on anything we know of.
@@ -98,6 +124,7 @@ export class SlackStore {
     store.run(`UPDATE deliveries SET slack_ts = NULL WHERE slack_ts IS NOT NULL AND ${theirs}`, botId)
     store.run('UPDATE conversations SET channel = NULL, status_on = 0 WHERE bot_id = ?', botId)
     store.run('UPDATE slack_inbox SET handled = 1, text = NULL WHERE bot_id = ? AND handled = 0', botId)
+    store.run('UPDATE slack_presses SET handled = 1 WHERE bot_id = ? AND handled = 0', botId)
   }
 
   /** Narrower limits also hold for what is already waiting. */
@@ -256,15 +283,112 @@ export class SlackStore {
     this.store.run('UPDATE replies SET posted = ? WHERE id = ?', posted ? 1 : 2, id)
   }
 
-  /** Open questions their thread hasn't been told of. */
-  untoldPrompts(botId: string): (Thread & { key: string })[] {
+  /** Questions whose card may have to change: open ones, and closed ones that still look open. */
+  livePrompts(botId: string): PromptRow[] {
+    return this.store
+      .all<Omit<PromptRow, 'answer'> & Record<'state' | 'outcome' | 'optionId' | 'by', string | null>>(
+        `SELECT ${THREAD}, ${PROMPT_KEY} AS key, p.prompt_id AS promptId, p.body, p.open, p.closed,
+           p.answered_with AS answeredWith, p.shown, d.state, d.result ->> 'outcome' AS outcome,
+           d.body ->> 'optionId' AS optionId, d.author AS by
+         FROM prompts p JOIN conversations c ON c.external_id = p.external_id
+           LEFT JOIN deliveries d ON d.id = p.answer_id
+         WHERE c.bot_id = ? AND c.channel IS NOT NULL AND (p.open = 1 OR (p.shown IS NOT 'final'
+           AND EXISTS (SELECT 1 FROM slack_posts s WHERE s.key = ${PROMPT_KEY})))
+         ORDER BY p.rowid`,
+        botId
+      )
+      .map(({ state, outcome, optionId, by, ...prompt }) => ({
+        ...prompt,
+        answer: state && optionId && by ? { state, outcome, optionId, by } : null
+      }))
+  }
+
+  promptShown({ externalId, promptId }: PromptRow, shown: string): void {
+    this.store.run(
+      'UPDATE prompts SET shown = ? WHERE external_id = ? AND prompt_id = ?',
+      shown,
+      externalId,
+      promptId
+    )
+  }
+
+  // --- Buttons ---
+
+  /** Keeps a press for handling, with the turn it could stop; false when Slack sent it before. */
+  receivePress(botId: string, press: Press, now: number): boolean {
+    const { channel, messageTs, actionTs, userId, threadTs, action, value } = press
+    return (
+      this.store.run(
+        `INSERT INTO slack_presses (bot_id, channel, message_ts, action_ts, user_id, thread_ts, action,
+           value, turn_id, created_at)
+         SELECT ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, (SELECT c.turn_id FROM slack_posts s
+           JOIN conversations c ON c.external_id = s.external_id
+           WHERE s.ts = ?3 AND c.channel = ?2 AND c.bot_id = ?1), ?9
+         WHERE true ON CONFLICT DO NOTHING`,
+        botId,
+        channel,
+        messageTs,
+        actionTs,
+        userId,
+        threadTs,
+        action,
+        value,
+        now
+      ) > 0
+    )
+  }
+
+  waitingPresses(botId: string): WaitingPress[] {
     return this.store.all(
-      `SELECT ${THREAD}, 'prompt:' || c.external_id || ':' || p.prompt_id AS key FROM prompts p
-       JOIN conversations c ON c.external_id = p.external_id
-       WHERE p.open = 1 AND c.bot_id = ? AND c.channel IS NOT NULL AND NOT EXISTS (
-         SELECT 1 FROM slack_posts s WHERE s.ts IS NOT NULL
-           AND s.key = 'prompt:' || c.external_id || ':' || p.prompt_id)`,
+      `SELECT channel, message_ts AS messageTs, action_ts AS actionTs, user_id AS userId,
+         thread_ts AS threadTs, action, value, turn_id AS turnId, created_at AS receivedAt
+       FROM slack_presses WHERE bot_id = ? AND handled = 0 ORDER BY created_at, action_ts LIMIT 50`,
       botId
+    )
+  }
+
+  /** Marks a press handled together with what `run` does for it, so it never acts twice. */
+  handlePress<T>(botId: string, press: Press, run: () => T): T {
+    return this.store.tx(() => {
+      this.store.run(
+        `UPDATE slack_presses SET handled = 1 WHERE bot_id = ? AND channel = ? AND message_ts = ?
+           AND action_ts = ? AND user_id = ?`,
+        botId,
+        press.channel,
+        press.messageTs,
+        press.actionTs,
+        press.userId
+      )
+      return run()
+    })
+  }
+
+  /** The open question a message of the bot's shows. */
+  promptAt(botId: string, channel: string, ts: string) {
+    const row = this.store.get<{ externalId: string; promptId: string; body: string }>(
+      `SELECT c.external_id AS externalId, p.prompt_id AS promptId, p.body FROM slack_posts s
+       JOIN conversations c ON c.external_id = s.external_id
+       JOIN prompts p ON p.external_id = c.external_id AND s.key = ${PROMPT_KEY}
+       WHERE s.ts = ? AND c.channel = ? AND c.bot_id = ? AND p.open = 1`,
+      ts,
+      channel,
+      botId
+    )
+    return row && { ...row, prompt: JSON.parse(row.body) as ConnectorPendingPrompt }
+  }
+
+  /** The conversation whose "Working on it" a message is, while it is the one shown. */
+  statusAt(botId: string, channel: string, ts: string): string | null {
+    return (
+      this.store.get<{ externalId: string }>(
+        `SELECT c.external_id AS externalId FROM slack_posts s
+         JOIN conversations c ON c.external_id = s.external_id
+           AND s.key = 'status:' || c.external_id || ':' || c.status_no
+         WHERE s.ts = ? AND c.channel = ? AND c.bot_id = ? AND c.status_on = 1`,
+        ts,
+        channel,
+        botId
+      )?.externalId ?? null
     )
   }
 
@@ -286,33 +410,44 @@ export class SlackStore {
     this.store.run('UPDATE deliveries SET reaction = ? WHERE id = ?', shown, id)
   }
 
-  /** Conversations whose "Working on it" message should appear, or go. */
-  staleStatuses(botId: string, now: number): (Thread & { wanted: boolean; key: string })[] {
+  /** Conversations whose "Working on it" message should appear, change, or go. */
+  staleStatuses(
+    botId: string,
+    now: number
+  ): (Thread & { wanted: boolean; shown: boolean; says: 'working' | 'stopping'; key: string })[] {
     return this.store
-      .all<Thread & { wanted: number; shown: number; no: number }>(
+      .all<Thread & { wanted: number; shown: number; no: number; says: 'working' | 'stopping' }>(
         `SELECT * FROM (
-           SELECT ${THREAD}, c.status_on AS shown, c.status_no AS no,
+           SELECT ${THREAD}, c.status_on AS shown, c.status_no AS no, c.status_shown AS said,
+             iif(${STOPPING}, 'stopping', 'working') AS says,
              b.connected = 1 AND k.seen_at > ? AND EXISTS (
                SELECT 1 FROM deliveries d WHERE d.external_id = c.external_id AND ${RUNNING}) AS wanted
            FROM conversations c JOIN bots b ON b.id = c.bot_id JOIN computers k ON k.id = b.computer_id
            WHERE c.bot_id = ? AND c.channel IS NOT NULL)
-         WHERE shown <> wanted`,
+         WHERE shown <> wanted OR (shown = 1 AND said <> says)`,
         now - COMPUTER_GONE_MS,
         botId
       )
-      .map(({ externalId, channel, threadTs, wanted, no }) => ({
+      .map(({ externalId, channel, threadTs, wanted, shown, says, no }) => ({
         externalId,
         channel,
         threadTs,
         wanted: wanted === 1,
-        key: `status:${externalId}:${wanted ? no + 1 : no}`
+        shown: shown === 1,
+        says,
+        key: `status:${externalId}:${wanted && !shown ? no + 1 : no}`
       }))
+  }
+
+  statusSays(externalId: string, says: 'working' | 'stopping'): void {
+    this.store.run('UPDATE conversations SET status_shown = ? WHERE external_id = ?', says, externalId)
   }
 
   /** Noted before the message is posted, so one that did get posted is always taken down again. */
   statusShown(externalId: string, shown: boolean): void {
     this.store.run(
-      `UPDATE conversations SET status_on = ?1, status_no = status_no + ?1 WHERE external_id = ?2`,
+      `UPDATE conversations SET status_on = ?1, status_no = status_no + ?1, status_shown = 'working'
+       WHERE external_id = ?2`,
       Number(shown),
       externalId
     )
@@ -408,13 +543,23 @@ export class SlackStore {
       'DELETE FROM slack_inbox WHERE handled = 1 AND created_at < ?',
       Math.min(oldest, now - 24 * 60 * 60_000)
     )
+    this.store.run(
+      'DELETE FROM slack_presses WHERE handled = 1 AND created_at < ?',
+      now - 24 * 60 * 60_000
+    )
     return gone
   }
 
   private deleteOver(before: number, oldest: number): number {
     const { store } = this
     return store.tx(() => {
-      store.run('DELETE FROM prompts WHERE open = 0')
+      // A closed one stays until its buttons are gone from Slack.
+      store.run(
+        `DELETE FROM prompts AS p WHERE open = 0 AND (shown = 'final' OR NOT EXISTS (
+           SELECT 1 FROM conversations c JOIN slack_posts s ON s.key = ${PROMPT_KEY}
+           WHERE c.external_id = p.external_id AND c.channel IS NOT NULL AND s.started_at >= ?))`,
+        oldest
+      )
       store.run(
         `DELETE FROM slack_posts WHERE started_at < ? AND key NOT IN (
            SELECT 'status:' || external_id || ':' || status_no FROM conversations WHERE status_on = 1

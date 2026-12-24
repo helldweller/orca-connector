@@ -1,7 +1,8 @@
 import { z } from 'zod'
 import { BARE_MENTION_TEXT } from '../contract/delivery-messages.js'
-import type { InboxMessage } from '../store/slack-store.js'
+import type { InboxMessage, Press } from '../store/slack-store.js'
 import type { SlackApp } from '../store/store.js'
+import { ANSWER_ACTION, STOP_ACTION } from './cards.js'
 
 const Id = z.string().regex(/^[A-Z][A-Z0-9]{1,31}$/)
 const Ts = z.string().regex(/^\d{1,16}\.\d{1,9}$/)
@@ -118,4 +119,46 @@ export function readSlackEvent(
     return null
   }
   return { ...base, text: words || BARE_MENTION_TEXT }
+}
+
+const Pressed = z.object({
+  type: z.literal('block_actions'),
+  api_app_id: z.string(),
+  team: z.object({ id: z.string() }),
+  user: z.object({ id: Id, team_id: z.string().nullish() }),
+  container: z.object({
+    type: z.literal('message'),
+    channel_id: Id,
+    message_ts: Ts,
+    thread_ts: Ts.nullish(),
+    is_ephemeral: z.literal(false).nullish()
+  }),
+  actions: z.tuple([z.object({ action_id: z.string(), action_ts: Ts, value: z.string().max(200) })])
+})
+
+/** Reads a press of one of the bot's buttons, or null for anything else. Who pressed is what Slack says;
+ *  the button only says which option, of which question. */
+export function readSlackPress(payload: unknown, app: SlackApp): Press | null {
+  const read = Pressed.safeParse(payload)
+  if (!read.success) {
+    return null
+  }
+  const { api_app_id: appId, team, user, container, actions } = read.data
+  // Someone of another company can press what they can see.
+  if (appId !== app.appId || team.id !== app.teamId || (user.team_id ?? app.teamId) !== app.teamId) {
+    return null
+  }
+  const [{ action_id: id, action_ts: actionTs, value }] = actions
+  const action = id === STOP_ACTION ? 'stop' : id.startsWith(`${ANSWER_ACTION}:`) ? 'answer' : null
+  return action
+    ? {
+        channel: container.channel_id,
+        messageTs: container.message_ts,
+        actionTs,
+        userId: user.id,
+        threadTs: container.thread_ts ?? null,
+        action,
+        value
+      }
+    : null
 }

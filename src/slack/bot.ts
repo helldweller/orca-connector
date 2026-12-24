@@ -2,25 +2,36 @@
 // says is read from there, so either side of this can stop at any point and pick up where it was.
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ZodError } from 'zod'
+import type { ConnectorPendingPrompt } from '../contract/event-messages.js'
 import { BARE_MENTION_TEXT, type ConnectorContextItem } from '../contract/delivery-messages.js'
 import type { Log } from '../host/server.js'
 import {
   conversationId,
   SlackStore,
   type InboxMessage,
+  type PromptRow,
   type Thread,
+  type WaitingPress,
   type WaitingReply
 } from '../store/slack-store.js'
 import { Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
 import { slackApi, SlackError, type SlackAnswer, type SlackCall } from './api.js'
-import { hears, plainText, readSlackEvent } from './events.js'
+import {
+  buttonsOf,
+  markOf,
+  promptCard,
+  STOPPING,
+  WORKING,
+  type Card,
+  type PromptState
+} from './cards.js'
+import { hears, plainText, readSlackEvent, readSlackPress } from './events.js'
 import { runSocket } from './socket.js'
 import { replyText, splitPosts, withFewMentions, withoutBroadcasts } from './text.js'
 
 export const SLACK_API = 'https://slack.com/api/'
 export type SlackTokens = { bot: string; app: string }
 
-const WORKING = '_Working on it…_'
 const QUESTION = '_The agent has a question. Answer it in Orca and it will go on._'
 const TOO_MUCH = '_The bot wrote more than it may post here. The rest is in Orca._'
 const NOTES: Record<RefusalCode, string> = {
@@ -29,6 +40,11 @@ const NOTES: Record<RefusalCode, string> = {
   not_listed: "This bot isn't available in Orca right now.",
   bad_length: 'That message is too long for this bot.',
   too_many: 'You have sent this bot many messages in a short time. Try again in a few minutes.',
+  owner_only: "Only this bot's owner can answer or stop it.",
+  closed: 'That question is closed.',
+  changed: 'That question has changed. Read it again before you answer.',
+  not_running: 'Nothing is running here that this could stop.',
+  already: 'That is under way already.',
   other: "This bot couldn't take your message."
 }
 const NOTE_AGAIN_MS = 10 * 60_000
@@ -39,6 +55,8 @@ const PLACE_KNOWN_MS = 5_000
 // A thread Slack fails to give for this long goes unread; a message that fails for an hour is dropped.
 const UNREAD_AFTER_MS = 2 * 60_000
 const DROPPED_AFTER_MS = 60 * 60_000
+// A press that couldn't be acted on by then does nothing: the one who pressed no longer expects it.
+const PRESS_GOOD_MS = 5 * 60_000
 const MAX_HOLD_MS = 5 * 60_000
 // What the agent may post by itself in one turn, and all it may post in a thread in ten minutes. The
 // answer to a request always fits: at 32 KB it is three or four posts, and requests have a limit too.
@@ -122,6 +140,7 @@ export class SlackBot {
         ...(silentForMs === undefined ? {} : { silentForMs })
       }),
       this.repeat(() => this.takeMessages(), this.options.tickMs ?? 250),
+      this.repeat(() => this.takePresses(), this.options.tickMs ?? 250),
       this.repeat(() => this.show(), this.options.tickMs ?? 250),
       this.repeat(() => this.recheckWaiting(), RECHECK_MS)
     ])
@@ -165,6 +184,11 @@ export class SlackBot {
     if (!app) {
       return
     }
+    const press = readSlackPress(payload, app)
+    if (press && this.slack.receivePress(botId, press, this.now())) {
+      const { channel, messageTs, action } = press
+      log('slack-press', { bot: botId, channel, ts: messageTs, action })
+    }
     const message = readSlackEvent(payload, app, {
       mayAsk: (userId) => this.slack.mayAsk(botId, userId),
       takesPart: (channel, thread) => this.slack.takesPart(botId, app, channel, thread)
@@ -193,6 +217,62 @@ export class SlackBot {
         }
       }
     )
+  }
+
+  private async takePresses(): Promise<void> {
+    await this.each(
+      this.slack.waitingPresses(this.options.botId),
+      ({ channel, messageTs }) => `press:${channel}:${messageTs}`,
+      (press) => this.takePress(press)
+    )
+  }
+
+  /** Acts on a press as the command line's `answer` and `stop` do. Nothing the button says is trusted but
+   *  the option's number: whose question it is, and whether it is open, comes from the database. */
+  private async takePress(press: WaitingPress): Promise<void> {
+    const { store, botId, log } = this.options
+    const { channel, messageTs, userId, action, value, turnId } = press
+    const { app } = this
+    const done = (): void => this.slack.handlePress(botId, press, () => {})
+    if (!app || this.now() - press.receivedAt > PRESS_GOOD_MS) {
+      return done()
+    }
+    if (store.bot(botId)?.owner !== userId) {
+      done()
+      return this.note(press, 'owner_only')
+    }
+    if (!(await this.person(app, userId, 0)).member || (await this.barred(channel, 'speak'))) {
+      return done()
+    }
+    try {
+      this.slack.handlePress(botId, press, () => {
+        if (action === 'stop') {
+          const externalId = this.slack.statusAt(botId, channel, messageTs)
+          if (!externalId) {
+            throw new Refused('not the message shown now', 'not_running')
+          }
+          return store.cancel(externalId, userId, this.now(), turnId)
+        }
+        const asked = this.slack.promptAt(botId, channel, messageTs)
+        if (!asked) {
+          throw new Refused('no open question there', 'closed')
+        }
+        const [index, mark] = value.split(':')
+        const option = buttonsOf(asked.prompt)[Number(index)]
+        if (mark !== markOf(asked.body) || !option) {
+          throw new Refused('not the question shown now', 'changed')
+        }
+        const { externalId: conversation, promptId } = asked
+        return store.answer({ conversation, userId, optionId: option.id, promptId }, this.now())
+      })
+      log('slack-press-taken', { bot: botId, channel, ts: messageTs, action })
+    } catch (error) {
+      if (!(error instanceof Refused)) {
+        throw error
+      }
+      done()
+      await this.note(press, error.code, true)
+    }
   }
 
   /** Does each in turn. One that Slack fails is tried again later, and only those of its key wait for it. */
@@ -292,10 +372,14 @@ export class SlackBot {
   }
 
   /** Tells one person, and only them, why nothing happens; once in a while, so no one can make it noisy. */
-  private async note({ channel, userId, threadTs }: InboxMessage, code: RefusalCode): Promise<void> {
+  private async note(
+    { channel, userId, threadTs }: Pick<InboxMessage, 'channel' | 'userId' | 'threadTs'>,
+    code: RefusalCode,
+    always = false
+  ): Promise<void> {
     const key = `${code}:${channel}:${userId}`
     const last = this.noted.get(key)
-    if (last !== undefined && this.now() - last < NOTE_AGAIN_MS) {
+    if (!always && last !== undefined && this.now() - last < NOTE_AGAIN_MS) {
       return
     }
     if (this.noted.size > 1_000) {
@@ -523,9 +607,11 @@ export class SlackBot {
     }
     const byThread = ({ externalId }: Thread): string => `out:${externalId}`
     await this.each(this.slack.waitingReplies(botId), byThread, (reply) => this.postReply(reply))
-    await this.each(this.slack.untoldPrompts(botId), byThread, async (prompt) => {
-      await this.postOnce(prompt.key, prompt, QUESTION)
-    })
+    await this.each(
+      this.slack.livePrompts(botId),
+      ({ key }) => key,
+      (prompt) => this.showPrompt(prompt)
+    )
     await this.each(
       this.slack.staleReactions(botId),
       ({ id }) => `reaction:${id}`,
@@ -544,7 +630,10 @@ export class SlackBot {
       this.slack.staleStatuses(botId, this.now()),
       ({ externalId }) => `status:${externalId}`,
       async (status) => {
-        if (status.wanted) {
+        if (status.wanted && status.shown) {
+          await this.change(status.key, status, status.says === 'stopping' ? STOPPING : WORKING)
+          this.slack.statusSays(status.externalId, status.says)
+        } else if (status.wanted) {
           this.slack.statusShown(status.externalId, true)
           await this.postOnce(status.key, status, WORKING)
         } else {
@@ -553,6 +642,74 @@ export class SlackBot {
         }
       }
     )
+  }
+
+  /** Brings a question's card in line with how the question stands. */
+  private async showPrompt(row: PromptRow): Promise<void> {
+    const { store, botId } = this.options
+    const bot = store.bot(botId)
+    const { key, body, open, closed, answer, answeredWith } = row
+    const prompt = JSON.parse(body) as ConnectorPendingPrompt
+    const choice = prompt.kind !== 'unsupported' && prompt.options.find(({ id }) => id === answer?.optionId)?.label
+    const chosen = answer && { choice: choice || answer.optionId, by: answer.by }
+    const silent = !bot?.slack || !bot.connected || !hears(bot.slack, row.channel)
+    // In someone else's direct messages the owner isn't there to press anything.
+    const away = row.channel.startsWith('D') && this.slack.lastAsker(botId, row.channel) !== bot?.owner
+    const underWay = answer !== null && ['queued', 'leased', 'received'].includes(answer.state)
+    const state: PromptState =
+      closed === 'answered' && chosen
+        ? { at: 'answered', ...chosen }
+        : closed === 'elsewhere'
+          ? { at: 'elsewhere', choice: answeredWith }
+          : !open
+            ? { at: 'closed' }
+            : silent || away
+              ? { at: 'off' }
+              : underWay && chosen
+                ? { at: 'sending', ...chosen }
+                : { at: 'open', retry: answer !== null }
+    const card = promptCard(prompt, markOf(body), state)
+    const looks = markOf(JSON.stringify(card))
+    if (looks === row.shown) {
+      return
+    }
+    if (open && !this.slack.post(key)?.ts) {
+      if (silent) {
+        return
+      }
+      // Were Slack to refuse the card, the owner must still hear that the agent waits.
+      if ((await this.postOnce(key, row, card)) === null) {
+        await this.postOnce(`${key}:text`, row, QUESTION)
+      }
+    } else {
+      // New words for a channel that may have been shared since: then only that there is a question.
+      const off = state.at === 'open' && (await this.barred(row.channel, 'speak'))
+      await this.change(key, row, off ? promptCard(prompt, '', { at: 'off' }) : card)
+    }
+    this.slack.promptShown(row, open ? looks : 'final')
+  }
+
+  /** Changes a message the bot posted. Repeating it does no harm. */
+  private async change(key: string, thread: Thread, card: Card): Promise<void> {
+    const post = this.slack.post(key)
+    const ts = post && (post.ts ?? (await this.findLost(key, thread, post.started_at)))
+    if (!ts) {
+      return
+    }
+    try {
+      await this.call('chat.update', {
+        channel: thread.channel,
+        ts,
+        text: card.text,
+        blocks: JSON.stringify(card.blocks),
+        parse: 'none'
+      })
+    } catch (error) {
+      if (!isRefusal(error)) {
+        throw error
+      }
+      this.options.log('slack-error', { bot: this.options.botId, ...error.facts })
+    }
   }
 
   private async postReply(reply: WaitingReply): Promise<void> {
@@ -601,7 +758,7 @@ export class SlackBot {
    * safely, so one whose result was lost is looked for in its thread first. Returns its ts, or null when
    * it can't be posted, or may not be any more.
    */
-  private async postOnce(key: string, thread: Thread, text: string): Promise<string | null> {
+  private async postOnce(key: string, thread: Thread, words: string | Card): Promise<string | null> {
     const { log, botId: bot, paceMs = 1_000 } = this.options
     const { externalId, channel, threadTs } = thread
     const before = this.slack.post(key)
@@ -623,7 +780,9 @@ export class SlackBot {
       answer = await this.call('chat.postMessage', {
         channel,
         thread_ts: threadTs ?? undefined,
-        markdown_text: text,
+        ...(typeof words === 'string'
+          ? { markdown_text: words }
+          : { text: words.text, blocks: JSON.stringify(words.blocks) }),
         // By which it is known again. Everyone in the workspace may read it, so it says nothing more.
         metadata: JSON.stringify({ event_type: POST_EVENT, event_payload: { key } }),
         link_names: false,

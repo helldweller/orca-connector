@@ -236,9 +236,9 @@ test('a bot is woken only while its computer lists it and its Slack is connected
   assert.deepEqual(await orca.deliveries(), [])
 })
 
-test('a press answers its prompt, a stop names its turn, and both need access', async (t) => {
+test('a press answers its prompt, a stop names its turn, and both are for the owner alone', async (t) => {
   const server = await startServer(t)
-  const orca = await connectOrca(server)
+  const orca = await connectOrca(server, [MEMBER])
   const { conversation } = server.ask('push it')
   const [start] = await orca.deliveries()
   await orca.accept(start!)
@@ -259,8 +259,10 @@ test('a press answers its prompt, a stop names its turn, and both need access', 
   )
   const now = Date.now()
   const press = { conversation, userId: OWNER, optionId: 'allow_once' }
-  assert.throws(() => server.store.answer({ ...press, userId: STRANGER }, now), /may not ask/)
-  assert.throws(() => server.store.cancel(conversation, STRANGER, now), /may not ask/)
+  for (const userId of [STRANGER, MEMBER]) {
+    assert.throws(() => server.store.answer({ ...press, userId }, now), /only the owner/)
+    assert.throws(() => server.store.cancel(conversation, userId, now), /only the owner/)
+  }
   assert.throws(() => server.store.answer({ ...press, optionId: 'allow_all' }, now), /no open prompt/)
 
   // Two prompts with the same options: a press has to say which.

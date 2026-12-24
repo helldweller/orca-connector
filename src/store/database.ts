@@ -107,6 +107,28 @@ CREATE TABLE slack_posts (
   started_at INTEGER NOT NULL
 ) STRICT;
 CREATE INDEX slack_posts_by_conversation ON slack_posts (external_id, ts);
+`,
+  `
+ALTER TABLE prompts ADD COLUMN answer_id TEXT;         -- the last answer given from here, a delivery
+ALTER TABLE prompts ADD COLUMN closed TEXT;            -- answered | elsewhere | gone; null while open
+ALTER TABLE prompts ADD COLUMN answered_with TEXT;     -- what was chosen in Orca
+ALTER TABLE prompts ADD COLUMN shown TEXT;             -- which card is in Slack; 'final' once it won't change
+ALTER TABLE conversations ADD COLUMN status_shown TEXT NOT NULL DEFAULT 'working';  -- or stopping
+-- Buttons pressed, each once: written before Slack is told, as messages are.
+CREATE TABLE slack_presses (
+  bot_id TEXT NOT NULL REFERENCES bots(id),
+  channel TEXT NOT NULL,
+  message_ts TEXT NOT NULL,
+  action_ts TEXT NOT NULL,
+  user_id TEXT NOT NULL,
+  thread_ts TEXT,
+  action TEXT NOT NULL,                     -- answer | stop
+  value TEXT NOT NULL,                      -- of an answer's button: <option>:<mark of the question>
+  turn_id INTEGER,                          -- what was running at that moment, for a stop
+  handled INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (bot_id, channel, message_ts, action_ts, user_id)
+) STRICT;
 `
 ]
 

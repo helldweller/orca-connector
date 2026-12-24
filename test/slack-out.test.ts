@@ -119,7 +119,7 @@ test('a long answer goes in parts, in order, with its code blocks whole', async 
   assert.deepEqual(lines, code.split('\n'))
 })
 
-test('a question is pointed to Orca, once, without its words', async (t) => {
+test('a question only Orca can answer is pointed there, once', async (t) => {
   const { slack, orca, next, settle } = await startSlack(t)
   const asked = await slack.say('U0OWNER', `${AT} go`)
   const start = await next()
@@ -128,14 +128,16 @@ test('a question is pointed to Orca, once, without its words', async (t) => {
     kind: 'prompt',
     conversation: start.conversation,
     paneKey: 'chat:1',
-    prompt: { kind: 'approval', promptId: 'p1', tool: 'Bash', summary: 'cat secret', options: [] }
+    prompt: { kind: 'unsupported', promptId: 'p1', text: 'a form' }
   }
   await orca.events(prompt)
   await orca.events(prompt)
-  await until('told', () => slack.posts(asked.ts).some((text) => /Answer it in Orca/.test(text)))
+  const cards = () => slack.messages.filter(({ text }) => text === 'The agent has a question.')
+  await until('told', () => cards().length === 1)
   await settle()
-  assert.equal(slack.posts().filter((text) => /Answer it in Orca/.test(text)).length, 1)
-  assert.doesNotMatch(slack.posts().join(), /secret/)
+  assert.equal(cards().length, 1)
+  assert.equal(cards()[0]!.thread_ts, asked.ts)
+  assert.match(slack.read(cards()[0]!), /only be answered in Orca/)
 })
 
 test('questions of a chat deleted in Orca are closed, and nothing is left as working', async (t) => {

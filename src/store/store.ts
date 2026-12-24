@@ -42,6 +42,11 @@ export type RefusalCode =
   | 'not_listed'
   | 'bad_length'
   | 'too_many'
+  | 'owner_only'
+  | 'closed'
+  | 'changed'
+  | 'not_running'
+  | 'already'
   | 'other'
 
 /** A request the store turns down; `message` is for the person at the command line. */
@@ -244,7 +249,14 @@ export class Store extends Database {
     )
   }
 
-  /** The one check of who may wake, answer or stop a bot. Orca trusts it and asks no one again. */
+  /** Answering and stopping are the owner's alone: an answer can let the agent run a command. */
+  private admitOwner(botId: string, userId: string): void {
+    if (this.bot(botId)?.owner !== userId) {
+      throw new Refused(`only the owner of ${botId} may answer or stop it`, 'owner_only')
+    }
+  }
+
+  /** The one check of who may wake a bot. Orca trusts it and asks no one again. */
   private admit(botId: string, userId: string): { bot: Bot; role: ConnectorAsker['role'] } {
     const bot = this.bot(botId)
     if (!bot) {
@@ -390,44 +402,59 @@ export class Store extends Database {
   ): string {
     return this.tx(() => {
       const { conversation, userId, optionId, promptId } = press
-      this.admit(this.botIdOf(conversation), userId)
-      const offers = this.all<{ body: string }>(
-        'SELECT body FROM prompts WHERE external_id = ? AND open = 1',
+      this.admitOwner(this.botIdOf(conversation), userId)
+      const offers = this.all<{ body: string; underWay: number }>(
+        `SELECT body, EXISTS (SELECT 1 FROM deliveries d WHERE d.id = answer_id
+           AND d.state IN ('queued', 'leased', 'received')) AS underWay
+         FROM prompts WHERE external_id = ? AND open = 1`,
         conversation
       )
-        .map(({ body }) => JSON.parse(body) as ConnectorPendingPrompt)
+        .map(({ body, underWay }) => ({ ...(JSON.parse(body) as ConnectorPendingPrompt), underWay }))
         .filter(
           (prompt) =>
             optionsOf(prompt).includes(optionId) && (!promptId || prompt.promptId === promptId)
         )
       const [prompt] = offers
       if (!prompt) {
-        throw new Refused(`no open prompt in ${conversation} offers ${optionId}`)
+        throw new Refused(`no open prompt in ${conversation} offers ${optionId}`, 'closed')
       }
       // Never guess: one of them may approve another command.
       if (offers.length > 1) {
         throw new Refused(`several open prompts offer ${optionId}; name one with --prompt`)
       }
-      return this.enqueue(
+      if (prompt.underWay) {
+        throw new Refused(`that prompt is being answered already`, 'already')
+      }
+      const deliveryId = this.enqueue(
         conversation,
         userId,
         { kind: 'answer', promptId: prompt.promptId, optionId },
         now + CONNECTOR_LIMITS.deliveryTtlMs,
         { now }
       )
+      this.run(
+        'UPDATE prompts SET answer_id = ? WHERE external_id = ? AND prompt_id = ?',
+        deliveryId,
+        conversation,
+        prompt.promptId
+      )
+      return deliveryId
     })
   }
 
-  /** Queues a stop for the running turn. */
-  cancel(externalId: string, userId: string, now: number): string {
+  /** Queues a stop for the running turn; with `meant`, only if that is the one still running. */
+  cancel(externalId: string, userId: string, now: number, meant?: number | null): string {
     return this.tx(() => {
-      this.admit(this.botIdOf(externalId), userId)
+      this.admitOwner(this.botIdOf(externalId), userId)
       const turnId = this.get<Conversation>(
         'SELECT * FROM conversations WHERE external_id = ?',
         externalId
       )?.turn_id
-      if (turnId == null) {
-        throw new Refused(`no turn is running in ${externalId}`)
+      if (turnId == null || (meant !== undefined && meant !== turnId)) {
+        throw new Refused(`no turn is running in ${externalId}`, 'not_running')
+      }
+      if (this.get(`SELECT 1 FROM conversations c WHERE c.external_id = ? AND ${STOPPING}`, externalId)) {
+        throw new Refused(`${externalId} is stopping already`, 'already')
       }
       return this.enqueue(
         externalId,
@@ -671,7 +698,7 @@ export class Store extends Database {
     }
     // Orca doesn't report an answer it took from here, so the prompt closes on the answer's own result.
     if (delivery.kind === 'answer' && (accepted || reason === 'prompt_not_pending')) {
-      this.closePrompt(externalId, delivery.promptId)
+      this.closePrompt(externalId, delivery.promptId, accepted ? 'answered' : 'gone')
     }
     if (delivery.kind !== 'start' && delivery.kind !== 'send') {
       return
@@ -723,7 +750,7 @@ export class Store extends Database {
       'UPDATE conversations SET has_chat = 0, pane_key = NULL, turn_id = NULL WHERE external_id = ?',
       externalId
     )
-    this.run('UPDATE prompts SET open = 0 WHERE external_id = ?', externalId)
+    this.closePrompts(externalId)
     this.run(
       `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL
          AND kind IN ('start', 'send')`,
@@ -779,11 +806,12 @@ export class Store extends Database {
         this.linked(externalId, paneKey)
         this.run(
           'UPDATE conversations SET turn_id = ? WHERE external_id = ?',
-          working ? (turnId ?? null) : null,
+          // A turn that waits for an answer is still running, though not at work.
+          working || prompt ? (turnId ?? null) : null,
           externalId
         )
         if (prompt !== undefined) {
-          this.run('UPDATE prompts SET open = 0 WHERE external_id = ?', externalId)
+          this.closePrompts(externalId, prompt?.promptId)
         }
         if (prompt) {
           this.openPrompt(externalId, prompt)
@@ -822,17 +850,23 @@ export class Store extends Database {
         break
       case 'prompt':
         if (event.answered) {
-          this.closePrompt(externalId, event.prompt.promptId)
+          this.closePrompt(externalId, event.prompt.promptId, 'elsewhere', event.answeredWith)
         } else {
           this.openPrompt(externalId, event.prompt)
         }
         break
       case 'turn-ended':
-        this.run(
-          'UPDATE conversations SET turn_id = NULL WHERE external_id = ? AND turn_id <= ?',
-          externalId,
-          event.turnId
-        )
+        // Its questions end with it, and Orca doesn't say so. A late end of an older turn ends nothing.
+        if (
+          this.run(
+            `UPDATE conversations SET turn_id = NULL
+             WHERE external_id = ?1 AND coalesce(turn_id, ?2) <= ?2`,
+            externalId,
+            event.turnId
+          )
+        ) {
+          this.closePrompts(externalId)
+        }
         // stateOnly: the answer comes as a reply. local: the owner typed in Orca, which stays there.
         if (event.lastAssistantMessage && !event.stateOnly && event.origin !== 'local') {
           this.saveReply(externalId, {
@@ -882,19 +916,36 @@ export class Store extends Database {
       return
     }
     this.run(
+      // One that was answered never opens again: this news of it is older than the answer.
       `INSERT INTO prompts (external_id, prompt_id, body, open) VALUES (?, ?, ?, 1)
-       ON CONFLICT DO UPDATE SET body = excluded.body, open = 1`,
+       ON CONFLICT DO UPDATE SET body = excluded.body, open = 1, closed = NULL,
+         shown = nullif(shown, 'final')
+       WHERE coalesce(closed, 'gone') = 'gone'`,
       externalId,
       prompt.promptId,
       JSON.stringify(prompt)
     )
   }
 
-  private closePrompt(externalId: string, promptId: string): void {
+  private closePrompt(externalId: string, promptId: string, closed: string, answeredWith?: string): void {
+    // The end of a turn can overtake the word that its question was answered from here.
     this.run(
-      'UPDATE prompts SET open = 0 WHERE external_id = ? AND prompt_id = ?',
+      `UPDATE prompts SET open = 0, closed = ?1, answered_with = ?2, shown = nullif(shown, 'final')
+       WHERE external_id = ?3 AND prompt_id = ?4 AND (open = 1 OR (?1 = 'answered' AND closed = 'gone'))`,
+      closed,
+      answeredWith ?? null,
       externalId,
       promptId
+    )
+  }
+
+  /** Closes a conversation's open questions, all but one that Orca still asks. */
+  private closePrompts(externalId: string, but?: string): void {
+    this.run(
+      `UPDATE prompts SET open = 0, closed = 'gone'
+       WHERE external_id = ? AND open = 1 AND prompt_id IS NOT ?`,
+      externalId,
+      but ?? null
     )
   }
 
@@ -1016,6 +1067,11 @@ function slackLinks(teamId: string, { channel, threadTs, ts }: SlackSource) {
 
 const roleOf = (bot: Bot, userId: string): ConnectorAsker['role'] =>
   userId === bot.owner ? 'owner' : 'member'
+
+/** SQL for a conversation `c` whose running turn was told to stop. */
+export const STOPPING = `EXISTS (SELECT 1 FROM deliveries x WHERE x.external_id = c.external_id
+  AND x.kind = 'cancel' AND x.body ->> 'turnId' = c.turn_id AND (x.state IN ('queued', 'leased', 'received')
+    OR (x.state = 'done' AND x.result ->> 'outcome' = 'accepted')))`
 
 const optionsOf = (prompt: ConnectorPendingPrompt): string[] =>
   prompt.kind === 'unsupported' ? [] : prompt.options.map((option) => option.id)
