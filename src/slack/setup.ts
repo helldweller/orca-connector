@@ -1,7 +1,7 @@
 import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
 import { Refused, type SlackApp } from '../store/store.js'
 import { slackApi, SlackError } from './api.js'
-import { isMember, SLACK_API, type SlackTokens } from './bot.js'
+import { channelTrouble, isMember, SLACK_API, type SlackTokens } from './bot.js'
 import { appOfSocket } from './socket.js'
 
 // What each permission is for is in the README.
@@ -10,6 +10,11 @@ const PER_PLACE = {
   'public channels': ['channels:history', 'channels:read'],
   'private channels': ['groups:history', 'groups:read'],
   'direct messages': ['im:history']
+}
+const EVENTS = {
+  'public channels': 'message.channels',
+  'private channels': 'message.groups',
+  'direct messages': 'message.im'
 }
 
 /** Finds a bot token and an app-level token in a text, in any order. */
@@ -29,7 +34,7 @@ export async function checkTokens(
   owner: string,
   apiUrl = SLACK_API
 ): Promise<{ app: Omit<SlackApp, 'onlyOwner' | 'channels'>; missing: string[] }> {
-  try {
+  return explained(async () => {
     const call = slackApi(tokens.bot, { url: apiUrl })
     const self = await call('auth.test')
     if (self.is_enterprise_install) {
@@ -56,9 +61,78 @@ export async function checkTokens(
         .filter(([, each]) => !each.every((scope) => scopes.includes(scope)))
         .map(([place, each]) => `${place}: ${each.filter((s) => !scopes.includes(s)).join(', ')}`)
     }
+  })
+}
+
+/**
+ * Asks Slack whether the bot can work in these channels, before it is told to: in one it can't, it would
+ * only stay silent. Returns warnings for what an invitation to the channel may still put right.
+ */
+export async function checkChannels(
+  botToken: string,
+  channels: readonly string[],
+  apiUrl = SLACK_API
+): Promise<string[]> {
+  return explained(async () => {
+    const call = slackApi(botToken, { url: apiUrl })
+    const granted: string[] = channels.length ? ((await call('auth.test')).scopes ?? []) : []
+    const permit = (channel: string, kind: keyof typeof PER_PLACE): void => {
+      const lacking = PER_PLACE[kind].filter((scope) => !granted.includes(scope))
+      if (lacking.length) {
+        throw new Refused(
+          `the bot can't work in ${channel}: for ${kind} its Slack app also needs ${lacking.join(', ')} ` +
+            `and the event ${EVENTS[kind]}. Add them to the app, install it again, then repeat this`
+        )
+      }
+    }
+    const warnings: string[] = []
+    for (const channel of channels) {
+      if (channel === 'dm') {
+        permit(channel, 'direct messages')
+        continue
+      }
+      try {
+        const { channel: info } = await call('conversations.info', { channel })
+        const trouble = channelTrouble(info ?? {})
+        if (trouble) {
+          throw new Refused(`the bot can't work in ${channel}: it ${trouble}`)
+        }
+        permit(channel, info?.is_private ? 'private channels' : 'public channels')
+        if (info?.is_member === false) {
+          warnings.push(`the bot is not in ${channel} yet; invite it there`)
+        }
+      } catch (error) {
+        if (!(error instanceof SlackError)) {
+          throw error
+        }
+        if (error.code === 'channel_not_found') {
+          // So it is with every private channel until the bot is invited, and with a mistyped id.
+          warnings.push(`Slack shows the bot no channel ${channel}; check the id, and invite the bot there`)
+          continue
+        }
+        if (error.code === 'missing_scope') {
+          const needed = error.needed?.split(',') ?? []
+          for (const kind of ['public channels', 'private channels'] as const) {
+            if (needed.some((scope) => PER_PLACE[kind].includes(scope))) {
+              permit(channel, kind)
+            }
+          }
+        }
+        throw error
+      }
+    }
+    return warnings
+  })
+}
+
+/** Runs a check, putting what Slack refuses in words for the command line. */
+async function explained<T>(check: () => Promise<T>): Promise<T> {
+  try {
+    return await check()
   } catch (error) {
     if (error instanceof SlackError) {
-      throw new Refused(`Slack refused ${error.method}: ${error.code}`)
+      const needs = error.needed ? `; the app needs ${error.needed}` : ''
+      throw new Refused(`Slack refused ${error.method}: ${error.code}${needs}`)
     }
     throw error
   }

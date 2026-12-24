@@ -65,6 +65,20 @@ test('an answer waits while Slack will not say what the channel is', async (t) =
   assert.deepEqual(answers(slack), ['the answer'])
 })
 
+test('a missing permission is named in the log, and nothing else Slack might say there', async (t) => {
+  const { slack, server } = await startSlack(t, { app: { onlyOwner: true, channels: ['C0PUBLIC'] } })
+  slack.channels.set('C0PUBLIC', { is_private: false })
+  await slack.say('U0OWNER', `${AT} hello`, { channel: 'C0PUBLIC' })
+  const failed = () => server.logs.filter((line) => line.includes('slack-error')).map((line) => JSON.parse(line))
+  await until('logged', () => failed().length > 0)
+  const { method, code, needed } = failed()[0]
+  assert.deepEqual([method, code, needed], ['conversations.info', 'missing_scope', 'channels:read'])
+
+  slack.failNext('conversations.info', { error: 'missing_scope', needed: 'groups:read,xoxb-1-secret,<b>' })
+  await until('logged', () => failed().some((each) => each.needed === 'groups:read'))
+  assert.doesNotMatch(server.logs.join(), /secret|<b>/)
+})
+
 test('what waits for a computer goes when its channel is shared, or the bot is put out of it', async (t) => {
   for (const state of [{ is_ext_shared: true }, null]) {
     const { slack, orca, server, stopBot, startBot, settle } = await startSlack(t, only)

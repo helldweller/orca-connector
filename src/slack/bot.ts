@@ -144,7 +144,7 @@ export class SlackBot {
           return
         }
         if (error instanceof SlackError) {
-          log('slack-error', { bot, method: error.method, code: error.code })
+          log('slack-error', { bot, ...error.facts })
           wait = Math.max(everyMs, error.badToken ? 60_000 : landMs)
         } else {
           const { name, code, stack } = error as NodeJS.ErrnoException
@@ -227,7 +227,7 @@ export class SlackBot {
         }
         this.held.set(key, { until: this.now() + wait, tries })
         waiting.add(key)
-        log('slack-error', { bot, method: error.method, code: error.code })
+        log('slack-error', { bot, ...error.facts })
       }
     }
   }
@@ -313,12 +313,7 @@ export class SlackBot {
         thread_ts: threadTs ?? undefined
       })
     } catch (error) {
-      const failed = error as SlackError
-      this.options.log('slack-error', {
-        bot: this.options.botId,
-        method: failed.method,
-        code: failed.code
-      })
+      this.options.log('slack-error', { bot: this.options.botId, ...(error as SlackError).facts })
     }
   }
 
@@ -388,19 +383,11 @@ export class SlackBot {
     let open = false
     try {
       const { channel: info } = await this.call('conversations.info', { channel })
-      open =
-        info?.id === channel &&
-        info.is_member !== false &&
-        // Pending: invited, and maybe not yet accepted. Shared within one organization is not outside it.
-        !info.is_ext_shared &&
-        !info.is_pending_ext_shared &&
-        (!info.is_shared || info.is_org_shared === true) &&
-        !info.is_mpim &&
-        !info.is_archived
+      open = info?.id === channel && info.is_member !== false && channelTrouble(info) === null
     } catch (error) {
       if (!isRefusal(error) || error.code === 'missing_scope') {
         throw error instanceof SlackError && error.code === 'missing_scope'
-          ? new SlackError(error.method, error.code, true)
+          ? new SlackError(error.method, error.code, true, 0, error.needed)
           : error
       }
     }
@@ -604,7 +591,7 @@ export class SlackBot {
         throw error
       }
       if (!['already_reacted', 'no_reaction', 'message_not_found'].includes(error.code)) {
-        this.options.log('slack-error', { bot: this.options.botId, method, code: error.code })
+        this.options.log('slack-error', { bot: this.options.botId, ...error.facts })
       }
     }
   }
@@ -652,7 +639,7 @@ export class SlackBot {
         this.slack.postNeverLanded(key)
         throw error
       }
-      log('slack-error', { bot, method: error.method, code: error.code })
+      log('slack-error', { bot, ...error.facts })
       this.slack.postGivenUp(key)
       return null
     }
@@ -719,14 +706,19 @@ export class SlackBot {
         throw error
       }
       if (error.code !== 'message_not_found') {
-        this.options.log('slack-error', {
-          bot: this.options.botId,
-          method: error.method,
-          code: error.code
-        })
+        this.options.log('slack-error', { bot: this.options.botId, ...error.facts })
       }
     }
   }
+}
+
+/** Why a channel is no place for a bot, as conversations.info tells of it, or null. */
+export function channelTrouble(info: SlackAnswer): string | null {
+  // Pending: invited, and maybe not yet accepted. Shared within one organization is not outside it.
+  if (info.is_ext_shared || info.is_pending_ext_shared || (info.is_shared && info.is_org_shared !== true)) {
+    return 'is shared with another company'
+  }
+  return info.is_mpim ? 'is a group direct message' : info.is_archived ? 'is archived' : null
 }
 
 /** Fails closed: a field Slack leaves out counts against them. */

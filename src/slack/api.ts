@@ -22,9 +22,16 @@ export class SlackError extends Error {
     /** The call may have gone through, or would if made again; otherwise Slack refused it. */
     readonly unsure: boolean,
     /** Slack takes the method again after this. */
-    readonly retryMs = 0
+    readonly retryMs = 0,
+    /** The permissions Slack says the app lacks. */
+    readonly needed?: string
   ) {
     super(`${method}: ${code}`)
+  }
+
+  /** What the log may say of it. */
+  get facts(): { method: string; code: string; needed: string | undefined } {
+    return { method: this.method, code: this.code, needed: this.needed }
   }
 
   /** No call can work until someone sees to the token. */
@@ -87,6 +94,13 @@ export function slackApi(
       return scopes === null ? answer : { ...answer, scopes: scopes.split(/\s*,\s*/) }
     }
     const code = typeof answer.error === 'string' ? answer.error : `http_${response.status}`
-    throw new SlackError(method, code, response.status >= 500 || UNSURE.has(code) || !answer.error)
+    const unsure = response.status >= 500 || UNSURE.has(code) || !answer.error
+    throw new SlackError(method, code, unsure, 0, scopeNames(answer.needed))
   }
+}
+
+/** Only what looks like permissions, so nothing else Slack might put there reaches the log. */
+function scopeNames(needed: unknown): string | undefined {
+  const names = String(needed ?? '').split(',')
+  return names.filter((name) => /^[a-z_.]{1,40}:[a-z_.:]{1,40}$/.test(name)).slice(0, 10).join(',') || undefined
 }

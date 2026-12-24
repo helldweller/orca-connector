@@ -24,6 +24,7 @@ async function setUp(t: TestContext) {
     slack.stop()
     rmSync(dir, { recursive: true })
   })
+  let complaint = ''
   const env = { ...process.env, ORCA_CONNECTOR_SLACK_API: slack.url, NODE_NO_WARNINGS: '1' }
   /** Runs a command; `input` is what it reads. Gives what it printed, or throws what it complained of. */
   const cli = async (args: string[], input = ''): Promise<string> => {
@@ -34,6 +35,7 @@ async function setUp(t: TestContext) {
     child.stderr.on('data', (data) => (err += data))
     child.stdin.end(input)
     const [code] = await once(child, 'close')
+    complaint = err
     if (code) {
       throw new Error(err)
     }
@@ -46,6 +48,8 @@ async function setUp(t: TestContext) {
     dir,
     db,
     cli,
+    /** What the last command said beside its result. */
+    complaint: () => complaint,
     token,
     kill: async () => {
       server!.kill('SIGKILL')
@@ -130,6 +134,58 @@ test('a bot is opened to others or to every channel only by saying so', async (t
   assert.deepEqual(limits(await limit()), [true, []])
   await assert.rejects(limit('--all-channels', '--channel', CHANNEL), /not both/)
   await assert.rejects(limit('--only-owner', '--allow-listed'), /not both/)
+})
+
+test('a channel the bot could only be silent in is refused, with what to do about it', async (t) => {
+  const { slack, cli, complaint } = await setUp(t)
+  slack.channels.set('C0PUBLIC', { is_private: false })
+  slack.channels.set('C0SHARED', { is_ext_shared: true })
+  slack.channels.set('C0OLD', { is_archived: true })
+  slack.channels.set('C0AWAY', { is_member: false })
+  const add = (channel: string) => cli(['slack', 'add', 'bot-1', '--channel', channel], both)
+  const limit = (...flags: string[]) => cli(['slack', 'limit', 'bot-1', ...flags])
+  const channels = async () => JSON.parse(await limit()).channels
+
+  await assert.rejects(add('C0PUBLIC'), /C0PUBLIC.*channels:history, channels:read.*message\.channels/)
+  await assert.rejects(add('C0SHARED'), /shared with another company/)
+  await assert.rejects(limit(), /say where/, 'nothing was saved')
+
+  await add(CHANNEL)
+  assert.doesNotMatch(complaint(), /Warning/)
+  await assert.rejects(limit('--channel', CHANNEL, '--channel', 'C0PUBLIC'), /channels:read/)
+  await assert.rejects(limit('--channel', 'C0SHARED'), /shared with another company/)
+  await assert.rejects(limit('--channel', 'C0OLD'), /archived/)
+  slack.failNext('conversations.info', { status: 500, error: 'internal_error' })
+  await assert.rejects(limit('--channel', 'C0NEW'), /conversations\.info: internal_error/)
+  assert.deepEqual(await channels(), [CHANNEL], 'a refusal changes nothing')
+
+  // Read, but not heard: threads would go unanswered.
+  slack.scopes += ',channels:read'
+  await assert.rejects(limit('--channel', 'C0PUBLIC'), /needs channels:history and/)
+  slack.scopes += ',channels:history'
+  await limit('--channel', 'C0PUBLIC')
+  assert.deepEqual(await channels(), ['C0PUBLIC'])
+  slack.scopes = slack.scopes.replace('im:history,', '')
+  await assert.rejects(limit('--channel', 'dm'), /im:history.*message\.im/)
+
+  // Before the bot is invited, Slack hides a private channel from it.
+  slack.failNext('conversations.info', { error: 'channel_not_found' })
+  await limit('--channel', 'C0HIDDEN')
+  assert.match(complaint(), /Warning: .*C0HIDDEN.*invite/)
+  await limit('--channel', 'C0AWAY')
+  assert.match(complaint(), /Warning: .*not in C0AWAY/)
+  slack.failNext('conversations.info', { error: 'channel_not_found' })
+  await add(CHANNEL)
+  assert.match(complaint(), /Warning: .*invite/)
+  assert.deepEqual(await channels(), [CHANNEL])
+})
+
+test('taking access away does not wait for Slack', async (t) => {
+  const { slack, cli } = await setUp(t)
+  await cli(['slack', 'add', 'bot-1', '--allow-listed', '--channel', CHANNEL, '--channel', 'C0OTHER'], both)
+  const calls = slack.calls.length
+  await cli(['slack', 'limit', 'bot-1', '--only-owner', '--channel', CHANNEL])
+  assert.equal(slack.calls.length, calls)
 })
 
 test('a damaged token file is refused without quoting it', async (t) => {

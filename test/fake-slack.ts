@@ -10,7 +10,7 @@ export const BOT = 'U0BOT'
 export const CHANNEL = 'C0ROOM'
 
 export type Message = { channel: string; ts: string; user: string; text: string; thread_ts?: string; [more: string]: unknown }
-type Failure = { status?: number; error?: string; retryAfter?: number; after?: boolean; hang?: boolean }
+type Failure = { status?: number; error?: string; needed?: string; retryAfter?: number; after?: boolean; hang?: boolean }
 
 const member = (id: string, more: object = {}) => ({
   id,
@@ -153,7 +153,7 @@ export class FakeSlack {
       request.socket.destroy()
       return
     }
-    const answer = failure ? { ok: false, error: failure.error } : this.handle(method, args)
+    const answer = failure ? { ok: false, error: failure.error, needed: failure.needed } : this.handle(method, args)
     response.statusCode = failure?.status ?? 200
     if (failure?.retryAfter) {
       response.setHeader('retry-after', String(failure.retryAfter))
@@ -174,11 +174,13 @@ export class FakeSlack {
         return { ok: true, url: this.url.replace('http', 'ws') }
       case 'users.info':
         return this.users.has(user) ? { ok: true, user: this.users.get(user) } : no('user_not_found')
-      case 'conversations.info':
-        return {
-          ok: true,
-          channel: { id: channel, is_member: true, is_ext_shared: false, ...this.channels.get(channel) }
-        }
+      case 'conversations.info': {
+        const info = { id: channel, is_member: true, is_private: true, ...this.channels.get(channel) }
+        const needed = info.is_private ? 'groups:read' : 'channels:read'
+        return this.scopes.includes(needed)
+          ? { ok: true, channel: info }
+          : { ...no('missing_scope'), needed, provided: this.scopes }
+      }
       case 'conversations.members':
         return { ok: true, members: this.members }
       case 'conversations.replies':

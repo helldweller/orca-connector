@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
 import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot } from '../slack/bot.js'
-import { checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
+import { checkChannels, checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
 import { SlackStore } from '../store/slack-store.js'
 import { Refused, Store, type SlackApp } from '../store/store.js'
 
@@ -156,6 +156,7 @@ async function run(): Promise<void> {
         const { app, missing } = await checkTokens(tokens, bot.owner, SLACK_API)
         // Channels of another workspace say nothing about this one's.
         const limits = limitsOver(bot.slack?.teamId === app.teamId ? bot.slack : null)
+        warn(await checkChannels(tokens.bot, limits.channels, SLACK_API))
         slack.setApp(botId, { ...app, ...limits })
         tokenFile.set(botId, tokens)
         print({ ...app, ...limits, notPermitted: missing })
@@ -164,7 +165,17 @@ async function run(): Promise<void> {
       }
       case 'slack limit': {
         const botId = need(args[0], 'a bot id')
-        const limits = limitsOver(store.bot(botId)?.slack ?? null)
+        const now = store.bot(botId)?.slack ?? null
+        const limits = limitsOver(now)
+        // Only what is new is checked: taking access away must work at once, whether Slack answers or not.
+        const added = limits.channels.filter((channel) => !now?.channels.includes(channel))
+        if (now && added.length) {
+          const tokens = tokenFile.read()[botId]
+          if (!tokens) {
+            throw new Refused(`no Slack tokens are kept for ${botId}; give them with: slack add`)
+          }
+          warn(await checkChannels(tokens.bot, added, SLACK_API))
+        }
         slack.setLimits(botId, limits)
         print(limits)
         break
@@ -204,6 +215,8 @@ async function run(): Promise<void> {
     store.close()
   }
 }
+
+const warn = (warnings: string[]): void => warnings.forEach((each) => console.error(`Warning: ${each}`))
 
 const print = (value: unknown): void => console.log(JSON.stringify(value, null, 2))
 

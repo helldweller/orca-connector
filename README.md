@@ -67,7 +67,9 @@ Each bot needs its own Slack app.
    ```
 
    Without `--tokens` the command reads standard input. It checks that both tokens belong to one app and
-   that the bot's owner is a full member of the workspace. It prints the workspace's id.
+   that the bot's owner is a full member of the workspace. It prints the workspace's id. It refuses a
+   channel the bot couldn't work in, and says why: a permission is missing, or the channel is shared with
+   another company. For a private channel the bot isn't in yet it only warns, since Slack hides it.
 5. Point Orca at `http://127.0.0.1:8787` with the token from `token issue`. Open the bot, choose Connect
    Slack, and press **Update in Slack**. A page from this server opens and says the bot is connected. Orca
    starts asking for messages only after this step.
@@ -88,6 +90,9 @@ Restart the server after `slack add` or `slack remove`.
 Slack sends an app every message of the channels it is in. This server drops those that aren't for the bot
 without storing or logging them.
 
+If the bot stays silent, look in the server's log for `slack-error`. With the code `missing_scope`, `needed`
+names the permission to add. Install the app again after adding it.
+
 ## In Slack
 
 - Mention the bot to start. It answers in the thread, and goes on there without another mention. Direct
@@ -107,7 +112,8 @@ A bot can run commands on its computer, and Orca trusts this server to decide wh
 - With `--channel`, the bot is silent everywhere else. Repeat it for more channels. `--channel dm` stands
   for direct messages, which are off too unless listed. `--all-channels` lifts this.
 - `slack limit <bot id>` changes these without a restart. What you leave out stays as it is, there and when
-  `slack add` brings new tokens. It holds for answers still on their way too.
+  `slack add` brings new tokens. It holds for answers still on their way too. A channel you add is checked
+  with Slack first. Taking one away, or going back to `--only-owner`, asks nothing and works offline.
 - A channel shared with another company, or a group direct message, is never heard and never answered. If
   Slack doesn't say what a channel is, the answer waits.
 - Anyone else who mentions the bot gets a short note only they can see. What they wrote isn't stored; the
