@@ -81,3 +81,42 @@ test('a database of the first version is brought up to date', (t) => {
     store.close()
   }
 })
+
+test('what an earlier version left is settled by the rules of this one, also after a step back', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-connector-back-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  const path = join(dir, 'back.db')
+  const raw = (run: (db: DatabaseSync) => void): void => {
+    const db = new DatabaseSync(path)
+    run(db)
+    db.close()
+  }
+  const add = (id: string, kind: string, author: string, body: object) => `INSERT INTO deliveries
+    (id, external_id, seq, kind, author, body, state, expires_at)
+    VALUES ('${id}', 'c', 1, '${kind}', '${author}', '${JSON.stringify(body)}', 'queued', ${Date.now() + DAY});`
+  new Store(path).close()
+  // The version before opened the file: it put its number on it, and let a member answer and stop.
+  raw((db) =>
+    db.exec(`PRAGMA user_version = 1;
+      INSERT INTO computers (name) VALUES ('desk');
+      INSERT INTO bots (id, computer_id, owner, agent, connected) VALUES ('bot-1', 1, '${OWNER}', 'claude', 1);
+      INSERT INTO conversations (external_id, bot_id, has_chat, turn_id) VALUES ('c', 'bot-1', 1, 5);
+      INSERT INTO prompts (external_id, prompt_id, body, open)
+        VALUES ('c', 'p', '{"kind":"approval","promptId":"p","options":[{"id":"once"}]}', 1);
+      ${add('theirs', 'answer', 'U0MEMBER', { promptId: 'p' })}
+      ${add('stop', 'cancel', 'U0MEMBER', { turnId: 5 })}
+      ${add('words', 'send', 'U0MEMBER', {})}
+      ${add('ours', 'answer', OWNER, { promptId: 'p' })}`)
+  )
+  const store = new Store(path)
+  assert.deepEqual(store.show('bot-1')[0]!.deliveries.map(({ id, state }) => `${id} ${state}`).sort(), [
+    'ours queued', 'stop blocked', 'theirs blocked', 'words queued'
+  ])
+  const press = { conversation: 'c', userId: OWNER, optionId: 'once' }
+  assert.throws(() => store.answer(press, Date.now()), /being answered already/)
+  store.close()
+  // One made by a later version isn't touched.
+  raw((db) => db.exec('PRAGMA user_version = 99'))
+  assert.throws(() => new Store(path), /newer version/)
+  raw((db) => assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 99))
+})

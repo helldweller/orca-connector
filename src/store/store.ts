@@ -47,6 +47,7 @@ export type RefusalCode =
   | 'changed'
   | 'not_running'
   | 'already'
+  | 'late'
   | 'other'
 
 /** A request the store turns down; `message` is for the person at the command line. */
@@ -120,6 +121,7 @@ type Delivery = {
   author: string
   state: string
   slack_ts: string | null
+  ended: string | null
 }
 
 export class Store extends Database {
@@ -251,8 +253,12 @@ export class Store extends Database {
 
   /** Answering and stopping are the owner's alone: an answer can let the agent run a command. */
   private admitOwner(botId: string, userId: string): void {
-    if (this.bot(botId)?.owner !== userId) {
+    const bot = this.bot(botId)
+    if (bot?.owner !== userId) {
       throw new Refused(`only the owner of ${botId} may answer or stop it`, 'owner_only')
+    }
+    if (!bot.connected) {
+      throw new Refused(`${botId} is not connected`, 'not_connected')
     }
   }
 
@@ -313,7 +319,7 @@ export class Store extends Database {
       }
       const { recent } = this.get<{ recent: number }>(
         `SELECT count(*) AS recent FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
-         WHERE c.bot_id = ? AND d.author = ? AND (d.created_at > ? OR d.state IN ('queued', 'leased'))`,
+         WHERE c.bot_id = ? AND d.author = ? AND d.kind IN ('start', 'send') AND (d.created_at > ? OR d.state IN ('queued', 'leased'))`,
         botId,
         userId,
         now - RECENT_MS
@@ -390,7 +396,7 @@ export class Store extends Database {
     })
   }
 
-  /** Queues a press on an open prompt's option. */
+  /** Queues a press on an open prompt's option. `expiresAt`: when it is too late to hand it over. */
   answer(
     press: {
       conversation: string
@@ -398,7 +404,8 @@ export class Store extends Database {
       optionId: string
       promptId?: string | undefined
     },
-    now: number
+    now: number,
+    expiresAt = now + CONNECTOR_LIMITS.deliveryTtlMs
   ): string {
     return this.tx(() => {
       const { conversation, userId, optionId, promptId } = press
@@ -429,7 +436,7 @@ export class Store extends Database {
         conversation,
         userId,
         { kind: 'answer', promptId: prompt.promptId, optionId },
-        now + CONNECTOR_LIMITS.deliveryTtlMs,
+        expiresAt,
         { now }
       )
       this.run(
@@ -443,7 +450,13 @@ export class Store extends Database {
   }
 
   /** Queues a stop for the running turn; with `meant`, only if that is the one still running. */
-  cancel(externalId: string, userId: string, now: number, meant?: number | null): string {
+  cancel(
+    externalId: string,
+    userId: string,
+    now: number,
+    meant?: number,
+    expiresAt = now + CONNECTOR_LIMITS.deliveryTtlMs
+  ): string {
     return this.tx(() => {
       this.admitOwner(this.botIdOf(externalId), userId)
       const turnId = this.get<Conversation>(
@@ -460,7 +473,7 @@ export class Store extends Database {
         externalId,
         userId,
         { kind: 'cancel', turnId },
-        now + CONNECTOR_LIMITS.deliveryTtlMs,
+        expiresAt,
         { now }
       )
     })
@@ -697,8 +710,15 @@ export class Store extends Database {
       this.run('UPDATE conversations SET has_chat = 1 WHERE external_id = ?', externalId)
     }
     // Orca doesn't report an answer it took from here, so the prompt closes on the answer's own result.
-    if (delivery.kind === 'answer' && (accepted || reason === 'prompt_not_pending')) {
+    // One given to a chat that is gone says nothing of the next chat's question, which may have the same id.
+    if (delivery.kind === 'answer' && row.ended !== 'gone' && (accepted || reason === 'prompt_not_pending')) {
       this.closePrompt(externalId, delivery.promptId, accepted ? 'answered' : 'gone')
+      this.run(
+        'UPDATE prompts SET answer_id = ? WHERE external_id = ? AND prompt_id = ?',
+        row.id,
+        externalId,
+        delivery.promptId
+      )
     }
     if (delivery.kind !== 'start' && delivery.kind !== 'send') {
       return
@@ -752,8 +772,8 @@ export class Store extends Database {
     )
     this.closePrompts(externalId)
     this.run(
-      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL
-         AND kind IN ('start', 'send')`,
+      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND (kind = 'answer'
+         OR (state = 'done' AND ended IS NULL AND kind IN ('start', 'send')))`,
       externalId
     )
   }
@@ -915,15 +935,30 @@ export class Store extends Database {
     if (prompt.raisedBy === 'orca') {
       return
     }
+    const body = JSON.stringify(prompt)
+    // It was given to other words than these.
+    this.takeBackAnswers(externalId, 'prompt_id = ? AND body <> ?', prompt.promptId, body)
     this.run(
       // One that was answered never opens again: this news of it is older than the answer.
       `INSERT INTO prompts (external_id, prompt_id, body, open) VALUES (?, ?, ?, 1)
        ON CONFLICT DO UPDATE SET body = excluded.body, open = 1, closed = NULL,
-         shown = nullif(shown, 'final')
+         shown = nullif(shown, 'final'), answer_id = iif(
+           EXISTS (SELECT 1 FROM deliveries WHERE id = answer_id AND ended = 'gone'), NULL, answer_id)
        WHERE coalesce(closed, 'gone') = 'gone'`,
       externalId,
       prompt.promptId,
-      JSON.stringify(prompt)
+      body
+    )
+  }
+
+  /** Takes back the answers still waiting for some of a conversation's questions. One that is with its
+   *  computer already may have been given all the same, and its result still counts. */
+  private takeBackAnswers(externalId: string, to: string, ...values: string[]): void {
+    this.run(
+      `UPDATE deliveries SET state = 'blocked', ended = 'blocked' WHERE state IN ('queued', 'leased')
+         AND id IN (SELECT answer_id FROM prompts WHERE external_id = ? AND ${to})`,
+      externalId,
+      ...values
     )
   }
 
@@ -937,6 +972,7 @@ export class Store extends Database {
       externalId,
       promptId
     )
+    this.takeBackAnswers(externalId, 'open = 0')
   }
 
   /** Closes a conversation's open questions, all but one that Orca still asks. */
@@ -947,6 +983,7 @@ export class Store extends Database {
       externalId,
       but ?? null
     )
+    this.takeBackAnswers(externalId, 'open = 0')
   }
 
   /** A message the agent posts itself; null when the conversation isn't this computer's. */

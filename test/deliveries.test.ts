@@ -279,4 +279,15 @@ test('a press answers its prompt, a stop names its turn, and both are for the ow
   server.store.cancel(conversation, OWNER, now)
   const [cancel] = await orca.deliveries()
   assert.deepEqual([cancel?.kind, cancel?.turnId], ['cancel', 1_800_000_001_000])
+
+  // They aren't messages, of which one person can send 30 in a while.
+  for (let sent = 1; sent < 30; sent++) {
+    server.ask('more', conversation)
+  }
+  assert.throws(() => server.ask('one too many', conversation), /too many/)
+
+  await orca.events({ ...pane, kind: 'prompt', prompt: prompt('item-3') })
+  await orca.call('DELETE', '/v1/connector/bots/bot-1/slack')
+  assert.throws(() => server.store.answer(press, now), /not connected/)
+  assert.throws(() => server.store.cancel(conversation, OWNER, now), /not connected/)
 })

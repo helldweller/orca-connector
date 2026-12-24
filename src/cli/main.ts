@@ -6,6 +6,7 @@ import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot } from '../slack/bot.js'
 import { checkChannels, checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
 import { SlackStore } from '../store/slack-store.js'
+import { NewerDatabase } from '../store/database.js'
 import { Refused, Store, type SlackApp } from '../store/store.js'
 
 const USAGE = `orca-connector: an unofficial connector server for Orca
@@ -276,7 +277,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
 try {
   await run()
 } catch (error) {
-  const known = error instanceof Refused || (error as NodeJS.ErrnoException).code?.startsWith('ERR_PARSE_ARGS')
+  const known =
+    error instanceof Refused || error instanceof NewerDatabase || (error as NodeJS.ErrnoException).code?.startsWith('ERR_PARSE_ARGS')
   console.error(known ? (error as Error).message : error)
   process.exitCode = 1
 }

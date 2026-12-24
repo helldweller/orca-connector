@@ -45,6 +45,7 @@ export class FakeSlack {
   readonly calls: { method: string; args: Record<string, string>; token: string }[] = []
   /** Answers to give before the real one, by method; `after` does the work first and loses the answer. */
   readonly failures = new Map<string, Failure[]>()
+  private readonly during = new Map<string, () => void>()
   readonly sockets = new Set<WebSocket>()
   readonly acked = new Set<string>()
   socketApp = APP
@@ -77,8 +78,18 @@ export class FakeSlack {
     return `${this.clock++}.000100`
   }
 
+  /** By the wall clock, as Slack's are. */
+  private wallTs(): string {
+    return `${(Date.now() / 1000).toFixed(3)}${String(this.clock++ % 1000).padStart(3, '0')}`
+  }
+
   failNext(method: string, ...failures: Failure[]): void {
     this.failures.set(method, [...(this.failures.get(method) ?? []), ...failures])
+  }
+
+  /** Something that happens while the next call of a method is on its way. */
+  meanwhile(method: string, happens: () => void): void {
+    this.during.set(method, happens)
   }
 
   /** What the bot has posted, in order. */
@@ -161,7 +172,7 @@ export class FakeSlack {
   }
 
   /** The event Slack makes of a press of a button that says `label`. */
-  press(message: Message, label: string, user: string, more: object = {}) {
+  press(message: Message, label: string, user = 'U0OWNER', more: object = {}) {
     const button = this.buttons(message).find(({ text }) => text.text === label)
     if (!button) {
       throw new Error(`no button ${label}`)
@@ -178,7 +189,7 @@ export class FakeSlack {
         thread_ts: message.thread_ts,
         is_ephemeral: false
       },
-      actions: [{ type: 'button', action_id: button.action_id, value: button.value, action_ts: this.nextTs() }],
+      actions: [{ type: 'button', action_id: button.action_id, value: button.value, action_ts: this.wallTs() }],
       ...more
     }
   }
@@ -196,6 +207,8 @@ export class FakeSlack {
     const method = request.url!.replace('/api/', '')
     const args = Object.fromEntries(new URLSearchParams(body))
     this.calls.push({ method, args, token: request.headers.authorization?.slice(7) ?? '' })
+    this.during.get(method)?.()
+    this.during.delete(method)
     const failure = this.failures.get(method)?.shift()
     if (failure?.after) {
       this.handle(method, args)
@@ -253,8 +266,7 @@ export class FakeSlack {
       case 'chat.postMessage': {
         const posted = this.write(BOT, args.markdown_text ?? args.text ?? '', {
           channel,
-          // By the wall clock, as Slack's are.
-          ts: `${(Date.now() / 1000).toFixed(3)}${String(this.clock++ % 1000).padStart(3, '0')}`,
+          ts: this.wallTs(),
           bot_id: 'B0BOT',
           ...(args.blocks ? { blocks: JSON.parse(args.blocks) } : {}),
           ...(args.metadata ? { metadata: JSON.parse(args.metadata) } : {}),

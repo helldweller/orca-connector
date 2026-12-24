@@ -100,14 +100,21 @@ names the permission to add. Install the app again after adding it.
   messages need none.
 - In a thread, the agent is also given what was said before, marked by who may ask it and who may not.
 - "Working on it…" goes once there is an answer. An ending without one is said in words. Its **Stop** button
-  stops the turn that was running when it was pressed, and no later one.
+  is there once Orca says which turn runs, and stops that one and no later one.
 - When the agent asks for permission or a choice, the thread shows the question with a button for each
   option. Once it is answered, in Slack or in Orca, or its turn is over, the buttons go and the message says
   what was chosen and by whom.
 - Words are never an answer. "Yes" in the thread is a message like any other: Orca keeps it until the
   question is closed, then gives it to the agent.
-- A question shown only in part can't be answered from Slack. Orca cuts long commands, and nobody should
-  allow what they can't see. Characters that would hide part of a command are written out.
+- A permission can be given from Slack only when Orca sends the whole command, in a field that Orca itself
+  doesn't have yet (see [What Orca can call](#what-orca-can-call)). Without it the thread only says that the
+  agent asks, and the owner answers in Orca. The command stands apart from what the agent says about it, and
+  characters that would hide part of it are written out.
+- Only "once" and "no" can be chosen from Slack. A lasting permission covers more than the card shows, so it
+  is given in Orca.
+- A question whose choices look the same, or are too long to show, is answered in Orca too.
+- An answer or a stop that Orca doesn't take within five minutes of the press does nothing. If nobody can
+  tell whether an answer arrived, the card says so.
 - A bot's words never notify a whole channel or a user group.
 
 ## Who can wake a bot
@@ -125,8 +132,8 @@ A bot can run commands on its computer, and Orca trusts this server to decide wh
 - A channel shared with another company, or a group direct message, is never heard and never answered. If
   Slack doesn't say what a channel is, the answer waits.
 - Only the owner can press the buttons, whoever else may ask. The server goes by who Slack says pressed, and
-  checks again that they are a full member and that the bot is still allowed in the channel. Anyone else gets
-  a note only they can see.
+  checks again that they are a full member, are in the channel, and that the bot is still allowed there.
+  Anyone else gets a note only they can see.
 - Anyone else who mentions the bot gets a short note only they can see. What they wrote isn't stored; the
   agent may later read it in the thread, marked as from someone without access.
 - Someone who loses access, or a bot that is disconnected, also loses the messages that are still waiting.
@@ -180,6 +187,14 @@ you give such a bot a real Slack app, remove the made-up workspace from it in Or
 
 The hello announces `threads.owner`, `answers.long` and `replies.outbox`. Orca turns down anything else
 by itself. Automation triggers, webhooks, bot sharing, GitHub, Linear and Discord are not supported.
+
+Two optional fields of a `prompt` of the kind `approval` aren't in Orca's contract. Without them a permission
+is answered in Orca, never from Slack:
+
+- `command`: what would run if it is allowed, whole and unchanged. It must be left out when it was cut, or
+  when something it doesn't say changes what would happen.
+- `options[].intent`: `allow_once`, `allow_always`, `reject_once` or `reject_always`. Only the options that
+  hold once get a button.
 
 ## Develop
 

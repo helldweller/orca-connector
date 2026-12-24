@@ -113,7 +113,7 @@ ALTER TABLE prompts ADD COLUMN answer_id TEXT;         -- the last answer given 
 ALTER TABLE prompts ADD COLUMN closed TEXT;            -- answered | elsewhere | gone; null while open
 ALTER TABLE prompts ADD COLUMN answered_with TEXT;     -- what was chosen in Orca
 ALTER TABLE prompts ADD COLUMN shown TEXT;             -- which card is in Slack; 'final' once it won't change
-ALTER TABLE conversations ADD COLUMN status_shown TEXT NOT NULL DEFAULT 'working';  -- or stopping
+ALTER TABLE conversations ADD COLUMN status_shown TEXT NOT NULL DEFAULT '';  -- what "Working on it" says by now
 -- Buttons pressed, each once: written before Slack is told, as messages are.
 CREATE TABLE slack_presses (
   bot_id TEXT NOT NULL REFERENCES bots(id),
@@ -123,17 +123,32 @@ CREATE TABLE slack_presses (
   user_id TEXT NOT NULL,
   thread_ts TEXT,
   action TEXT NOT NULL,                     -- answer | stop
-  value TEXT NOT NULL,                      -- of an answer's button: <option>:<mark of the question>
-  turn_id INTEGER,                          -- what was running at that moment, for a stop
+  value TEXT NOT NULL,                      -- <option>:<mark of the question>, or the turn to stop
   handled INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (bot_id, channel, message_ts, action_ts, user_id)
 ) STRICT;
+CREATE INDEX slack_presses_waiting ON slack_presses (bot_id, created_at) WHERE handled = 0;
 `
 ]
 
+// After any of them, for work an earlier version left. It let others than the owner answer and stop, and
+// didn't note which answer a question has.
+const TIDY = `
+UPDATE deliveries SET state = 'blocked', ended = 'blocked'
+  WHERE kind IN ('answer', 'cancel') AND state IN ('queued', 'leased') AND author <> (
+    SELECT b.owner FROM conversations c JOIN bots b ON b.id = c.bot_id
+    WHERE c.external_id = deliveries.external_id);
+UPDATE prompts SET answer_id = (SELECT d.id FROM deliveries d WHERE d.external_id = prompts.external_id
+    AND d.kind = 'answer' AND d.body ->> 'promptId' = prompts.prompt_id
+    AND d.state IN ('queued', 'leased', 'received') ORDER BY d.rowid DESC LIMIT 1)
+  WHERE open = 1 AND answer_id IS NULL;
+`
+
 export type Row = Record<string, string | number | null | Uint8Array>
 type Value = string | number | null | Uint8Array
+
+export class NewerDatabase extends Error {}
 
 export class Database {
   private readonly db: DatabaseSync
@@ -143,13 +158,21 @@ export class Database {
     // secure_delete: a message deleted here is overwritten, not left in a free page.
     this.db.exec(`PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
       PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 16777216`)
-    this.db.exec(FIRST_SCHEMA)
     this.tx(() => {
       const { user_version: version } = this.get<{ user_version: number }>('PRAGMA user_version')!
-      for (const migration of MIGRATIONS.slice(version)) {
+      if (version > MIGRATIONS.length) {
+        throw new NewerDatabase('a newer version of orca-connector made this database; use that one')
+      }
+      this.db.exec(FIRST_SCHEMA)
+      // The version before this one puts its own number back on a file this one has brought up to date.
+      const second = this.get(`SELECT 1 FROM pragma_table_info('prompts') WHERE name = 'answer_id'`)
+      const done = Math.max(version, second ? 2 : 0)
+      for (const migration of MIGRATIONS.slice(done)) {
         this.db.exec(migration)
       }
-      this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`)
+      if (version < MIGRATIONS.length) {
+        this.db.exec(`${TIDY} PRAGMA user_version = ${MIGRATIONS.length}`)
+      }
     })
   }
 

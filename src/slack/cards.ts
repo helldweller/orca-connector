@@ -1,26 +1,29 @@
 // The two messages with buttons: a question the agent asked, and "Working on it". What the agent wrote is
 // shown as text only, so it can't be mistaken for the rest of the message, link anywhere or call anyone.
 import { createHash } from 'node:crypto'
-import type { ConnectorPendingPrompt } from '../contract/event-messages.js'
+import type { Prompt } from '../host/events.js'
 
 export type Card = { text: string; blocks: object[] }
 
-/** How a question stands. */
+/** How a question stands. `unsure`: an answer was given from here, and nobody knows whether it arrived. */
 export type PromptState =
-  /** `retry`: a press before didn't get through. */
-  | { at: 'open'; retry: boolean }
-  | { at: 'sending' | 'answered'; choice: string; by: string }
+  /** `last`: how a press before went. */
+  | { at: 'open'; last: 'none' | 'failed' | 'unsure' }
+  | { at: 'sending' | 'answered'; choice: string; by: string; unsure?: boolean }
   | { at: 'elsewhere'; choice: string | null }
-  | { at: 'closed' }
-  /** The bot may not speak here any more. */
-  | { at: 'off' }
+  | { at: 'closed'; unsure: boolean }
+  /** The question's words may not be shown here, or not any more. */
+  | { at: 'off'; open: boolean }
 
 export const ANSWER_ACTION = 'orca_answer'
 export const STOP_ACTION = 'orca_stop'
 
-// Slack's own bounds, and one for what an owner can be expected to read in a thread.
+// Slack's own bounds, and some for what an owner can be expected to read in a thread. Of a button's label
+// Slack may show no more than some 30 characters.
 const MAX_BUTTONS = 25
 const MAX_LABEL = 75
+const MAX_SEEN_LABEL = 30
+const MAX_CHOICE = 500
 const MAX_WORDS = 2_500
 
 const say = (text: string, style?: object) => ({ type: 'text', text, ...(style ? { style } : {}) })
@@ -35,88 +38,120 @@ export const markOf = (promptBody: string): string =>
 /** Makes visible what would hide part of a command: characters without a shape, and long gaps. */
 export function plainly(text: string): string {
   return text
-    .replace(/[\p{Cf}\p{Co}\p{Cs}\u2028\u2029]|(?![\n\t])\p{Cc}/gu, (each) => `⟨U+${each.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`)
+    .replace(/[\p{Cf}\p{Co}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\u2028\u2029]|(?![\n\t])\p{Cc}/gu, (each) => `⟨U+${each.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`)
+    .replace(/\n(?:[^\S\n]*\n){3,}/g, (gap) => `\n⟨${gap.split('\n').length - 2} empty lines⟩\n`)
     .replace(/[^\S\n]{16,}/g, (gap) => ` ⟨${gap.length} spaces⟩ `)
-    .replace(/\n{4,}/g, (gap) => `\n⟨${gap.length - 1} empty lines⟩\n`)
 }
 
-/** Why a question can only be answered in Orca, or null. */
-function onlyInOrca(prompt: ConnectorPendingPrompt): string | null {
-  if (prompt.kind === 'unsupported' || !prompt.options.length || prompt.options.length > MAX_BUTTONS) {
+/** The options that may be chosen from Slack. What a lasting permission covers isn't shown here, so only
+ *  those that hold once; Orca has to say which they are, since a label can say anything. */
+const offered = (prompt: Prompt) =>
+  prompt.kind === 'unsupported'
+    ? []
+    : prompt.kind === 'question'
+      ? prompt.options
+      : prompt.options.filter(({ intent }) => intent === 'allow_once' || intent === 'reject_once')
+
+const choiceOf = ({ label, description }: { label: string; description?: string | undefined }): string =>
+  plainly(description ? `${label}: ${description}` : label)
+const seen = (text: string): string => text.normalize('NFKC').replace(/\s+/g, ' ').replace(/:? $/, '').trim()
+
+/** Why a question can only be answered in Orca, or null: nobody should answer what they can't see whole. */
+function onlyInOrca(prompt: Prompt): string | null {
+  const options = offered(prompt)
+  if (prompt.kind === 'unsupported' || !options.length || options.length > MAX_BUTTONS) {
     return 'It can only be answered in Orca.'
   }
-  // Orca cuts a long command and marks the cut with "…". Nobody should allow what they can't see.
-  if (prompt.kind === 'approval' && /…\s*(?:\n|$)/.test(`${prompt.tool}\n${prompt.summary ?? ''}`)) {
-    return 'It is too long to show here in full. Read and answer it in Orca.'
+  if (prompt.kind === 'approval' && !prompt.command?.trim()) {
+    return "What it would run can't be shown here in full. Read and answer it in Orca."
   }
-  const shown = prompt.kind === 'approval' ? `${prompt.tool}${prompt.summary ?? ''}` : prompt.question
-  return plainly(shown).length > MAX_WORDS ? 'It is too long to show here. Read and answer it in Orca.' : null
+  const choices = options.map(choiceOf)
+  if (options.some(({ label }) => !seen(label)) || new Set(choices.map(seen)).size < choices.length) {
+    return "Its choices can't be told apart here. Read and answer it in Orca."
+  }
+  const asked = plainly((prompt.kind === 'approval' ? prompt.command : prompt.question) ?? '')
+  return choices.some((each) => each.length > MAX_CHOICE) || (asked + choices.join('')).length > MAX_WORDS
+    ? 'It is too long to show here. Read and answer it in Orca.'
+    : null
 }
 
 /** The options a prompt can be answered with from Slack. */
-export const buttonsOf = (prompt: ConnectorPendingPrompt) =>
-  prompt.kind === 'unsupported' || onlyInOrca(prompt) ? [] : prompt.options
+export const buttonsOf = (prompt: Prompt) => (onlyInOrca(prompt) ? [] : offered(prompt))
 
-function question(prompt: ConnectorPendingPrompt): object[] {
-  if (prompt.kind === 'approval') {
-    const summary = prompt.summary?.replace(/^(`{3,})\n([\s\S]*)\n\1$/, '$2')
-    return [
-      line(say('The agent asks for permission: '), say(plainly(prompt.tool), BOLD)),
-      summary
-        ? { type: 'rich_text_preformatted', elements: [say(plainly(summary))] }
-        : line(say('Orca gave no more details.'))
-    ]
+/** Whether the choices are written out and numbered, being more than a button shows. */
+const isListed = (prompt: Prompt): boolean =>
+  offered(prompt).some(({ label, description }) => description || plainly(label).length > MAX_SEEN_LABEL)
+
+const permission = (tool: string) => [
+  say('The agent asks for permission: '),
+  say(plainly(tool).replace(/\s+/g, ' ').slice(0, 200), BOLD)
+]
+
+function question(prompt: Prompt): object[] {
+  const choices = isListed(prompt)
+    ? offered(prompt).map((option, index) => line(say(`${index + 1}. ${choiceOf(option)}`)))
+    : []
+  if (prompt.kind !== 'approval') {
+    const asked = prompt.kind === 'question' && prompt.question.trim()
+    return asked
+      ? [line(say('The agent asks: ', BOLD), say(plainly(prompt.question))), ...choices]
+      : [line(say('The agent has a question.')), ...choices]
   }
-  if (prompt.kind === 'unsupported' || !prompt.question.trim()) {
-    return [line(say('The agent has a question.'))]
-  }
-  const long = prompt.options.some(({ label, description }) => description || label.length > MAX_LABEL)
+  // The agent writes the summary, and Orca adds the command to it: that is told once, and by us.
+  const { command = '' } = prompt
+  const own = prompt.summary?.replace(/(?:^|\n\n)(`{3,})\n([\s\S]*)\n\1$/, (all, _, inner) => (inner.trim() === command.trim() ? '' : all))
   return [
-    line(say('The agent asks: ', BOLD), say(plainly(prompt.question))),
-    ...(long
-      ? prompt.options.map(({ label, description }, index) =>
-          line(say(`${index + 1}. ${plainly(label)}`.slice(0, 500)), say(description ? `: ${plainly(description)}`.slice(0, 500) : ' '))
-        )
-      : [])
+    line(...permission(prompt.tool)),
+    line(say('It would run:')),
+    { type: 'rich_text_preformatted', elements: [say(plainly(command))] },
+    ...(own?.trim()
+      ? [line(say("The agent's own words:")), { type: 'rich_text_quote', elements: [say(plainly(own).slice(0, MAX_WORDS))] }]
+      : []),
+    ...choices
   ]
 }
 
-export function promptCard(prompt: ConnectorPendingPrompt, mark: string, state: PromptState): Card {
+export function promptCard(prompt: Prompt, mark: string, state: PromptState): Card {
   if (state.at === 'off') {
-    return card('The agent has a question.', [words(line(say('The agent has a question. Answer it in Orca.')))])
+    return state.open
+      ? card('The agent has a question.', [words(line(say('The agent has a question. Answer it in Orca.')))])
+      : card('This question is closed.', [words(line(say('The agent had a question. It is closed.')))])
   }
-  const buttons = buttonsOf(prompt)
   const elsewhere = onlyInOrca(prompt)
   // One that isn't shown whole is only named.
   const asked = !elsewhere
     ? question(prompt)
     : prompt.kind === 'approval'
-      ? question({ ...prompt, tool: prompt.tool.slice(0, 200) }).slice(0, 1)
+      ? [line(...permission(prompt.tool))]
       : [line(say('The agent has a question.'))]
   switch (state.at) {
-    case 'open':
+    case 'open': {
+      const last = {
+        none: [],
+        failed: ["The last answer didn't get through. Choose again, or answer in Orca."],
+        unsure: ["It isn't clear whether the last answer got through. Check in Orca before you choose again."]
+      }[state.last]
+      const listed = isListed(prompt)
       return card('The agent has a question.', [
         words(...asked),
+        ...[...last, ...(elsewhere ? [elsewhere] : [])].map((each) => words(line(say(each)))),
         ...(elsewhere
-          ? [words(line(say(elsewhere)))]
+          ? []
           : [
-              ...(state.retry
-                ? [words(line(say("The last answer didn't get through. Choose again, or answer in Orca.")))]
-                : []),
               {
                 type: 'actions',
-                elements: buttons.map(({ label }, index) => ({
-                  type: 'button',
-                  action_id: `${ANSWER_ACTION}:${index}`,
-                  text: { type: 'plain_text', emoji: false, text: short(plainly(label), `Option ${index + 1}`) },
-                  value: `${index}:${mark}`
-                }))
+                elements: offered(prompt).map(({ label }, index) =>
+                  button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, `${index}:${mark}`)
+                )
               },
               hint("Only the bot's owner can answer. A message here is not an answer: it waits for one.")
             ])
       ])
+    }
     case 'sending':
-      return card('Answering the agent…', [words(...asked, result(state, ' Passing it on…'))])
+      return card('Answering the agent…', [
+        words(...asked, result(state, state.unsure ? " It isn't clear whether that got through. Check in Orca." : ' Passing it on…'))
+      ])
     case 'answered':
       return card('Answered.', [words(...asked, result(state, ''))])
     case 'elsewhere': {
@@ -124,25 +159,42 @@ export function promptCard(prompt: ConnectorPendingPrompt, mark: string, state: 
       return card('Answered in Orca.', [words(...asked, line(say('Answered in Orca'), ...choice))])
     }
     case 'closed':
-      return card('This question is closed.', [words(...asked, line(say('Closed without an answer from here.')))])
+      return card('This question is closed.', [
+        words(
+          ...asked,
+          line(
+            say(
+              state.unsure
+                ? "Closed. It isn't clear whether the answer given here got through. Check in Orca."
+                : 'Closed without an answer from here.'
+            )
+          )
+        )
+      ])
   }
 }
 
-export const WORKING: Card = card('Working on it…', [
-  words(line(say('Working on it…', { italic: true }))),
-  {
-    type: 'actions',
-    elements: [
-      {
-        type: 'button',
-        action_id: STOP_ACTION,
-        text: { type: 'plain_text', emoji: false, text: 'Stop' },
-        value: STOP_ACTION
-      }
-    ]
-  }
-])
-export const STOPPING: Card = card('Stopping…', [words(line(say('Stopping…', { italic: true })))])
+/** The message of a thread at work. `turnId`: the turn its button stops; without one there is no button. */
+export function statusCard(says: 'working' | 'stopping', turnId: number | null): Card {
+  const text = says === 'working' ? 'Working on it…' : 'Stopping…'
+  return card(text, [
+    words(line(say(text, { italic: true }))),
+    ...(says === 'working' && turnId !== null
+      ? [{ type: 'actions', elements: [button(STOP_ACTION, 'Stop', String(turnId))] }]
+      : [])
+  ])
+}
+
+const button = (action_id: string, label: string, value: string) => ({
+  type: 'button',
+  action_id,
+  text: {
+    type: 'plain_text',
+    emoji: false,
+    text: label.length > MAX_LABEL ? `${label.slice(0, MAX_LABEL - 1)}…` : label
+  },
+  value
+})
 
 function card(text: string, blocks: object[]): Card {
   return { text, blocks }
@@ -152,6 +204,3 @@ const result = ({ choice, by }: { choice: string; by: string }, more: string) =>
   line(say(plainly(choice), BOLD), say(', chosen by '), { type: 'user', user_id: by }, say(`.${more}`))
 
 const hint = (text: string) => ({ type: 'context', elements: [{ type: 'plain_text', emoji: false, text }] })
-
-const short = (text: string, empty: string): string =>
-  (text.length > MAX_LABEL ? `${text.slice(0, MAX_LABEL - 1)}…` : text).trim() || empty
