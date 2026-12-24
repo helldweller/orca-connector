@@ -60,11 +60,13 @@ async function running(t: TestContext, setup: Parameters<typeof startSlack>[1] =
   const presses = () => server.store.all('SELECT * FROM slack_presses')
   const handled = (count: number) =>
     until(`${count} handled`, () => presses().filter((each) => each.handled === 1).length === count)
+  /** The question that can be answered now. */
+  const live = () => slack.messages.find((each) => slack.buttons(each).some(({ text }) => text.text !== 'Stop'))
   /** The answers and stops still on their way to Orca, or taken back. */
   const sent = () =>
     server.store.all(`SELECT kind, state FROM deliveries WHERE kind IN ('answer', 'cancel') ORDER BY rowid`)
       .map(({ kind, state }) => `${String(kind)} ${String(state)}`)
-  return { ...all, asked, start, pane, find, ask, begin, ended, handled, sent }
+  return { ...all, asked, start, pane, find, ask, begin, ended, handled, live, sent }
 }
 
 test('a question gets buttons, the owner presses one, and the card says what and who', async (t) => {
@@ -186,16 +188,18 @@ test('one press acts once: sent twice, pressed twice, pressed after it is over',
   assert.match(slack.ephemeral.at(-1)!.text, /closed/)
 })
 
-test('a button of a question that changed since does not answer the new one', async (t) => {
-  const { slack, orca, pane, ask, handled } = await running(t)
+test('a question that says something else gets a card of its own, and a button of the old one is of no use', async (t) => {
+  const { slack, orca, pane, ask, live, handled } = await running(t)
   const card = await ask()
   const old = slack.press(card, 'Allow once', 'U0OWNER')
   await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'rm -rf /') })
-  await until('shown anew', () => /rm -rf/.test(slack.read(card)))
+  await until('asked anew', () => live() !== undefined && live()!.ts !== card.ts)
+  assert.match(slack.read(live()!), /rm -rf/)
+  assert.match(slack.read(card), /git push.*Closed without an answer/s)
   await slack.deliver(old, 'interactive')
   await handled(1)
   assert.deepEqual(await orca.deliveries(), [])
-  assert.match(slack.ephemeral.at(-1)!.text, /has changed/)
+  assert.match(slack.ephemeral.at(-1)!.text, /closed/)
 })
 
 test('without the whole command there is nothing to press, whatever the agent says of it', async (t) => {
@@ -223,7 +227,7 @@ test('the command stands apart from what the agent says of it', async (t) => {
 })
 
 test('only what holds once can be chosen here, by what Orca says an option means', async (t) => {
-  const { slack, orca, ask, pane } = await running(t)
+  const { slack, orca, ask, find, live, pane } = await running(t)
   const card = await ask(approval('p1', 'ls', {
     options: [
       { id: 'a', label: 'Allow', intent: 'allow_once' },
@@ -235,12 +239,12 @@ test('only what holds once can be chosen here, by what Orca says an option means
   }))
   assert.deepEqual(slack.buttons(card).map(({ text }) => text.text), ['Allow'])
   await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'ls', { options: [{ id: 'c', label: 'Allow once' }] }) })
-  await until('none left', () => /only be answered in Orca/.test(slack.read(card)))
-  assert.deepEqual(slack.buttons(card), [])
+  await until('none left', () => find(/only be answered in Orca/) !== undefined)
+  assert.equal(live(), undefined)
 })
 
 test('choices that look the same, or are not shown whole, get no buttons', async (t) => {
-  const { slack, orca, ask, pane } = await running(t)
+  const { slack, orca, ask, live, pane } = await running(t)
   const question = (...choices: object[]) => ({
     kind: 'question',
     promptId: 'q1',
@@ -257,11 +261,12 @@ test('choices that look the same, or are not shown whole, get no buttons', async
     [{ label: 'Yes' }, { label: ' ' }],
     [{ label: 'x', description: `${'y'.repeat(600)}1` }, { label: 'z' }]
   ]
-  for (const choices of bad) {
-    await orca.events({ ...pane, kind: 'prompt', prompt: question({ label: 'A' }, { label: 'B' }) })
-    await until('buttons', () => slack.buttons(card).length === 2)
+  const cards = () => slack.messages.filter((each) => each.blocks && /The agent/.test(slack.read(each)))
+  for (const [index, choices] of bad.entries()) {
     await orca.events({ ...pane, kind: 'prompt', prompt: question(...choices) })
-    await until('no buttons', () => slack.buttons(card).length === 0)
+    await until('shown', () => cards().length === index + 2)
+    assert.match(slack.read(cards().at(-1)!), /answer it in Orca/)
+    assert.equal(live(), undefined)
   }
 })
 
@@ -480,6 +485,17 @@ test('an answer counts as given though the turn ends before Orca says so', async
   await until('answered', () => /Allow once, chosen by <@U0OWNER>\.$/.test(slack.read(card)))
 })
 
+test('what Orca says while Slack still changes a card is shown too', async (t) => {
+  const { slack, orca, next, ask, ended } = await running(t)
+  const card = await ask()
+  await slack.click(card, 'Allow once')
+  const answer = await next()
+  await until('sending', () => /Passing it on/.test(slack.read(card)))
+  slack.meanwhile('chat.update', () => orca.accept(answer))
+  await ended('quiet')
+  await until('answered', () => /Allow once, chosen by <@U0OWNER>\.$/.test(slack.read(card)))
+})
+
 test("a question in someone else's direct messages is for the owner to answer in Orca", async (t) => {
   const { slack, orca, next } = await startSlack(t, { members: ['U0MEMBER'] })
   await slack.say('U0MEMBER', 'hello', { channel: 'D0MEMBER', channel_type: 'im' })
@@ -491,25 +507,22 @@ test("a question in someone else's direct messages is for the owner to answer in
   assert.deepEqual([slack.buttons(card()), /git push/.test(slack.read(card()!))], [[], false])
 })
 
-test('a card Slack refuses still leaves word that the agent waits, and does not stand in the way of the next', async (t) => {
+test('a card Slack refuses still leaves word that the agent waits', async (t) => {
   const { slack, orca, pane, asked, find } = await running(t)
   slack.failNext('chat.postMessage', { error: 'invalid_blocks' })
   await orca.events({ ...pane, kind: 'prompt', prompt: approval() })
   await until('told', () => find(/Answer it in Orca/)?.thread_ts === asked.ts)
-  await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'ls') })
-  await until('shown', () => slack.buttons(find(/would run:ls/)).length === 2)
 })
 
 test('an answer still waiting is taken back when its question says something else, or closes', async (t) => {
-  const { slack, orca, pane, ask, sent } = await running(t)
-  const card = await ask()
-  await slack.click(card, 'Allow once')
+  const { slack, orca, pane, ask, live, sent } = await running(t)
+  await slack.click(await ask(), 'Allow once')
   await until('queued', () => sent().length === 1)
   await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'rm -rf /') })
   assert.deepEqual([sent(), await orca.deliveries()], [['answer blocked'], []])
-  await until('asked anew', () => /rm -rf.*didn't get through/s.test(slack.read(card)))
+  await until('asked anew', () => live() !== undefined && /rm -rf/.test(slack.read(live()!)))
   // The same question told again takes nothing back.
-  await slack.click(card, 'Allow once')
+  await slack.click(live()!, 'Allow once')
   await until('queued', () => sent().length === 2)
   await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'rm -rf /') })
   assert.equal(sent()[1], 'answer queued')
@@ -570,14 +583,23 @@ for (const [name, place] of [
 }
 
 test('the buttons come back with the channel', async (t) => {
-  const { slack, orca, pane, ask } = await running(t)
+  const { slack, orca, pane, next, ask, live } = await running(t)
   const card = await ask()
+  await slack.click(card, 'Allow once')
+  const answer = await next()
   slack.channels.set(CHANNEL, { is_ext_shared: true })
-  await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'cat secret') })
+  await orca.ack(done(answer, { outcome: 'refused', reason: 'agent_not_reachable' }))
   await until('hidden', () => /Answer it in Orca/.test(slack.read(card)))
   slack.channels.delete(CHANNEL)
-  await until('back', () => /cat secret/.test(slack.read(card)))
+  await until('back', () => /git push.*didn't get through/s.test(slack.read(card)))
   assert.equal(slack.buttons(card).length, 2)
+  // A new one waits as well.
+  slack.channels.set(CHANNEL, { is_ext_shared: true })
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'cat secret') })
+  await until('hidden', () => slack.buttons(card).length === 0)
+  assert.equal(live(), undefined)
+  slack.channels.delete(CHANNEL)
+  await until('asked', () => live() !== undefined && /cat secret/.test(slack.read(live()!)))
 })
 
 test('an owner put out of the channel answers nothing there', async (t) => {
@@ -640,8 +662,8 @@ test('a card found again after its post was lost is brought up to date', async (
   slack.failNext('chat.postMessage', { after: true, hang: true })
   await orca.events({ ...pane, kind: 'prompt', prompt: approval() })
   await until('landed', () => find(/permission/) !== undefined)
-  await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'rm -rf /') })
-  await until('up to date', () => /rm -rf/.test(slack.read(find(/permission/)!)))
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval(), answered: true })
+  await until('up to date', () => /Answered in Orca/.test(slack.read(find(/permission/)!)))
 })
 
 test('buttons go in the end though Slack turned the change down at first', async (t) => {
@@ -663,7 +685,7 @@ test('"Working on it" appears though Slack took no more posts at first', async (
 })
 
 test("a chat's late word on its question does not close the same one of the next chat", async (t) => {
-  const { slack, orca, next, pane, ask, settle } = await running(t)
+  const { slack, orca, next, pane, ask, live } = await running(t)
   const card = await ask()
   await slack.click(card, 'Allow once')
   const answer = await next()
@@ -674,7 +696,112 @@ test("a chat's late word on its question does not close the same one of the next
     { ...pane, paneKey: 'chat:2', kind: 'prompt', prompt: approval('p1', 'rm -rf /') }
   )
   await orca.ack(done(answer))
+  await until('answered', () => /git push.*Allow once, chosen by/s.test(slack.read(card)))
+  await until('asked', () => live() !== undefined)
+  assert.match(slack.read(live()!), /rm -rf/)
+})
+
+for (const [name, result] of [
+  ['refused', { outcome: 'refused', reason: 'prompt_not_pending' }],
+  ['accepted', { outcome: 'accepted' }]
+] as const) {
+  test(`an answer to the words before, ${name} late, leaves the new question and its answer alone`, async (t) => {
+    const { slack, orca, next, pane, ask, live, sent } = await running(t)
+    await slack.click(await ask(), 'Allow once')
+    const first = await next()
+    await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'rm -rf /') })
+    await until('asked anew', () => live() !== undefined && /rm -rf/.test(slack.read(live()!)))
+    const card = live()!
+    await slack.click(card, 'Reject')
+    await until('queued', () => sent().at(-1) === 'answer queued')
+    await orca.ack(done(first, result))
+    assert.deepEqual((await orca.deliveries()).map(({ optionId }) => optionId), ['reject'])
+    await until('passed on', () => /Reject, chosen by/.test(slack.read(card)))
+  })
+}
+
+test("a snapshot of another chat takes back what waits for the one before, and asks its question itself", async (t) => {
+  const { slack, orca, next, pane, ask, live, sent } = await running(t)
+  const card = await ask()
+  await slack.click(card, 'Allow once')
+  await until('queued', () => sent().length === 1)
+  await orca.hello()
+  const entry = { ...pane, paneKey: 'chat:2', agent: 'claude', working: false, turnId: TURN + 50, prompt: approval() }
+  await orca.events({ kind: 'snapshot', conversations: [entry] })
+  assert.deepEqual([sent(), await orca.deliveries()], [['answer blocked'], []])
+  await until('asked again', () => live() !== undefined)
+  assert.notEqual(live()!.ts, card.ts)
+  assert.match(slack.read(card), /Closed/)
+  await slack.click(live()!, 'Reject')
+  assert.equal((await next()).optionId, 'reject')
+})
+
+test('a chat that takes a thread over without a word has questions of its own, though all else is the same', async (t) => {
+  const { slack, orca, pane, ask, live, sent, settle } = await running(t)
+  const card = await ask()
+  await slack.click(card, 'Allow once')
+  await until('queued', () => sent().length === 1)
+  const other = { ...pane, paneKey: 'chat:2' }
+  await orca.events({ ...other, kind: 'turn-started', at: TURN })
+  assert.deepEqual(sent(), ['answer blocked'])
+  await orca.events({ ...other, kind: 'prompt', prompt: approval() })
+  await until('asked', () => live() !== undefined && live()!.ts !== card.ts)
+  // What is still to come from the chat before is about its own.
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval(), answered: true })
   await settle()
-  await until('open', () => slack.buttons(card).length === 2)
-  assert.doesNotMatch(slack.read(card), /chosen by|isn't clear/)
+  assert.notEqual(live(), undefined)
+})
+
+test('the same question in the next turn is asked again, and news of the one before is not', async (t) => {
+  const { slack, orca, next, pane, ask, live, settle } = await running(t)
+  const card = await ask()
+  await slack.click(card, 'Allow once')
+  await orca.accept(await next())
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval() })
+  await settle()
+  assert.equal(live(), undefined)
+  await orca.events(
+    { ...pane, kind: 'turn-ended', turnId: TURN, at: TURN + 1, stopReason: null, stateOnly: true },
+    { ...pane, kind: 'turn-started', at: TURN + 50 },
+    { ...pane, kind: 'prompt', prompt: approval() }
+  )
+  await until('asked again', () => live() !== undefined)
+  assert.notEqual(live()!.ts, card.ts)
+  assert.match(slack.read(card), /Allow once, chosen by/)
+  await slack.click(live()!, 'Reject')
+  assert.equal((await next()).optionId, 'reject')
+})
+
+test('a stop does not reach the turn of another chat that began in the same millisecond', async (t) => {
+  const { slack, orca, find, pane, handled, sent } = await running(t)
+  const press = slack.press(find(/Working/)!, 'Stop')
+  await orca.events({
+    kind: 'snapshot',
+    conversations: [{ ...pane, paneKey: 'chat:2', agent: 'claude', working: true, turnId: TURN, prompt: null }]
+  })
+  await slack.deliver(press, 'interactive')
+  await handled(1)
+  assert.deepEqual(sent(), [])
+})
+
+test('a stop does not wait behind presses on a card nobody can place yet', async (t) => {
+  const { slack, orca, pane, find, next, server } = await running(t)
+  slack.failNext('chat.postMessage', { after: true, hang: true })
+  slack.failNext('conversations.replies', { status: 429, error: 'ratelimited', retryAfter: 30 })
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval() })
+  await until('landed', () => find(/permission/) !== undefined)
+  const { actions, container } = slack.press(find(/permission/)!, 'Allow once')
+  for (let count = 0; count < 60; count++) {
+    new SlackStore(server.store).receivePress('bot-1', {
+      channel: container.channel_id,
+      messageTs: container.message_ts,
+      actionTs: `${(Date.now() / 1000).toFixed(3)}${100 + count}`,
+      userId: 'U0OWNER',
+      threadTs: null,
+      action: 'answer',
+      value: actions[0]!.value
+    }, server.now() - 1_000)
+  }
+  await slack.click(find(/Working/)!, 'Stop')
+  assert.equal((await next()).kind, 'cancel')
 })

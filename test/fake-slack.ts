@@ -45,7 +45,7 @@ export class FakeSlack {
   readonly calls: { method: string; args: Record<string, string>; token: string }[] = []
   /** Answers to give before the real one, by method; `after` does the work first and loses the answer. */
   readonly failures = new Map<string, Failure[]>()
-  private readonly during = new Map<string, () => void>()
+  private readonly during = new Map<string, () => unknown>()
   readonly sockets = new Set<WebSocket>()
   readonly acked = new Set<string>()
   socketApp = APP
@@ -88,7 +88,7 @@ export class FakeSlack {
   }
 
   /** Something that happens while the next call of a method is on its way. */
-  meanwhile(method: string, happens: () => void): void {
+  meanwhile(method: string, happens: () => unknown): void {
     this.during.set(method, happens)
   }
 
@@ -207,8 +207,9 @@ export class FakeSlack {
     const method = request.url!.replace('/api/', '')
     const args = Object.fromEntries(new URLSearchParams(body))
     this.calls.push({ method, args, token: request.headers.authorization?.slice(7) ?? '' })
-    this.during.get(method)?.()
+    const happens = this.during.get(method)
     this.during.delete(method)
+    await happens?.()
     const failure = this.failures.get(method)?.shift()
     if (failure?.after) {
       this.handle(method, args)

@@ -16,7 +16,7 @@ import {
 } from '../store/slack-store.js'
 import { Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
 import { slackApi, SlackError, type SlackAnswer, type SlackCall } from './api.js'
-import { buttonsOf, markOf, promptCard, statusCard, type Card, type PromptState } from './cards.js'
+import { buttonsOf, looksOf, promptCard, statusCard, type Card, type PromptState } from './cards.js'
 import { hears, plainText, readSlackEvent, readSlackPress } from './events.js'
 import { runSocket } from './socket.js'
 import { replyText, splitPosts, withFewMentions, withoutBroadcasts } from './text.js'
@@ -33,7 +33,6 @@ const NOTES: Record<RefusalCode, string> = {
   too_many: 'You have sent this bot many messages in a short time. Try again in a few minutes.',
   owner_only: "Only this bot's owner can answer or stop it.",
   closed: 'That question is closed.',
-  changed: 'That question has changed. Read it again before you answer.',
   not_running: 'Nothing is running here that this could stop.',
   already: 'That is under way already.',
   late: 'That press came through too late to act on. Press again if you still want it.',
@@ -226,8 +225,8 @@ export class SlackBot {
     )
   }
 
-  /** Acts on a press as the command line's `answer` and `stop` do. Nothing the button says is trusted but
-   *  the option's number: whose question it is, and whether it is open, comes from the database. */
+  /** Acts on a press as the command line's `answer` and `stop` do. The button only names an option or a turn:
+   *  whose question it is, whether it is open and offers that, comes from the database. */
   private async takePress(press: WaitingPress): Promise<void> {
     const { store, botId, log } = this.options
     const { channel, messageTs, userId, action, value } = press
@@ -261,19 +260,18 @@ export class SlackBot {
           if (!externalId) {
             throw new Refused('not the message shown now', 'not_running')
           }
-          return store.cancel(externalId, userId, this.now(), Number(value), goodUntil)
+          return store.cancel(externalId, userId, this.now(), value, goodUntil)
         }
         const asked = this.slack.promptAt(botId, channel, messageTs)
         if (!asked) {
           throw new Refused('no open question there', 'closed')
         }
-        const [index, mark] = value.split(':')
-        const option = buttonsOf(asked.prompt)[Number(index)]
-        if (mark !== markOf(asked.body) || !option) {
-          throw new Refused('not the question shown now', 'changed')
+        const { externalId: conversation, prompt } = asked
+        if (!buttonsOf(prompt).some(({ id }) => id === value)) {
+          throw new Refused('not an option shown there')
         }
-        const { externalId: conversation, promptId } = asked
-        return store.answer({ conversation, userId, optionId: option.id, promptId }, this.now(), goodUntil)
+        const { promptId } = prompt
+        return store.answer({ conversation, userId, optionId: value, promptId }, this.now(), goodUntil)
       })
       if (taken) {
         log('slack-press-taken', { bot: botId, channel, ts: messageTs, action })
@@ -647,7 +645,7 @@ export class SlackBot {
           if (!status.shown) {
             this.slack.statusShown(status.externalId, true)
           }
-          await this.present(status.key, status, statusCard(status.says, status.turnId))
+          await this.present(status.key, status, statusCard(status.says, status.turn))
           this.slack.statusSays(status)
         } else {
           await this.takeDown(status.key, status)
@@ -682,8 +680,7 @@ export class SlackBot {
               : answer?.under && chosen
                 ? { at: 'sending', ...chosen, unsure }
                 : { at: 'open', last: !answer ? 'none' : unsure ? 'unsure' : 'failed' }
-    const looksOf = (card: Card): string => markOf(JSON.stringify(card))
-    const card = promptCard(prompt, markOf(body), state)
+    const card = promptCard(prompt, state)
     const looks = looksOf(card)
     const posted = this.slack.post(key)
     if (looks === row.shown || (silent && open && !posted)) {
@@ -692,7 +689,7 @@ export class SlackBot {
     // The channel may have been shared since: then only that there is a question, or was.
     const barred = posted && state.at !== 'off' && (await this.barred(row.channel, 'speak'))
     if (barred) {
-      const off = promptCard(prompt, '', { at: 'off', open })
+      const off = promptCard(prompt, { at: 'off', open })
       if (looksOf(off) !== row.shown) {
         await this.present(key, row, off)
         this.slack.promptShown(row, open ? looksOf(off) : 'final')
@@ -709,9 +706,9 @@ export class SlackBot {
       if (!(error instanceof SlackError && BAD_CARD.has(error.code))) {
         throw error
       }
-      // The owner must still hear that the agent waits, and the next words of it get their own chance.
+      // The owner must still hear that the agent waits.
       this.options.log('slack-error', { bot: botId, ...error.facts })
-      await this.present(key, row, promptCard(prompt, '', { at: 'off', open }))
+      await this.present(key, row, promptCard(prompt, { at: 'off', open }))
     }
     this.slack.promptShown(row, open ? looks : 'final')
   }

@@ -291,3 +291,23 @@ test('a press answers its prompt, a stop names its turn, and both are for the ow
   assert.throws(() => server.store.answer(press, now), /not connected/)
   assert.throws(() => server.store.cancel(conversation, OWNER, now), /not connected/)
 })
+
+test('one past its time is not handed out again, and its late result still counts', async (t) => {
+  const server = await startServer(t)
+  const orca = await connectOrca(server)
+  const { conversation } = server.ask('push it')
+  const [start] = await orca.deliveries()
+  await orca.accept(start!)
+  const prompt = { kind: 'approval', promptId: 'p', tool: 'Bash', options: [{ id: 'once', label: 'Allow once' }] }
+  await orca.events(
+    { conversation: start!.conversation, paneKey: 'chat:1', kind: 'turn-started', at: 1_800_000_001_000 },
+    { conversation: start!.conversation, paneKey: 'chat:1', kind: 'prompt', prompt }
+  )
+  server.store.answer({ conversation, userId: OWNER, optionId: 'once' }, server.now())
+  const [answer] = await orca.deliveries()
+  server.clock.ahead += 5 * 60_000 + 1_000
+  assert.deepEqual(await orca.deliveries(), [])
+  await orca.accept(answer!)
+  assert.deepEqual(server.states(conversation), ['start done', 'answer done'])
+  assert.deepEqual(server.store.show('bot-1')[0]!.openPrompts, [])
+})

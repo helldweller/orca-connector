@@ -82,7 +82,7 @@ test('a database of the first version is brought up to date', (t) => {
   }
 })
 
-test('what an earlier version left is settled by the rules of this one, also after a step back', (t) => {
+test('answers and stops an earlier version left are taken back, also after a step back', (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'orca-connector-back-'))
   t.after(() => rmSync(dir, { recursive: true }))
   const path = join(dir, 'back.db')
@@ -91,29 +91,34 @@ test('what an earlier version left is settled by the rules of this one, also aft
     run(db)
     db.close()
   }
-  const add = (id: string, kind: string, author: string, body: object) => `INSERT INTO deliveries
+  const add = (id: string, kind: string, author = OWNER) => `INSERT INTO deliveries
     (id, external_id, seq, kind, author, body, state, expires_at)
-    VALUES ('${id}', 'c', 1, '${kind}', '${author}', '${JSON.stringify(body)}', 'queued', ${Date.now() + DAY});`
-  new Store(path).close()
-  // The version before opened the file: it put its number on it, and let a member answer and stop.
+    VALUES ('${id}', 'c', 1, '${kind}', '${author}', '{"promptId":"p","turnId":5}', 'queued', ${Date.now() + DAY});`
+  const states = (store: Store) =>
+    store.show('bot-1')[0]!.deliveries.map(({ id, state }) => `${id} ${state}`).sort()
+  const ask = `INSERT INTO prompts (external_id, prompt_id, body, open)
+    VALUES ('c', 'p', '{"kind":"approval","promptId":"p","options":[{"id":"once"}]}', 1)
+    ON CONFLICT DO UPDATE SET body = excluded.body, open = 1;`
   raw((db) =>
-    db.exec(`PRAGMA user_version = 1;
+    db.exec(`${FIRST_SCHEMA}
       INSERT INTO computers (name) VALUES ('desk');
       INSERT INTO bots (id, computer_id, owner, agent, connected) VALUES ('bot-1', 1, '${OWNER}', 'claude', 1);
       INSERT INTO conversations (external_id, bot_id, has_chat, turn_id) VALUES ('c', 'bot-1', 1, 5);
-      INSERT INTO prompts (external_id, prompt_id, body, open)
-        VALUES ('c', 'p', '{"kind":"approval","promptId":"p","options":[{"id":"once"}]}', 1);
-      ${add('theirs', 'answer', 'U0MEMBER', { promptId: 'p' })}
-      ${add('stop', 'cancel', 'U0MEMBER', { turnId: 5 })}
-      ${add('words', 'send', 'U0MEMBER', {})}
-      ${add('ours', 'answer', OWNER, { promptId: 'p' })}`)
+      ${ask} ${add('a1', 'answer')} ${add('a2', 'answer')} ${add('a3', 'answer', 'U0MEMBER')}
+      ${add('stop', 'cancel')} ${add('words', 'send')}`)
   )
-  const store = new Store(path)
-  assert.deepEqual(store.show('bot-1')[0]!.deliveries.map(({ id, state }) => `${id} ${state}`).sort(), [
-    'ours queued', 'stop blocked', 'theirs blocked', 'words queued'
-  ])
-  const press = { conversation: 'c', userId: OWNER, optionId: 'once' }
-  assert.throws(() => store.answer(press, Date.now()), /being answered already/)
+  const left = ['a1 blocked', 'a2 blocked', 'a3 blocked', 'stop blocked', 'words queued']
+  let store = new Store(path)
+  assert.deepEqual(states(store), left)
+  // The question is still open, and can be answered by the rules of this version.
+  store.answer({ conversation: 'c', userId: OWNER, optionId: 'once' }, Date.now())
+  store.close()
+  // The version before opened the file again and put its own number on it.
+  raw((db) => db.exec(`PRAGMA user_version = 1; DELETE FROM deliveries WHERE id NOT IN ('a1', 'a2', 'a3', 'stop', 'words');
+    ${ask} ${add('b1', 'answer', 'U0MEMBER')}`))
+  store = new Store(path)
+  assert.deepEqual(states(store), [...left.slice(0, 3), 'b1 blocked', ...left.slice(3)])
+  assert.equal(store.show('bot-1')[0]!.openPrompts.length, 1)
   store.close()
   // One made by a later version isn't touched.
   raw((db) => db.exec('PRAGMA user_version = 99'))

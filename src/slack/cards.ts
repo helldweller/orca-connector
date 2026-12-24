@@ -31,9 +31,9 @@ const line = (...elements: object[]) => ({ type: 'rich_text_section', elements }
 const words = (...elements: object[]) => ({ type: 'rich_text', elements })
 const BOLD = { bold: true }
 
-/** What a button was shown for: another question, or the same one changed, has another mark. */
-export const markOf = (promptBody: string): string =>
-  createHash('sha256').update(promptBody).digest('hex').slice(0, 16)
+/** Tells one card from another. */
+export const looksOf = (card: Card): string =>
+  createHash('sha256').update(JSON.stringify(card)).digest('hex').slice(0, 16)
 
 /** Makes visible what would hide part of a command: characters without a shape, and long gaps. */
 export function plainly(text: string): string {
@@ -111,7 +111,7 @@ function question(prompt: Prompt): object[] {
   ]
 }
 
-export function promptCard(prompt: Prompt, mark: string, state: PromptState): Card {
+export function promptCard(prompt: Prompt, state: PromptState): Card {
   if (state.at === 'off') {
     return state.open
       ? card('The agent has a question.', [words(line(say('The agent has a question. Answer it in Orca.')))])
@@ -140,8 +140,8 @@ export function promptCard(prompt: Prompt, mark: string, state: PromptState): Ca
           : [
               {
                 type: 'actions',
-                elements: offered(prompt).map(({ label }, index) =>
-                  button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, `${index}:${mark}`)
+                elements: offered(prompt).map(({ id, label }, index) =>
+                  button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, id)
                 )
               },
               hint("Only the bot's owner can answer. A message here is not an answer: it waits for one.")
@@ -174,13 +174,13 @@ export function promptCard(prompt: Prompt, mark: string, state: PromptState): Ca
   }
 }
 
-/** The message of a thread at work. `turnId`: the turn its button stops; without one there is no button. */
-export function statusCard(says: 'working' | 'stopping', turnId: number | null): Card {
+/** The message of a thread at work. `turn`: the one its button stops; without one there is no button. */
+export function statusCard(says: 'working' | 'stopping', turn: string | null): Card {
   const text = says === 'working' ? 'Working on it…' : 'Stopping…'
   return card(text, [
     words(line(say(text, { italic: true }))),
-    ...(says === 'working' && turnId !== null
-      ? [{ type: 'actions', elements: [button(STOP_ACTION, 'Stop', String(turnId))] }]
+    ...(says === 'working' && turn !== null
+      ? [{ type: 'actions', elements: [button(STOP_ACTION, 'Stop', turn)] }]
       : [])
   ])
 }

@@ -103,7 +103,8 @@ names the permission to add. Install the app again after adding it.
   is there once Orca says which turn runs, and stops that one and no later one.
 - When the agent asks for permission or a choice, the thread shows the question with a button for each
   option. Once it is answered, in Slack or in Orca, or its turn is over, the buttons go and the message says
-  what was chosen and by whom.
+  what was chosen and by whom. One that changes, or is asked again in a later turn, gets a new message; the
+  buttons of the old one do nothing.
 - Words are never an answer. "Yes" in the thread is a message like any other: Orca keeps it until the
   question is closed, then gives it to the agent.
 - A permission can be given from Slack only when Orca sends the whole command, in a field that Orca itself

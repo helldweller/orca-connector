@@ -101,7 +101,7 @@ CREATE TABLE slack_inbox (
 CREATE INDEX slack_inbox_waiting ON slack_inbox (bot_id, created_at) WHERE handled = 0;
 -- Messages the bot posts, each once. A row without ts may or may not have reached Slack.
 CREATE TABLE slack_posts (
-  key TEXT PRIMARY KEY,                     -- reply:<id>:<part> | prompt:<conversation>:<id> | status:<conversation>:<no>
+  key TEXT PRIMARY KEY,                     -- reply:<id>:<part> | prompt:<id> | status:<conversation>:<no>
   external_id TEXT NOT NULL REFERENCES conversations(external_id),
   ts TEXT,
   started_at INTEGER NOT NULL
@@ -109,10 +109,29 @@ CREATE TABLE slack_posts (
 CREATE INDEX slack_posts_by_conversation ON slack_posts (external_id, ts);
 `,
   `
-ALTER TABLE prompts ADD COLUMN answer_id TEXT;         -- the last answer given from here, a delivery
-ALTER TABLE prompts ADD COLUMN closed TEXT;            -- answered | elsewhere | gone; null while open
-ALTER TABLE prompts ADD COLUMN answered_with TEXT;     -- what was chosen in Orca
-ALTER TABLE prompts ADD COLUMN shown TEXT;             -- which card is in Slack; 'final' once it won't change
+-- One row for each time a question is asked. Orca may use its id again: for other words, in another chat,
+-- in a later turn. A row's words never change, and its card and its answers are its own.
+ALTER TABLE prompts RENAME TO prompts_before;
+CREATE TABLE prompts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  external_id TEXT NOT NULL REFERENCES conversations(external_id),
+  prompt_id TEXT NOT NULL,
+  pane_key TEXT,
+  turn_id INTEGER,                          -- the turn that ran then, if one was known
+  body TEXT NOT NULL,
+  open INTEGER NOT NULL,
+  closed TEXT,                              -- answered | elsewhere | gone; null while open
+  answered_with TEXT,                       -- what was chosen in Orca
+  shown TEXT                                -- which card is in Slack; 'final' once it won't change
+) STRICT;
+INSERT INTO prompts (external_id, prompt_id, pane_key, turn_id, body, open)
+  SELECT external_id, prompt_id, pane_key, turn_id, body, 1
+  FROM prompts_before JOIN conversations USING (external_id) WHERE open = 1;
+DROP TABLE prompts_before;
+CREATE INDEX prompts_by_id ON prompts (external_id, prompt_id);
+CREATE UNIQUE INDEX prompts_open ON prompts (external_id, prompt_id) WHERE open = 1;
+ALTER TABLE deliveries ADD COLUMN prompt INTEGER;      -- of an answer: the row in prompts it is for
+CREATE INDEX deliveries_by_prompt ON deliveries (prompt) WHERE prompt IS NOT NULL;
 ALTER TABLE conversations ADD COLUMN status_shown TEXT NOT NULL DEFAULT '';  -- what "Working on it" says by now
 -- Buttons pressed, each once: written before Slack is told, as messages are.
 CREATE TABLE slack_presses (
@@ -123,7 +142,7 @@ CREATE TABLE slack_presses (
   user_id TEXT NOT NULL,
   thread_ts TEXT,
   action TEXT NOT NULL,                     -- answer | stop
-  value TEXT NOT NULL,                      -- <option>:<mark of the question>, or the turn to stop
+  value TEXT NOT NULL,                      -- the option's id, or the turn to stop
   handled INTEGER NOT NULL DEFAULT 0,
   created_at INTEGER NOT NULL,
   PRIMARY KEY (bot_id, channel, message_ts, action_ts, user_id)
@@ -132,18 +151,10 @@ CREATE INDEX slack_presses_waiting ON slack_presses (bot_id, created_at) WHERE h
 `
 ]
 
-// After any of them, for work an earlier version left. It let others than the owner answer and stop, and
-// didn't note which answer a question has.
-const TIDY = `
-UPDATE deliveries SET state = 'blocked', ended = 'blocked'
-  WHERE kind IN ('answer', 'cancel') AND state IN ('queued', 'leased') AND author <> (
-    SELECT b.owner FROM conversations c JOIN bots b ON b.id = c.bot_id
-    WHERE c.external_id = deliveries.external_id);
-UPDATE prompts SET answer_id = (SELECT d.id FROM deliveries d WHERE d.external_id = prompts.external_id
-    AND d.kind = 'answer' AND d.body ->> 'promptId' = prompts.prompt_id
-    AND d.state IN ('queued', 'leased', 'received') ORDER BY d.rowid DESC LIMIT 1)
-  WHERE open = 1 AND answer_id IS NULL;
-`
+// After any of them: an earlier version let others than the owner answer and stop, and didn't note which
+// question an answer was for.
+const TAKE_BACK = `UPDATE deliveries SET state = 'blocked', ended = 'blocked'
+  WHERE kind IN ('answer', 'cancel') AND state IN ('queued', 'leased');`
 
 export type Row = Record<string, string | number | null | Uint8Array>
 type Value = string | number | null | Uint8Array
@@ -165,13 +176,13 @@ export class Database {
       }
       this.db.exec(FIRST_SCHEMA)
       // The version before this one puts its own number back on a file this one has brought up to date.
-      const second = this.get(`SELECT 1 FROM pragma_table_info('prompts') WHERE name = 'answer_id'`)
+      const second = this.get(`SELECT 1 FROM pragma_table_info('prompts') WHERE name = 'pane_key'`)
       const done = Math.max(version, second ? 2 : 0)
       for (const migration of MIGRATIONS.slice(done)) {
         this.db.exec(migration)
       }
       if (version < MIGRATIONS.length) {
-        this.db.exec(`${TIDY} PRAGMA user_version = ${MIGRATIONS.length}`)
+        this.db.exec(`${TAKE_BACK} PRAGMA user_version = ${MIGRATIONS.length}`)
       }
     })
   }
