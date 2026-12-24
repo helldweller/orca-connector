@@ -290,3 +290,29 @@ test('a Slack app removed and given back goes on in its threads, without what wa
   await orca.answer(more, 'yes')
   await until('answered', () => slack.posts(asked.ts).includes('yes'))
 })
+
+test('answers Orca kept while this server was away are posted in the order they were asked', async (t) => {
+  const { slack, orca, next } = await startSlack(t)
+  const asked = await slack.say('U0OWNER', `${AT} 0`)
+  const taken = [await next()]
+  await orca.accept(taken[0]!)
+  for (let index = 1; index < 7; index++) {
+    await slack.say('U0OWNER', String(index), { thread_ts: asked.ts })
+    taken.push(await next())
+    await orca.accept(taken[index]!)
+  }
+  // Orca hands over what it kept in the order of the deliveries' ids.
+  const replies = taken.map(({ conversation, deliveryId }, index) => ({
+    kind: 'reply',
+    conversation,
+    deliveryIds: [deliveryId],
+    answerDeliveryId: deliveryId,
+    outcome: 'answered',
+    prose: `answer ${index}`,
+    turnId: 1_800_000_000_000 + index
+  }))
+  await orca.events(...replies.sort((a, b) => (a.answerDeliveryId < b.answerDeliveryId ? -1 : 1)))
+  const answers = () => slack.posts(asked.ts).filter((text) => /answer/.test(text))
+  await until('posted', () => answers().length === 7)
+  assert.deepEqual(answers(), taken.map((_, index) => `answer ${index}`))
+})

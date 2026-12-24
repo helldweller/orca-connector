@@ -4,7 +4,8 @@ A small server that [Orca](https://github.com/stablyai/orca) can use in place of
 service, so messages for your bots go through a machine you run. It connects bots to Slack.
 
 > **Unofficial.** This project is not made or supported by the makers of Orca or Slack. It speaks Orca's
-> internal connector protocol, which can change in any release. It is written against Orca v1.4.321.
+> internal connector protocol, which can change in any release. It is written against Orca v1.4.322
+> and also works with v1.4.321.
 
 > **Early.** Mentions, threads, direct messages, answers, and buttons for questions and Stop work. Files,
 > `orca slack` commands and Slack automations don't work yet.
@@ -105,8 +106,10 @@ names the permission to add. Install the app again after adding it.
   option. Once it is answered, in Slack or in Orca, or its turn is over, the buttons go and the message says
   what was chosen and by whom. One that changes, or is asked again in a later turn, gets a new message; the
   buttons of the old one do nothing.
-- Words are never an answer. "Yes" in the thread is a message like any other: Orca keeps it until the
-  question is closed, then gives it to the agent.
+- Words never answer a question the agent waits for. "Yes" in the thread is a message like any other: Orca
+  keeps it until the question is closed, then gives it to the agent.
+- Some agents ask and go on. Such a question stays open when the turn ends, and the next message to the bot
+  in its thread, from anyone who may ask, answers it as a button does. The card says so.
 - A permission can be given from Slack only when Orca sends the whole command, in a field that Orca itself
   doesn't have yet (see [What Orca can call](#what-orca-can-call)). Without it the thread only says that the
   agent asks, and the owner answers in Orca. The command stands apart from what the agent says about it, and
@@ -201,7 +204,7 @@ is answered in Orca, never from Slack:
 
 ```sh
 npm test
-scripts/update-contract.sh v1.4.321
+scripts/update-contract.sh v1.4.322
 ```
 
 The tests run against a stand-in for Slack and one for Orca. `src/contract/` holds protocol schemas copied

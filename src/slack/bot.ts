@@ -16,7 +16,7 @@ import {
 } from '../store/slack-store.js'
 import { Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
 import { slackApi, SlackError, type SlackAnswer, type SlackCall } from './api.js'
-import { buttonsOf, looksOf, promptCard, statusCard, type Card, type PromptState } from './cards.js'
+import { buttonsOf, looksOf, promptCard, statusCard, takesWords, type Card, type PromptState } from './cards.js'
 import { hears, plainText, readSlackEvent, readSlackPress } from './events.js'
 import { runSocket } from './socket.js'
 import { replyText, splitPosts, withFewMentions, withoutBroadcasts } from './text.js'
@@ -669,17 +669,17 @@ export class SlackBot {
     // In someone else's direct messages the owner isn't there to press anything.
     const away = row.channel.startsWith('D') && this.slack.lastAsker(botId, row.channel) !== bot?.owner
     const state: PromptState =
-      silent || away
+      silent || (away && !takesWords(prompt))
         ? { at: 'off', open }
         : closed === 'answered' && chosen
           ? { at: 'answered', ...chosen }
-          : closed === 'elsewhere'
+          : closed === 'elsewhere' && answeredWith
             ? { at: 'elsewhere', choice: answeredWith }
             : !open
               ? { at: 'closed', unsure }
               : answer?.under && chosen
                 ? { at: 'sending', ...chosen, unsure }
-                : { at: 'open', last: !answer ? 'none' : unsure ? 'unsure' : 'failed' }
+                : { at: 'open', last: !answer ? 'none' : unsure ? 'unsure' : 'failed', away }
     const card = promptCard(prompt, state)
     const looks = looksOf(card)
     const posted = this.slack.post(key)

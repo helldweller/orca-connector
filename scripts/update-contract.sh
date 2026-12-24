@@ -2,7 +2,7 @@
 # Copies the connector protocol out of Orca at one release tag:
 #   src/contract/               the schemas the server uses, as they are but for one import path
 #   test/orca-client.generated.mjs  how Orca's own client reads answers and sends batches, bundled
-# Usage: scripts/update-contract.sh v1.4.321
+# Usage: scripts/update-contract.sh v1.4.322
 set -euo pipefail
 tag=${1:?usage: scripts/update-contract.sh <orca release tag>}
 root=$(cd "$(dirname "$0")/.." && pwd)

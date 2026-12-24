@@ -7,10 +7,10 @@ export type Card = { text: string; blocks: object[] }
 
 /** How a question stands. `unsure`: an answer was given from here, and nobody knows whether it arrived. */
 export type PromptState =
-  /** `last`: how a press before went. */
-  | { at: 'open'; last: 'none' | 'failed' | 'unsure' }
+  /** `last`: how a press before went. `away`: the owner isn't there to press anything. */
+  | { at: 'open'; last: 'none' | 'failed' | 'unsure'; away: boolean }
   | { at: 'sending' | 'answered'; choice: string; by: string; unsure?: boolean }
-  | { at: 'elsewhere'; choice: string | null }
+  | { at: 'elsewhere'; choice: string }
   | { at: 'closed'; unsure: boolean }
   /** The question's words may not be shown here, or not any more. */
   | { at: 'off'; open: boolean }
@@ -42,6 +42,11 @@ export function plainly(text: string): string {
     .replace(/\n(?:[^\S\n]*\n){3,}/g, (gap) => `\n⟨${gap.split('\n').length - 2} empty lines⟩\n`)
     .replace(/[^\S\n]{16,}/g, (gap) => ` ⟨${gap.length} spaces⟩ `)
 }
+
+/** Whether Orca takes a person's next message for the answer: the agent asked and went on. A question the
+ *  agent waits for holds messages back until it is closed. */
+export const takesWords = (prompt: Prompt): boolean =>
+  prompt.kind === 'question' && !!prompt.outlivesTurn && !!prompt.byReply
 
 /** The options that may be chosen from Slack. What a lasting permission covers isn't shown here, so only
  *  those that hold once; Orca has to say which they are, since a label can say anything. */
@@ -79,16 +84,16 @@ function onlyInOrca(prompt: Prompt): string | null {
 export const buttonsOf = (prompt: Prompt) => (onlyInOrca(prompt) ? [] : offered(prompt))
 
 /** Whether the choices are written out and numbered, being more than a button shows. */
-const isListed = (prompt: Prompt): boolean =>
-  offered(prompt).some(({ label, description }) => description || plainly(label).length > MAX_SEEN_LABEL)
+const isListed = (prompt: Prompt, away = false): boolean =>
+  away || offered(prompt).some(({ label, description }) => description || plainly(label).length > MAX_SEEN_LABEL)
 
 const permission = (tool: string) => [
   say('The agent asks for permission: '),
   say(plainly(tool).replace(/\s+/g, ' ').slice(0, 200), BOLD)
 ]
 
-function question(prompt: Prompt): object[] {
-  const choices = isListed(prompt)
+function question(prompt: Prompt, away: boolean): object[] {
+  const choices = isListed(prompt, away)
     ? offered(prompt).map((option, index) => line(say(`${index + 1}. ${choiceOf(option)}`)))
     : []
   if (prompt.kind !== 'approval') {
@@ -120,7 +125,7 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
   const elsewhere = onlyInOrca(prompt)
   // One that isn't shown whole is only named.
   const asked = !elsewhere
-    ? question(prompt)
+    ? question(prompt, state.at === 'open' && state.away)
     : prompt.kind === 'approval'
       ? [line(...permission(prompt.tool))]
       : [line(say('The agent has a question.'))]
@@ -137,15 +142,21 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
         ...[...last, ...(elsewhere ? [elsewhere] : [])].map((each) => words(line(say(each)))),
         ...(elsewhere
           ? []
-          : [
-              {
-                type: 'actions',
-                elements: offered(prompt).map(({ id, label }, index) =>
-                  button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, id)
+          : state.away
+            ? [hint('Your next message here answers it.')]
+            : [
+                {
+                  type: 'actions',
+                  elements: offered(prompt).map(({ id, label }, index) =>
+                    button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, id)
+                  )
+                },
+                hint(
+                  takesWords(prompt)
+                    ? "Only the bot's owner can press a button. The next message to the bot here answers it too."
+                    : "Only the bot's owner can answer. A message here is not an answer: it waits for one."
                 )
-              },
-              hint("Only the bot's owner can answer. A message here is not an answer: it waits for one.")
-            ])
+              ])
       ])
     }
     case 'sending':
@@ -154,10 +165,10 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
       ])
     case 'answered':
       return card('Answered.', [words(...asked, result(state, ''))])
-    case 'elsewhere': {
-      const choice = state.choice ? [say(': '), say(plainly(state.choice), BOLD)] : [say('.')]
-      return card('Answered in Orca.', [words(...asked, line(say('Answered in Orca'), ...choice))])
-    }
+    case 'elsewhere':
+      return card('Answered in Orca.', [
+        words(...asked, line(say('Answered in Orca: '), say(plainly(state.choice), BOLD)))
+      ])
     case 'closed':
       return card('This question is closed.', [
         words(
@@ -165,8 +176,8 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
           line(
             say(
               state.unsure
-                ? "Closed. It isn't clear whether the answer given here got through. Check in Orca."
-                : 'Closed without an answer from here.'
+                ? "This question is closed. It isn't clear whether the answer given here got through. Check in Orca."
+                : 'This question is closed.'
             )
           )
         )

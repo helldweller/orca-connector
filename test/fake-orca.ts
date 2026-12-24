@@ -1,5 +1,5 @@
 // A small stand-in for the Orca side: it says hello, polls, confirms and reports turns the way Orca
-// v1.4.321 does, and reads every answer with that version's own client code.
+// v1.4.322 does, and reads every answer with that version's own client code.
 import assert from 'node:assert/strict'
 import {
   ConnectorDelivery,
@@ -47,7 +47,7 @@ export class FakeOrca {
       {
         v: 1,
         contract: 1,
-        orcaVersion: '1.4.321',
+        orcaVersion: '1.4.322',
         platform: 'linux',
         runtime: 'desktop',
         hostName: 'example',
