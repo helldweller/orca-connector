@@ -228,8 +228,8 @@ test('an answer that did not get through brings the buttons back', async (t) => 
   const card = await ask()
   await slack.click(card, 'Allow once')
   await orca.ack(done(await next(), { outcome: 'refused', reason: 'agent_not_reachable' }))
-  await until('back', () => slack.buttons(card).length === 3)
-  assert.match(slack.read(card), /didn't get through/)
+  await until('back', () => /didn't get through/.test(slack.read(card)))
+  assert.equal(slack.buttons(card).length, 3)
   // Nor does one no computer took in five minutes.
   await slack.click(card, 'Allow once')
   await until('sending', () => slack.buttons(card).length === 0)
@@ -348,7 +348,7 @@ test('Orca restarts with a question open: it stays, or closes, as Orca says', as
   await snapshot(approval())
   await orca.poll()
   await orca.ack(done(answer, { outcome: 'unknown', reason: 'no_local_record' }))
-  await until('back', () => slack.buttons(card).length === 3)
+  await until('back', () => /didn't get through/.test(slack.read(card)))
   // A turn that waits for an answer can still be stopped.
   await slack.click(find(/Working/)!, 'Stop')
   assert.deepEqual((({ kind, turnId }) => [kind, turnId])(await next()), ['cancel', TURN])

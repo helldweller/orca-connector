@@ -184,8 +184,8 @@ export class FakeSlack {
   }
 
   /** Someone presses a button, and the bot hears of it. */
-  click(message: Message, label: string, user = 'U0OWNER'): Promise<void> {
-    return this.deliver(this.press(message, label, user), 'interactive')
+  async click(message: Message, label: string, user = 'U0OWNER'): Promise<void> {
+    await this.deliver(this.press(message, label, user), 'interactive')
   }
 
   private async answer(request: IncomingMessage, response: ServerResponse): Promise<void> {
