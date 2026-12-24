@@ -61,7 +61,14 @@ type Answer = { status: number; body?: unknown }
 const NO_CONTENT: Answer = { status: 204 }
 const NO_SUCH_ROUTE: Answer = { status: 404 }
 const refusal = (status: number, error: string): Answer => ({ status, body: { error } })
-const INVALID_TOKEN = refusal(401, 'invalid_token')
+// Orca shows its owner a refusal only when it comes with words.
+const INVALID_TOKEN: Answer = {
+  status: 401,
+  body: {
+    error: 'invalid_token',
+    message: 'This connector server does not accept this token. It may have been revoked.'
+  }
+}
 const INVALID = refusal(400, 'invalid_request')
 const TOO_LARGE = refusal(413, 'request_too_large')
 const HELLO_REQUIRED = refusal(409, 'hello_required')
@@ -88,7 +95,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     const { bots, orcaVersion } = said.data
     // An unreadable bot counts as not listed, so no one can wake it.
     const read = bots?.flatMap((bot) => HelloBot.safeParse(bot).data ?? [])
-    const helloRev = store.hello(computer, read)
+    const helloRev = store.hello(computer, read, now())
     log('hello', { computer, helloRev, orcaVersion, bots: read?.length })
     return { status: 200, body: { helloRev, features: FEATURES } }
   }
@@ -105,6 +112,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       body: { v: 1, serverNow: now(), holdMs, deliveries: [], ...more }
     })
     const until = performance.now() + holdMs
+    store.seen(computer, now())
     const mine = new AbortController()
     // A computer that hung up must not be handed work.
     while (!response.destroyed && !mine.signal.aborted) {
@@ -153,7 +161,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       return TOO_LARGE
     }
     const read = sent.data.acks.flatMap((ack) => Ack.safeParse(ack).data ?? [])
-    const applied = store.acks(computer, sent.data.helloRev, read)
+    const applied = store.acks(computer, sent.data.helloRev, read, now())
     if (!applied) {
       return HELLO_REQUIRED
     }
@@ -174,7 +182,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     }
     const { helloRev, seq } = sent.data
     const read = readEvents(sent.data.events)
-    if (!store.events(computer, helloRev, seq, read.events)) {
+    if (!store.events(computer, helloRev, seq, read.events, now())) {
       return HELLO_REQUIRED
     }
     const kinds = [...new Set(read.events.map((event) => event.kind))].join(',')
@@ -190,7 +198,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     if (Buffer.byteLength(reply.data.text) > MAX_REPLY_BYTES) {
       return TOO_LARGE
     }
-    const id = store.postReply(computer, reply.data)
+    const id = store.postReply(computer, reply.data, now())
     log('reply', { computer, saved: id ?? undefined })
     return id === null
       ? refusal(409, 'not_this_hosts_thread')
@@ -211,17 +219,14 @@ export function createConnectorServer(options: ConnectorServerOptions): {
           : {
               ok: false,
               refusal: 'unsupported',
-              message: 'This connector server cannot act in Slack yet. Nothing was done.'
+              message: 'This connector server takes no Slack commands yet. Nothing was done.'
             }
     }
   }
 
   const slackState = (bot: Bot): object => ({
     state: 'installed',
-    teamId: TEST_TEAM_ID,
-    teamName: 'Test workspace (no Slack yet)',
-    appId: testAppId(bot.id),
-    botUserId: testBotUserId(bot.id),
+    ...slackIdsOf(bot),
     installerUserId: bot.owner,
     // Orca polls only for a bot it has a Slack app on record for, and it writes that record when the
     // owner presses the button this flag puts in Connect Slack.
@@ -240,10 +245,10 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       case 'GET slack':
         return {
           status: 200,
-          body: team && team !== TEST_TEAM_ID ? { state: 'not_created' } : slackState(bot)
+          body: team && team !== slackIdsOf(bot).teamId ? { state: 'not_created' } : slackState(bot)
         }
       case 'DELETE slack':
-        if (!team || team === TEST_TEAM_ID) {
+        if (!team || team === slackIdsOf(bot).teamId) {
           store.setConnected(computer, bot.id, false)
           log('disconnected', { computer, bot: bot.id })
         }
@@ -253,14 +258,14 @@ export function createConnectorServer(options: ConnectorServerOptions): {
         if (!asked.success) {
           return INVALID
         }
-        if (asked.data.teamId !== TEST_TEAM_ID) {
+        if (asked.data.teamId !== slackIdsOf(bot).teamId) {
           return refusal(409, 'wrong_workspace')
         }
         store.setConnected(computer, bot.id, true)
         log('connected', { computer, bot: bot.id })
         return {
           status: 200,
-          body: { appId: testAppId(bot.id), authorizeUrl: `${publicUrl()}/connected` }
+          body: { appId: slackIdsOf(bot).appId, authorizeUrl: `${publicUrl()}/connected` }
         }
       }
       case 'GET slack/members':
@@ -359,6 +364,23 @@ export function createConnectorServer(options: ConnectorServerOptions): {
         setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS).unref()
       })
   }
+}
+
+/** The bot's Slack app, or made-up ids for one that only the test commands talk to. */
+function slackIdsOf({ id, slack }: Bot) {
+  return slack
+    ? {
+        teamId: slack.teamId,
+        teamName: slack.teamName,
+        appId: slack.appId,
+        botUserId: slack.botUserId
+      }
+    : {
+        teamId: TEST_TEAM_ID,
+        teamName: 'Test workspace (no Slack app)',
+        appId: testAppId(id),
+        botUserId: testBotUserId(id)
+      }
 }
 
 function decoded(part: string): string {

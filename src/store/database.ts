@@ -1,0 +1,178 @@
+// The one SQLite file everything is kept in. The CLI and the running server open it side by side.
+import { DatabaseSync } from 'node:sqlite'
+
+// As the first version made it; MIGRATIONS bring it up to date.
+export const FIRST_SCHEMA = `
+CREATE TABLE IF NOT EXISTS computers (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL UNIQUE,
+  token_hash BLOB,                          -- SHA-256; null once revoked
+  hello_rev INTEGER NOT NULL DEFAULT 0,     -- only ever grows
+  events_seq INTEGER NOT NULL DEFAULT -1,   -- last event batch applied under that hello
+  unsettled_due INTEGER NOT NULL DEFAULT 0  -- the first poll after a hello lists unsettled deliveries
+) STRICT;
+CREATE TABLE IF NOT EXISTS bots (
+  id TEXT PRIMARY KEY,
+  computer_id INTEGER NOT NULL REFERENCES computers(id),
+  owner TEXT NOT NULL,
+  members TEXT NOT NULL DEFAULT '[]',       -- "Who can ask", as the computer's last hello listed it
+  agent TEXT,                               -- null while the computer's last hello doesn't list the bot
+  connected INTEGER NOT NULL DEFAULT 0      -- the owner finished Connect Slack in Orca
+) STRICT;
+CREATE TABLE IF NOT EXISTS conversations (
+  external_id TEXT PRIMARY KEY,
+  bot_id TEXT NOT NULL REFERENCES bots(id),
+  has_chat INTEGER NOT NULL DEFAULT 0,      -- Orca has a chat for it: the next message is a send
+  pane_key TEXT,
+  turn_id INTEGER                           -- the running turn, which a stop names
+) STRICT;
+CREATE TABLE IF NOT EXISTS deliveries (
+  id TEXT PRIMARY KEY,
+  external_id TEXT NOT NULL REFERENCES conversations(external_id),
+  seq INTEGER NOT NULL,                     -- order within the conversation
+  kind TEXT NOT NULL,
+  author TEXT NOT NULL,
+  body TEXT NOT NULL,                       -- as sent; never changes, since Orca refuses a reused id
+  state TEXT NOT NULL,                      -- queued | leased | received | done | expired | blocked
+  leased_until INTEGER,
+  expires_at INTEGER NOT NULL,
+  result TEXT
+) STRICT;
+CREATE INDEX IF NOT EXISTS deliveries_by_state ON deliveries (state, external_id, seq);
+CREATE TABLE IF NOT EXISTS prompts (
+  external_id TEXT NOT NULL REFERENCES conversations(external_id),
+  prompt_id TEXT NOT NULL,
+  body TEXT NOT NULL,
+  open INTEGER NOT NULL,
+  PRIMARY KEY (external_id, prompt_id)
+) STRICT;
+CREATE TABLE IF NOT EXISTS replies (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  external_id TEXT NOT NULL REFERENCES conversations(external_id),
+  key TEXT NOT NULL,                        -- what a retry repeats: answer:, turn: or reply:
+  turn_id INTEGER,
+  answer_delivery_id TEXT,
+  outcome TEXT NOT NULL,
+  text TEXT,
+  UNIQUE (external_id, key)
+) STRICT;
+-- The words are in the index so that finding a reply never means reading a whole turn's replies.
+CREATE INDEX IF NOT EXISTS replies_by_turn ON replies (external_id, turn_id, text)
+  WHERE turn_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS replies_by_answer ON replies (external_id, answer_delivery_id, text)
+  WHERE answer_delivery_id IS NOT NULL;
+`
+
+// Each brings a file made by an earlier version up to date, once. Only ever add to the end.
+const MIGRATIONS = [
+  `
+ALTER TABLE computers ADD COLUMN seen_at INTEGER NOT NULL DEFAULT 0;  -- its last poll or hello
+ALTER TABLE bots ADD COLUMN slack TEXT;                -- SlackApp as JSON; null: test commands only
+ALTER TABLE conversations ADD COLUMN channel TEXT;     -- in Slack; null for a test conversation
+ALTER TABLE conversations ADD COLUMN thread_ts TEXT;   -- null for a direct message outside threads
+ALTER TABLE conversations ADD COLUMN last_ts TEXT;     -- the last message the bot was given
+ALTER TABLE conversations ADD COLUMN active_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE conversations ADD COLUMN status_no INTEGER NOT NULL DEFAULT 0;  -- "Working on it" so far
+ALTER TABLE conversations ADD COLUMN status_on INTEGER NOT NULL DEFAULT 0;  -- the last is still there
+ALTER TABLE deliveries ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE deliveries ADD COLUMN ended TEXT;          -- how the request ended for its author
+ALTER TABLE deliveries ADD COLUMN slack_ts TEXT;       -- the message that asked
+ALTER TABLE deliveries ADD COLUMN reaction TEXT NOT NULL DEFAULT '';  -- the bot's on it: eyes | done
+ALTER TABLE replies ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE replies ADD COLUMN detail TEXT;            -- why there is no answer
+ALTER TABLE replies ADD COLUMN posted INTEGER;         -- 0 waiting | 1 posted | 2 failed; null: nowhere to
+CREATE INDEX replies_waiting ON replies (id) WHERE posted = 0;
+CREATE INDEX deliveries_open_requests ON deliveries (external_id)
+  WHERE slack_ts IS NOT NULL AND ended IS NULL;
+-- Messages Slack sent, each once: written before Slack is told, and kept to know a repeat.
+CREATE TABLE slack_inbox (
+  bot_id TEXT NOT NULL REFERENCES bots(id),
+  channel TEXT NOT NULL,
+  ts TEXT NOT NULL,
+  thread_ts TEXT,
+  user_id TEXT NOT NULL,
+  text TEXT,                                -- null from someone who may not ask, and once handled
+  mentioned INTEGER NOT NULL,
+  kind TEXT NOT NULL,                       -- of channel, as Orca names it
+  handled INTEGER NOT NULL DEFAULT 0,
+  created_at INTEGER NOT NULL,
+  PRIMARY KEY (bot_id, channel, ts)
+) STRICT;
+CREATE INDEX slack_inbox_waiting ON slack_inbox (bot_id, created_at) WHERE handled = 0;
+-- Messages the bot posts, each once. A row without ts may or may not have reached Slack.
+CREATE TABLE slack_posts (
+  key TEXT PRIMARY KEY,                     -- reply:<id>:<part> | prompt:<conversation>:<id> | status:<conversation>:<no>
+  external_id TEXT NOT NULL REFERENCES conversations(external_id),
+  ts TEXT,
+  started_at INTEGER NOT NULL
+) STRICT;
+CREATE INDEX slack_posts_by_conversation ON slack_posts (external_id, ts);
+`
+]
+
+export type Row = Record<string, string | number | null | Uint8Array>
+type Value = string | number | null | Uint8Array
+
+export class Database {
+  private readonly db: DatabaseSync
+
+  constructor(path: string) {
+    this.db = new DatabaseSync(path)
+    // secure_delete: a message deleted here is overwritten, not left in a free page.
+    this.db.exec(`PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;
+      PRAGMA secure_delete = ON; PRAGMA journal_size_limit = 16777216`)
+    this.db.exec(FIRST_SCHEMA)
+    this.tx(() => {
+      const { user_version: version } = this.get<{ user_version: number }>('PRAGMA user_version')!
+      for (const migration of MIGRATIONS.slice(version)) {
+        this.db.exec(migration)
+      }
+      this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`)
+    })
+  }
+
+  close(): void {
+    this.db.close()
+  }
+
+  /** One transaction; inside another, part of that one. */
+  tx<T>(run: () => T): T {
+    if (this.db.isTransaction) {
+      return run()
+    }
+    this.db.exec('BEGIN IMMEDIATE')
+    try {
+      const value = run()
+      this.db.exec('COMMIT')
+      return value
+    } catch (error) {
+      if (this.db.isTransaction) {
+        this.db.exec('ROLLBACK')
+      }
+      throw error
+    }
+  }
+
+  get<T = Row>(sql: string, ...args: Value[]): T | undefined {
+    return this.db.prepare(sql).get(...args) as T | undefined
+  }
+
+  all<T = Row>(sql: string, ...args: Value[]): T[] {
+    return this.db.prepare(sql).all(...args) as T[]
+  }
+
+  run(sql: string, ...args: Value[]): number {
+    return Number(this.db.prepare(sql).run(...args).changes)
+  }
+
+  /** Bytes in use, not counting pages freed inside the file. */
+  size(): number {
+    const pragma = (name: string): number => Number(Object.values(this.get(`PRAGMA ${name}`)!)[0])
+    return (pragma('page_count') - pragma('freelist_count')) * pragma('page_size')
+  }
+
+  /** Past this, writes fail until something is deleted. Holds for this connection. */
+  setHardLimit(bytes: number): void {
+    this.get(`PRAGMA max_page_count = ${Math.ceil(bytes / 4096)}`)
+  }
+}

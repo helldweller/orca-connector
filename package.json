@@ -1,7 +1,7 @@
 {
   "name": "orca-connector",
   "version": "0.1.0",
-  "description": "Unofficial self-hosted connector server for Orca",
+  "description": "Unofficial self-hosted connector server for Orca, with Slack",
   "private": true,
   "license": "MIT",
   "type": "module",
@@ -25,6 +25,8 @@
   },
   "devDependencies": {
     "@types/node": "^24.19.5",
-    "typescript": "~7.1.2"
+    "@types/ws": "^8.18.2",
+    "typescript": "~7.1.2",
+    "ws": "^8.23.4"
   }
 }

@@ -1,7 +1,6 @@
-// Everything the server remembers, in one SQLite file. The CLI and the running server open it side by
-// side, and every method that writes is one transaction, so a crash never leaves half a step behind.
+// Computers, bots, conversations and their deliveries, and what Orca reports back. Every method that
+// writes is one transaction, so a crash never leaves half a step behind.
 import { createHash, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
-import { DatabaseSync } from 'node:sqlite'
 import { canAskBot } from '../contract/bot-askers.js'
 import { CONNECTOR_LIMITS } from '../contract/connector-limits.js'
 import {
@@ -18,67 +17,8 @@ import type {
   ConnectorReplyRequest
 } from '../contract/event-messages.js'
 import type { ConnectorBot } from '../contract/hello-messages.js'
+import { Database, type Row } from './database.js'
 
-const SCHEMA = `
-CREATE TABLE IF NOT EXISTS computers (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  name TEXT NOT NULL UNIQUE,
-  token_hash BLOB,                          -- SHA-256; null once revoked
-  hello_rev INTEGER NOT NULL DEFAULT 0,     -- only ever grows
-  events_seq INTEGER NOT NULL DEFAULT -1,   -- last event batch applied under that hello
-  unsettled_due INTEGER NOT NULL DEFAULT 0  -- the first poll after a hello lists unsettled deliveries
-) STRICT;
-CREATE TABLE IF NOT EXISTS bots (
-  id TEXT PRIMARY KEY,
-  computer_id INTEGER NOT NULL REFERENCES computers(id),
-  owner TEXT NOT NULL,
-  members TEXT NOT NULL DEFAULT '[]',       -- "Who can ask", as the computer's last hello listed it
-  agent TEXT,                               -- null while the computer's last hello doesn't list the bot
-  connected INTEGER NOT NULL DEFAULT 0      -- the owner finished Connect Slack in Orca
-) STRICT;
-CREATE TABLE IF NOT EXISTS conversations (
-  external_id TEXT PRIMARY KEY,
-  bot_id TEXT NOT NULL REFERENCES bots(id),
-  has_chat INTEGER NOT NULL DEFAULT 0,      -- Orca has a chat for it: the next message is a send
-  pane_key TEXT,
-  turn_id INTEGER                           -- the running turn, which a stop names
-) STRICT;
-CREATE TABLE IF NOT EXISTS deliveries (
-  id TEXT PRIMARY KEY,
-  external_id TEXT NOT NULL REFERENCES conversations(external_id),
-  seq INTEGER NOT NULL,                     -- order within the conversation
-  kind TEXT NOT NULL,
-  author TEXT NOT NULL,
-  body TEXT NOT NULL,                       -- as sent; never changes, since Orca refuses a reused id
-  state TEXT NOT NULL,                      -- queued | leased | received | done | expired | blocked
-  leased_until INTEGER,
-  expires_at INTEGER NOT NULL,
-  result TEXT
-) STRICT;
-CREATE INDEX IF NOT EXISTS deliveries_by_state ON deliveries (state, external_id, seq);
-CREATE TABLE IF NOT EXISTS prompts (
-  external_id TEXT NOT NULL REFERENCES conversations(external_id),
-  prompt_id TEXT NOT NULL,
-  body TEXT NOT NULL,
-  open INTEGER NOT NULL,
-  PRIMARY KEY (external_id, prompt_id)
-) STRICT;
-CREATE TABLE IF NOT EXISTS replies (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  external_id TEXT NOT NULL REFERENCES conversations(external_id),
-  key TEXT NOT NULL,                        -- what a retry repeats: answer:, turn: or reply:
-  turn_id INTEGER,
-  answer_delivery_id TEXT,
-  outcome TEXT NOT NULL,
-  text TEXT,
-  UNIQUE (external_id, key)
-) STRICT;
--- The words are in the index so that finding a reply never means reading a whole turn's replies.
-CREATE INDEX IF NOT EXISTS replies_by_turn ON replies (external_id, turn_id, text)
-  WHERE turn_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS replies_by_answer ON replies (external_id, answer_delivery_id, text)
-  WHERE answer_delivery_id IS NOT NULL;
-`
 
 // Until there is a Slack to ask, a bot's workspace, app and user are made up from its id.
 export const TEST_TEAM_ID = 'T0TEST'
@@ -92,8 +32,53 @@ const MAX_MESSAGE_CHARS = 40_000
 const NO_HASH = Buffer.alloc(32)
 const sha256 = (text: string): Buffer => createHash('sha256').update(text).digest()
 
+// One person's messages to a bot: this many may be waiting or have come in the last ten minutes.
+const MAX_RECENT_REQUESTS = 30
+const RECENT_MS = 10 * 60_000
+
+export type RefusalCode =
+  | 'not_allowed'
+  | 'not_connected'
+  | 'not_listed'
+  | 'bad_length'
+  | 'too_many'
+  | 'other'
+
 /** A request the store turns down; `message` is for the person at the command line. */
-export class Refused extends Error {}
+export class Refused extends Error {
+  constructor(
+    message: string,
+    readonly code: RefusalCode = 'other'
+  ) {
+    super(message)
+  }
+}
+
+/** A bot's own Slack app, and where and for whom it works there. */
+export type SlackApp = {
+  teamId: string
+  teamName: string
+  appId: string
+  botUserId: string
+  /** Only the owner may ask, whoever Orca lists. */
+  onlyOwner: boolean
+  /** The only channels it hears; `dm` stands for direct messages. Empty: anywhere it is a member. */
+  channels: string[]
+}
+
+/** A Slack message as a request; without one, a request comes from the test commands. */
+export type SlackSource = {
+  externalId: string
+  channel: string
+  threadTs: string | null
+  ts: string
+  place: ConnectorAsker['place']['kind']
+  name: string | undefined
+  mentioned: boolean
+  /** A mention with no words: `text` is the contract's stand-in. */
+  bare: boolean
+  context: ConnectorAsker['context']
+}
 
 export type Bot = {
   id: string
@@ -101,6 +86,7 @@ export type Bot = {
   members: string[]
   agent: string | null
   connected: boolean
+  slack: SlackApp | null
 }
 
 /** A snapshot's conversation; `prompt` is undefined when it was unreadable, so nothing is concluded. */
@@ -115,46 +101,23 @@ export type ReadEvent =
   | Exclude<ConnectorEvent, { kind: 'snapshot' }>
   | { kind: 'snapshot'; conversations: SnapshotConversation[] }
 
-type Row = Record<string, string | number | null | Uint8Array>
-type Conversation = { external_id: string; bot_id: string; has_chat: number; turn_id: number | null }
+type Conversation = {
+  external_id: string
+  bot_id: string
+  has_chat: number
+  turn_id: number | null
+  channel: string | null
+}
+type Delivery = {
+  id: string
+  external_id: string
+  body: string
+  author: string
+  state: string
+  slack_ts: string | null
+}
 
-export class Store {
-  private readonly db: DatabaseSync
-
-  constructor(path: string) {
-    this.db = new DatabaseSync(path)
-    this.db.exec('PRAGMA busy_timeout = 5000; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON')
-    this.db.exec(SCHEMA)
-  }
-
-  close(): void {
-    this.db.close()
-  }
-
-  private tx<T>(run: () => T): T {
-    this.db.exec('BEGIN IMMEDIATE')
-    try {
-      const value = run()
-      this.db.exec('COMMIT')
-      return value
-    } catch (error) {
-      this.db.exec('ROLLBACK')
-      throw error
-    }
-  }
-
-  private get<T = Row>(sql: string, ...args: (string | number)[]): T | undefined {
-    return this.db.prepare(sql).get(...args) as T | undefined
-  }
-
-  private all<T = Row>(sql: string, ...args: (string | number)[]): T[] {
-    return this.db.prepare(sql).all(...args) as T[]
-  }
-
-  private run(sql: string, ...args: (string | number | null | Uint8Array)[]): number {
-    return Number(this.db.prepare(sql).run(...args).changes)
-  }
-
+export class Store extends Database {
   // --- Setup, from the command line ---
 
   issueToken(computer: string): string {
@@ -194,7 +157,7 @@ export class Store {
         throw new Refused(`no computer named ${computer}; issue it a token first`)
       }
       this.run(
-        `UPDATE deliveries SET state = 'blocked' WHERE state IN ('queued', 'leased')
+        `UPDATE deliveries SET state = 'blocked', ended = 'blocked' WHERE state IN ('queued', 'leased')
            AND external_id IN (SELECT c.external_id FROM conversations c JOIN bots b ON b.id = c.bot_id
              WHERE b.id = ? AND (b.owner <> ? OR b.computer_id <> ?))`,
         botId,
@@ -236,7 +199,8 @@ export class Store {
           owner: String(row.owner),
           members: JSON.parse(String(row.members)) as string[],
           agent: row.agent as string | null,
-          connected: row.connected === 1
+          connected: row.connected === 1,
+          slack: row.slack ? (JSON.parse(String(row.slack)) as SlackApp) : null
         }
       : null
   }
@@ -248,37 +212,60 @@ export class Store {
     )
   }
 
+  bot(botId: string): Bot | null {
+    return this.readBot(this.get('SELECT * FROM bots WHERE id = ?', botId))
+  }
+
+  /** Disconnecting takes back what is waiting, so nothing old wakes the bot once it is back. */
   setConnected(computerId: number, botId: string, connected: boolean): void {
-    this.run(
-      'UPDATE bots SET connected = ? WHERE id = ? AND computer_id = ?',
-      Number(connected),
+    this.tx(() => {
+      const changed = this.run(
+        'UPDATE bots SET connected = ? WHERE id = ? AND computer_id = ?',
+        Number(connected),
+        botId,
+        computerId
+      )
+      if (changed && !connected) {
+        this.takeBack(botId)
+      }
+    })
+  }
+
+  /** Blocks a bot's waiting deliveries, or those of one author, or those they sent from one channel. */
+  takeBack(botId: string, author?: string, channel?: string): number {
+    return this.run(
+      `UPDATE deliveries SET state = 'blocked', ended = 'blocked' WHERE state IN ('queued', 'leased')
+         AND external_id IN (
+           SELECT external_id FROM conversations WHERE bot_id = ?1 AND (?3 IS NULL OR channel = ?3))
+         AND (?2 IS NULL OR author = ?2)`,
       botId,
-      computerId
+      author ?? null,
+      channel ?? null
     )
   }
 
   /** The one check of who may wake, answer or stop a bot. Orca trusts it and asks no one again. */
   private admit(botId: string, userId: string): { bot: Bot; role: ConnectorAsker['role'] } {
-    const bot = this.readBot(this.get('SELECT * FROM bots WHERE id = ?', botId))
+    const bot = this.bot(botId)
     if (!bot) {
       throw new Refused(`no bot ${botId}`)
     }
     if (!mayAsk(bot, userId)) {
-      throw new Refused(`${userId} may not ask ${botId}`)
+      throw new Refused(`${userId} may not ask ${botId}`, 'not_allowed')
     }
     return { bot, role: roleOf(bot, userId) }
   }
 
   /** What someone asked before losing access must not wake the bot after. */
-  private blockLostAccess(botId: string): void {
-    const bot = this.readBot(this.get('SELECT * FROM bots WHERE id = ?', botId))
+  blockLostAccess(botId: string): void {
+    const bot = this.bot(botId)
     if (bot) {
       this.run(
-        `UPDATE deliveries SET state = 'blocked' WHERE state IN ('queued', 'leased')
+        `UPDATE deliveries SET state = 'blocked', ended = 'blocked' WHERE state IN ('queued', 'leased')
            AND external_id IN (SELECT external_id FROM conversations WHERE bot_id = ?)
            AND author NOT IN (SELECT value FROM json_each(?))`,
         botId,
-        JSON.stringify([bot.owner, ...bot.members])
+        JSON.stringify([bot.owner, ...othersOf(bot)])
       )
     }
   }
@@ -287,22 +274,53 @@ export class Store {
 
   /** Queues a person's message: a new conversation, or the next message of one. */
   ask(
-    message: { botId: string; userId: string; text: string; conversation?: string | undefined },
+    message: {
+      botId: string
+      userId: string
+      text: string
+      /** A test conversation to go on with. */
+      conversation?: string | undefined
+      slack?: SlackSource
+    },
     now: number
   ): { conversation: string; deliveryId: string } {
     return this.tx(() => {
-      const { botId, userId, text } = message
+      const { botId, userId, text, slack } = message
       const { bot, role } = this.admit(botId, userId)
       if (!bot.connected) {
-        throw new Refused(`${botId} is not connected yet: finish Connect Slack for it in Orca`)
+        throw new Refused(
+          `${botId} is not connected yet: finish Connect Slack for it in Orca`,
+          'not_connected'
+        )
       }
       if (!bot.agent) {
-        throw new Refused(`${botId} is not in its computer's last hello`)
+        throw new Refused(`${botId} is not in its computer's last hello`, 'not_listed')
       }
       if (!text.trim() || text.length > MAX_MESSAGE_CHARS) {
-        throw new Refused(`a message is 1 to ${MAX_MESSAGE_CHARS} characters`)
+        throw new Refused(`a message is 1 to ${MAX_MESSAGE_CHARS} characters`, 'bad_length')
       }
-      const externalId = message.conversation ?? this.newConversation(botId, now)
+      const { recent } = this.get<{ recent: number }>(
+        `SELECT count(*) AS recent FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
+         WHERE c.bot_id = ? AND d.author = ? AND (d.created_at > ? OR d.state IN ('queued', 'leased'))`,
+        botId,
+        userId,
+        now - RECENT_MS
+      )!
+      if (recent >= MAX_RECENT_REQUESTS) {
+        throw new Refused(`${userId} has sent ${botId} too many messages`, 'too_many')
+      }
+      if (slack) {
+        this.run(
+          `INSERT INTO conversations (external_id, bot_id, channel, thread_ts) VALUES (?, ?, ?, ?)
+           ON CONFLICT DO UPDATE SET channel = excluded.channel, thread_ts = excluded.thread_ts`,
+          slack.externalId,
+          botId,
+          slack.channel,
+          slack.threadTs
+        )
+      }
+      const externalId =
+        slack?.externalId ?? message.conversation ?? this.newConversation(botId, now)
       const conversation = this.get<Conversation>(
         'SELECT * FROM conversations WHERE external_id = ? AND bot_id = ?',
         externalId,
@@ -320,17 +338,41 @@ export class Store {
       const asker: ConnectorAsker = {
         userId,
         role,
-        place: { kind: 'public_channel', id: TEST_CHANNEL_ID },
+        place: { kind: slack?.place ?? 'public_channel', id: slack?.channel ?? TEST_CHANNEL_ID },
         text,
-        context: []
+        context: slack?.context ?? [],
+        ...(slack?.name ? { name: slack.name } : {}),
+        ...(slack ? slackLinks(bot.slack!.teamId, slack) : {})
       }
+      const bare = slack?.bare ? { bareMention: true } : {}
       const deliveryId = this.enqueue(
         externalId,
         userId,
         conversation.has_chat || starting
-          ? { kind: 'send', text, asker, askedAt: now }
-          : { ...startOf(bot), prompt: text, mentioned: true, asker, askedAt: now },
-        now + CONNECTOR_LIMITS.requestWaitMs
+          ? {
+              kind: 'send',
+              text,
+              asker,
+              askedAt: now,
+              ...bare,
+              ...(slack?.mentioned ? { mentioned: true } : {})
+            }
+          : {
+              ...startOf(bot),
+              prompt: text,
+              mentioned: slack?.mentioned ?? true,
+              asker,
+              askedAt: now,
+              ...bare
+            },
+        now + CONNECTOR_LIMITS.requestWaitMs,
+        { now, slackTs: slack?.ts }
+      )
+      this.run(
+        'UPDATE conversations SET last_ts = coalesce(?, last_ts), active_at = ? WHERE external_id = ?',
+        slack?.ts ?? null,
+        now,
+        externalId
       )
       return { conversation: externalId, deliveryId }
     })
@@ -370,7 +412,8 @@ export class Store {
         conversation,
         userId,
         { kind: 'answer', promptId: prompt.promptId, optionId },
-        now + CONNECTOR_LIMITS.deliveryTtlMs
+        now + CONNECTOR_LIMITS.deliveryTtlMs,
+        { now }
       )
     })
   }
@@ -390,7 +433,8 @@ export class Store {
         externalId,
         userId,
         { kind: 'cancel', turnId },
-        now + CONNECTOR_LIMITS.deliveryTtlMs
+        now + CONNECTOR_LIMITS.deliveryTtlMs,
+        { now }
       )
     })
   }
@@ -415,16 +459,17 @@ export class Store {
     return externalId
   }
 
-  /** `at`: the place in the conversation's order a replacement takes over. */
+  /** `at`: the place in the conversation's order a replacement takes over. `slackTs`: the message that
+   *  asked, which shows how the request goes. */
   private enqueue(
     externalId: string,
     author: string,
     work: Record<string, unknown> & { kind: string },
     expiresAt: number,
-    at?: number
+    more: { now: number; at?: number; slackTs?: string | null | undefined }
   ): string {
     const seq =
-      at ??
+      more.at ??
       this.get<{ next: number }>(
         'SELECT coalesce(max(seq), 0) + 1 AS next FROM deliveries WHERE external_id = ?',
         externalId
@@ -437,15 +482,18 @@ export class Store {
       conversation: { source: 'slack', externalId }
     })
     this.run(
-      `INSERT INTO deliveries (id, external_id, seq, kind, author, body, state, expires_at)
-       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?)`,
+      `INSERT INTO deliveries
+         (id, external_id, seq, kind, author, body, state, expires_at, created_at, slack_ts)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
       delivery.deliveryId,
       externalId,
       seq,
       delivery.kind,
       author,
       JSON.stringify(delivery),
-      expiresAt
+      expiresAt,
+      more.now,
+      more.slackTs ?? null
     )
     return delivery.deliveryId
   }
@@ -462,7 +510,8 @@ export class Store {
   /** `bots`: the computer's full list, or undefined to keep the last one. Returns the new revision. */
   hello(
     computerId: number,
-    bots: readonly Pick<ConnectorBot, 'id' | 'agent' | 'members'>[] | undefined
+    bots: readonly Pick<ConnectorBot, 'id' | 'agent' | 'members'>[] | undefined,
+    now: number
   ): number {
     return this.tx(() => {
       if (bots) {
@@ -481,11 +530,46 @@ export class Store {
         }
       }
       return this.get<{ hello_rev: number }>(
-        `UPDATE computers SET hello_rev = hello_rev + 1, events_seq = -1, unsettled_due = 1
+        `UPDATE computers SET hello_rev = hello_rev + 1, events_seq = -1, unsettled_due = 1, seen_at = ?
          WHERE id = ? RETURNING hello_rev`,
+        now,
         computerId
       )!.hello_rev
     })
+  }
+
+  /** A computer that polls is there; one gone quiet shows no bot of its as working. */
+  seen(computerId: number, now: number): void {
+    this.run('UPDATE computers SET seen_at = ? WHERE id = ?', now, computerId)
+  }
+
+  /** Ends what no computer took in time. Also run on a timer, for a computer that never comes back. */
+  expire(now: number): void {
+    this.tx(() => {
+      const late = this.all<Delivery>(
+        `SELECT * FROM deliveries
+         WHERE (state = 'queued' AND expires_at <= ?) OR (state = 'leased' AND expires_at + ? <= ?)`,
+        now,
+        CONNECTOR_LIMITS.leasedExpiryGraceMs,
+        now
+      )
+      for (const delivery of late) {
+        this.run(`UPDATE deliveries SET state = 'expired' WHERE id = ?`, delivery.id)
+        this.undelivered(delivery, 'expired', now)
+      }
+    })
+  }
+
+  /** Orca will send no reply for this request, so its author is told from here. */
+  private undelivered(delivery: Delivery, reason: string, now: number): void {
+    this.run('UPDATE deliveries SET ended = ? WHERE id = ?', 'undelivered', delivery.id)
+    if (delivery.slack_ts) {
+      this.saveReply(
+        delivery.external_id,
+        { key: `undelivered:${delivery.id}`, outcome: 'undelivered', detail: reason },
+        now
+      )
+    }
   }
 
   /** What a poll hands over now, leasing it; null under any hello but the current one. */
@@ -498,13 +582,7 @@ export class Store {
       if (!this.isCurrent(computerId, helloRev)) {
         return null
       }
-      this.run(
-        `UPDATE deliveries SET state = 'expired'
-         WHERE (state = 'queued' AND expires_at <= ?) OR (state = 'leased' AND expires_at + ? <= ?)`,
-        now,
-        CONNECTOR_LIMITS.leasedExpiryGraceMs,
-        now
-      )
+      this.expire(now)
       const mine = `JOIN conversations c ON c.external_id = d.external_id
         JOIN bots b ON b.id = c.bot_id AND b.computer_id = ?`
       const due = this.run(
@@ -547,7 +625,8 @@ export class Store {
   acks(
     computerId: number,
     helloRev: number,
-    acks: ConnectorAcksRequest['acks']
+    acks: ConnectorAcksRequest['acks'],
+    now: number
   ): ConnectorAcksRequest['acks'] | null {
     return this.tx(() => {
       if (!this.isCurrent(computerId, helloRev)) {
@@ -555,7 +634,7 @@ export class Store {
       }
       const applied: ConnectorAcksRequest['acks'] = []
       for (const ack of acks) {
-        const delivery = this.get<{ external_id: string; body: string; author: string; state: string }>(
+        const delivery = this.get<Delivery>(
           `SELECT d.* FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
              JOIN bots b ON b.id = c.bot_id WHERE d.id = ? AND b.computer_id = ?`,
           ack.deliveryId,
@@ -575,20 +654,18 @@ export class Store {
           JSON.stringify(ack.result),
           ack.deliveryId
         )
-        this.settle(delivery, ack.result)
+        this.settle(delivery, ack.result, now)
       }
       return applied
     })
   }
 
-  private settle(
-    { body, author, state }: { body: string; author: string; state: string },
-    result: ConnectorDeliveryResult
-  ): void {
-    const delivery = JSON.parse(body) as ConnectorDelivery
-    const { externalId } = delivery.conversation
+  private settle(row: Delivery, result: ConnectorDeliveryResult, now: number): void {
+    const delivery = JSON.parse(row.body) as ConnectorDelivery
+    const externalId = row.external_id
     const accepted = result.outcome === 'accepted'
     const reason = result.outcome === 'refused' ? result.reason : null
+    this.run('UPDATE conversations SET active_at = ? WHERE external_id = ?', now, externalId)
     if (delivery.kind === 'start' && accepted) {
       this.run('UPDATE conversations SET has_chat = 1 WHERE external_id = ?', externalId)
     }
@@ -596,34 +673,72 @@ export class Store {
     if (delivery.kind === 'answer' && (accepted || reason === 'prompt_not_pending')) {
       this.closePrompt(externalId, delivery.promptId)
     }
+    if (delivery.kind !== 'start' && delivery.kind !== 'send') {
+      return
+    }
+    if (accepted) {
+      if (result.muted) {
+        this.run(`UPDATE deliveries SET ended = 'quiet' WHERE id = ?`, row.id)
+      }
+      return
+    }
     // The chat was deleted in Orca: the same words start a new one, in the same place in the order.
     if (
       delivery.kind === 'send' &&
       (reason === CHAT_GONE_REFUSAL || reason === 'external_conversation_not_found')
     ) {
-      this.run(
-        'UPDATE conversations SET has_chat = 0, pane_key = NULL, turn_id = NULL WHERE external_id = ?',
-        externalId
-      )
-      const bot = this.readBot(
-        this.get('SELECT * FROM bots WHERE id = ?', this.botIdOf(externalId))
-      )
-      if (bot?.agent && state !== 'blocked' && mayAsk(bot, author)) {
-        const { text, askedAt, expiresAt, seq } = delivery
-        const asker = delivery.asker && { ...delivery.asker, role: roleOf(bot, author) }
-        this.enqueue(
-          externalId,
-          author,
-          { ...startOf(bot), prompt: text, mentioned: false, asker, askedAt },
-          expiresAt,
-          seq
-        )
+      this.unlinked(externalId)
+      const bot = this.bot(this.botIdOf(externalId))
+      if (row.state === 'blocked' || !bot?.agent || !mayAsk(bot, row.author)) {
+        this.run(`UPDATE deliveries SET ended = 'blocked' WHERE id = ?`, row.id)
+        return
       }
+      const { text, askedAt, expiresAt, seq, mentioned = false, bareMention } = delivery
+      const asker = delivery.asker && { ...delivery.asker, role: roleOf(bot, row.author) }
+      // The new delivery takes over the message it came from.
+      this.run(
+        `UPDATE deliveries SET slack_ts = NULL, ended = 'restarted' WHERE id = ?`,
+        row.id
+      )
+      const id = this.enqueue(
+        externalId,
+        row.author,
+        { ...startOf(bot), prompt: text, mentioned, asker, askedAt, bareMention },
+        expiresAt,
+        { now, at: seq, slackTs: row.slack_ts }
+      )
+      this.run(
+        'UPDATE deliveries SET reaction = (SELECT reaction FROM deliveries WHERE id = ?) WHERE id = ?',
+        row.id,
+        id
+      )
+      return
     }
+    this.undelivered(row, reason ?? result.outcome, now)
+  }
+
+  /** Orca no longer has the conversation's chat, nor the questions it asked. */
+  private unlinked(externalId: string): void {
+    this.run(
+      'UPDATE conversations SET has_chat = 0, pane_key = NULL, turn_id = NULL WHERE external_id = ?',
+      externalId
+    )
+    this.run('UPDATE prompts SET open = 0 WHERE external_id = ?', externalId)
+    this.run(
+      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL
+         AND kind IN ('start', 'send')`,
+      externalId
+    )
   }
 
   /** False under any hello but the current one. A batch already applied changes nothing. */
-  events(computerId: number, helloRev: number, seq: number, events: readonly ReadEvent[]): boolean {
+  events(
+    computerId: number,
+    helloRev: number,
+    seq: number,
+    events: readonly ReadEvent[],
+    now: number
+  ): boolean {
     return this.tx(() => {
       if (!this.isCurrent(computerId, helloRev)) {
         return false
@@ -636,7 +751,7 @@ export class Store {
       )
       if (fresh) {
         for (const event of events) {
-          this.applyEvent(computerId, event)
+          this.applyEvent(computerId, event, now)
         }
       }
       return true
@@ -655,7 +770,7 @@ export class Store {
     )
   }
 
-  private applyEvent(computerId: number, event: ReadEvent): void {
+  private applyEvent(computerId: number, event: ReadEvent, now: number): void {
     if (event.kind === 'snapshot') {
       for (const { externalId, paneKey, working, turnId, prompt } of event.conversations) {
         if (!this.hosts(computerId, { source: 'slack', externalId })) {
@@ -680,18 +795,22 @@ export class Store {
       return
     }
     const { externalId } = event.conversation
+    this.run('UPDATE conversations SET active_at = ? WHERE external_id = ?', now, externalId)
     switch (event.kind) {
       case 'linked':
         this.linked(externalId, event.paneKey)
         break
       case 'unlinked':
         // A late one for a chat already replaced leaves the new chat linked.
-        this.run(
-          `UPDATE conversations SET has_chat = 0, pane_key = NULL, turn_id = NULL
-           WHERE external_id = ? AND (pane_key IS NULL OR pane_key = ?)`,
-          externalId,
-          event.paneKey
-        )
+        if (
+          this.get(
+            'SELECT 1 FROM conversations WHERE external_id = ? AND coalesce(pane_key, ?2) = ?2',
+            externalId,
+            event.paneKey
+          )
+        ) {
+          this.unlinked(externalId)
+        }
         break
       case 'turn-started':
         this.linked(externalId, event.paneKey)
@@ -721,7 +840,7 @@ export class Store {
             turnId: event.turnId,
             outcome: 'answered',
             text: event.lastAssistantMessage
-          })
+          }, now)
         }
         break
       case 'reply':
@@ -730,8 +849,16 @@ export class Store {
           turnId: event.turnId,
           answerDeliveryId: event.answerDeliveryId,
           outcome: event.outcome,
-          text: event.prose
-        })
+          text: event.prose,
+          detail: event.failure?.category ?? (event.toolsRan ? 'tools_ran' : undefined)
+        }, now)
+        this.run(
+          `UPDATE deliveries SET ended = ? WHERE external_id = ?
+             AND id IN (SELECT value FROM json_each(?))`,
+          event.outcome,
+          externalId,
+          JSON.stringify(event.deliveryIds)
+        )
         break
       // Sent only to a server that lists them, or nothing to keep.
       case 'acts-for':
@@ -772,7 +899,7 @@ export class Store {
   }
 
   /** A message the agent posts itself; null when the conversation isn't this computer's. */
-  postReply(computerId: number, reply: ConnectorReplyRequest): number | null {
+  postReply(computerId: number, reply: ConnectorReplyRequest, now: number): number | null {
     return this.tx(() =>
       this.hosts(computerId, reply.conversation)
         ? this.saveReply(reply.conversation.externalId, {
@@ -781,7 +908,7 @@ export class Store {
             answerDeliveryId: reply.answerDeliveryId,
             outcome: 'answered',
             text: reply.text
-          })
+          }, now)
         : null
     )
   }
@@ -799,9 +926,11 @@ export class Store {
       answerDeliveryId?: string | undefined
       outcome: string
       text?: string | undefined
-    }
+      detail?: string | undefined
+    },
+    now: number
   ): number {
-    const { key, turnId, answerDeliveryId, outcome, text } = reply
+    const { key, turnId, answerDeliveryId, outcome, text, detail } = reply
     const saved = this.get<{ id: number }>(
       `SELECT id FROM replies WHERE external_id = ?1 AND key = ?2
        UNION ALL
@@ -818,9 +947,18 @@ export class Store {
     return (
       saved?.id ??
       this.get<{ id: number }>(
-        `INSERT INTO replies (external_id, key, turn_id, answer_delivery_id, outcome, text)
-         VALUES (?, ?, ?, ?, ?, ?) RETURNING id`,
-        ...([externalId, key, turnId ?? null, answerDeliveryId ?? null, outcome, text ?? null] as string[])
+        `INSERT INTO replies
+           (external_id, key, turn_id, answer_delivery_id, outcome, text, detail, created_at, posted)
+         SELECT external_id, ?2, ?3, ?4, ?5, ?6, ?7, ?8, iif(channel IS NULL, NULL, 0)
+         FROM conversations WHERE external_id = ?1 RETURNING id`,
+        externalId,
+        key,
+        turnId ?? null,
+        answerDeliveryId ?? null,
+        outcome,
+        text ?? null,
+        detail ?? null,
+        now
       )!.id
     )
   }
@@ -836,8 +974,8 @@ export class Store {
     ).map(({ external_id: id, turn_id: runningTurn }) => ({
       conversation: id,
       runningTurn,
-      deliveries: this.all<Record<'id' | 'kind' | 'author' | 'state', string> & { result: string | null }>(
-        'SELECT id, kind, author, state, result FROM deliveries WHERE external_id = ? ORDER BY seq, rowid',
+      deliveries: this.all<Record<'id' | 'kind' | 'author' | 'state', string> & Record<'result' | 'ended', string | null>>(
+        'SELECT id, kind, author, state, result, ended FROM deliveries WHERE external_id = ? ORDER BY seq, rowid',
         id
       ).map((row) => ({
         ...row,
@@ -847,7 +985,7 @@ export class Store {
         'SELECT body FROM prompts WHERE external_id = ? AND open = 1',
         id
       ).map(({ body }) => JSON.parse(body) as ConnectorPendingPrompt),
-      replies: this.all('SELECT id, outcome, text FROM replies WHERE external_id = ? ORDER BY id', id)
+      replies: this.all('SELECT id, outcome, detail, text, posted FROM replies WHERE external_id = ? ORDER BY id', id)
     }))
   }
 }
@@ -861,8 +999,20 @@ function startOf(bot: Bot) {
   }
 }
 
-const mayAsk = (bot: Bot, userId: string): boolean =>
-  canAskBot({ ownerUserId: bot.owner, members: bot.members }, userId)
+/** Whom besides its owner a bot takes requests from. */
+const othersOf = (bot: Bot): string[] => (bot.slack?.onlyOwner ? [] : bot.members)
+
+export const mayAsk = (bot: Bot, userId: string): boolean =>
+  canAskBot({ ownerUserId: bot.owner, members: othersOf(bot) }, userId)
+
+/** The thread's address and the message's own, by which Orca links back to it. */
+function slackLinks(teamId: string, { channel, threadTs, ts }: SlackSource) {
+  const root = threadTs ?? ts
+  return {
+    url: `https://app.slack.com/client/${teamId}/${channel}/thread/${channel}-${root}`,
+    messageRef: `slack:${teamId}:${channel}:${root}:${ts}`
+  }
+}
 
 const roleOf = (bot: Bot, userId: string): ConnectorAsker['role'] =>
   userId === bot.owner ? 'owner' : 'member'

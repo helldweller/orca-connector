@@ -1,0 +1,106 @@
+// Slack's Web API, as far as a bot needs it. Errors carry only Slack's code, never what was sent.
+
+const TIMEOUT_MS = 15_000
+const MAX_RETRY_AFTER_MS = 5 * 60_000
+
+// Slack says of these that part of the call may have gone through.
+const UNSURE = new Set(['internal_error', 'fatal_error', 'service_unavailable', 'request_timeout'])
+const TOKEN_ERRORS = new Set([
+  'account_inactive',
+  'invalid_auth',
+  'not_allowed_token_type',
+  'not_authed',
+  'token_expired',
+  'token_revoked',
+  'team_access_not_granted'
+])
+
+export class SlackError extends Error {
+  constructor(
+    readonly method: string,
+    readonly code: string,
+    /** The call may have gone through, or would if made again; otherwise Slack refused it. */
+    readonly unsure: boolean,
+    /** Slack takes the method again after this. */
+    readonly retryMs = 0,
+    /** The permissions Slack says the app lacks. */
+    readonly needed?: string
+  ) {
+    super(`${method}: ${code}`)
+  }
+
+  /** What the log may say of it. */
+  get facts(): { method: string; code: string; needed: string | undefined } {
+    return { method: this.method, code: this.code, needed: this.needed }
+  }
+
+  /** No call can work until someone sees to the token. */
+  get badToken(): boolean {
+    return TOKEN_ERRORS.has(this.code)
+  }
+}
+
+export type SlackAnswer = Record<string, any>
+export type SlackCall = (
+  method: string,
+  args?: Record<string, string | number | boolean | undefined>
+) => Promise<SlackAnswer>
+
+/**
+ * Calls with one token. A rate limit, which is per method, comes back as an error at once: whoever calls
+ * must look again whether the call should still be made once it is over. Until then the method isn't tried.
+ */
+export function slackApi(
+  token: string,
+  options: { url: string; signal?: AbortSignal; onLimit?: (method: string, ms: number) => void }
+): SlackCall {
+  const { url, signal, onLimit } = options
+  const limitedUntil = new Map<string, number>()
+  return async (method, args = {}) => {
+    const left = (limitedUntil.get(method) ?? 0) - performance.now()
+    if (left > 0) {
+      throw new SlackError(method, 'ratelimited', false, left)
+    }
+    const body = new URLSearchParams()
+    for (const [name, value] of Object.entries(args)) {
+      if (value !== undefined) {
+        body.set(name, String(value))
+      }
+    }
+    const timeout = AbortSignal.timeout(TIMEOUT_MS)
+    let response: Response
+    let answer: SlackAnswer
+    try {
+      response = await fetch(new URL(method, url), {
+        method: 'POST',
+        headers: { authorization: `Bearer ${token}` },
+        body,
+        redirect: 'error',
+        signal: signal ? AbortSignal.any([signal, timeout]) : timeout
+      })
+      answer = (await response.json().catch(() => ({}))) as SlackAnswer
+    } catch {
+      throw new SlackError(method, signal?.aborted ? 'stopped' : 'unreachable', true)
+    }
+    if (response.status === 429 || answer.error === 'ratelimited' || answer.error === 'rate_limited') {
+      const seconds = Number(response.headers.get('retry-after')) || 1
+      const ms = Math.min(seconds * 1000, MAX_RETRY_AFTER_MS)
+      onLimit?.(method, ms)
+      limitedUntil.set(method, performance.now() + ms)
+      throw new SlackError(method, 'ratelimited', false, ms)
+    }
+    if (answer.ok === true) {
+      const scopes = response.headers.get('x-oauth-scopes')
+      return scopes === null ? answer : { ...answer, scopes: scopes.split(/\s*,\s*/) }
+    }
+    const code = typeof answer.error === 'string' ? answer.error : `http_${response.status}`
+    const unsure = response.status >= 500 || UNSURE.has(code) || !answer.error
+    throw new SlackError(method, code, unsure, 0, scopeNames(answer.needed))
+  }
+}
+
+/** Only what looks like permissions, so nothing else Slack might put there reaches the log. */
+function scopeNames(needed: unknown): string | undefined {
+  const names = String(needed ?? '').split(',')
+  return names.filter((name) => /^[a-z_.]{1,40}:[a-z_.:]{1,40}$/.test(name)).slice(0, 10).join(',') || undefined
+}
