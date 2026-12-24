@@ -1,13 +1,13 @@
 # orca-connector
 
 A small server that [Orca](https://github.com/stablyai/orca) can use in place of its hosted connector
-service, so messages for your bots go through a machine you run.
+service, so messages for your bots go through a machine you run. It connects bots to Slack.
 
-> **Unofficial.** This project is not made or supported by the makers of Orca. It speaks Orca's internal
-> connector protocol, which can change in any release. It is written against Orca v1.4.321.
+> **Unofficial.** This project is not made or supported by the makers of Orca or Slack. It speaks Orca's
+> internal connector protocol, which can change in any release. It is written against Orca v1.4.321.
 
-> **Slack does not work yet.** This is the first stage: the part that talks to Orca. Test commands stand
-> in for Slack. They wake a bot, press its buttons and show its replies.
+> **Early.** Slack works in words: mentions, threads, direct messages, answers. Buttons, files,
+> `orca slack` commands and Slack automations don't work yet.
 
 Orca itself has no setting for another connector server. You need a build of Orca that sends its
 connector requests to an address of your choice, with a token issued here. This repository doesn't
@@ -22,24 +22,14 @@ npm ci
 npm run build
 alias orca-connector="node --disable-warning=ExperimentalWarning $PWD/dist/src/cli/main.js"
 
-orca-connector token issue desk                                   # prints the token once
-orca-connector bot add <bot id> --computer desk --owner U0OWNER   # ids: orca bot list --json
-orca-connector serve
+orca-connector token issue desk                                          # prints the token once
+orca-connector bot add <bot id> --computer desk --owner <your Slack id>  # bot ids: orca bot list --json
 ```
 
 Every command uses `orca-connector.db` in the current directory. Choose another file with `--db` or
 `ORCA_CONNECTOR_DB`. Commands work while the server runs.
 
-Then, in Orca:
-
-1. Point it at `http://127.0.0.1:8787` with the token.
-2. Open the bot, choose Connect Slack, and press **Update in Slack**. A page from this server opens and
-   says the bot is connected. Orca starts asking for messages only after this step.
-
-Until Slack works, `U0OWNER` and every workspace, app and channel id are made up. Any id shaped like a
-Slack user id will do.
-
-To run it on a small Linux machine, build elsewhere and copy one file; the server needs about 80 MB:
+To run it on a small Linux machine, build elsewhere and copy one file; the server needs about 120 MB:
 
 ```sh
 npm ci && npm run build && npm pack                                   # on the build machine
@@ -47,7 +37,108 @@ npm install --prefix ~/orca-connector --omit=dev ./orca-connector-0.1.0.tgz
 ~/orca-connector/node_modules/.bin/orca-connector serve
 ```
 
-## Talk to a bot
+### Keep it away from the agents
+
+An agent runs commands. One that runs as the same user as this server, or in the same container, can read
+the Slack tokens and the database, and can lift every limit below with one command. A message written to
+trick it is enough. So:
+
+- Run this server as its own user, in its own container, or on another machine. Orca reaches it by its
+  address, and needs nothing else of it.
+- Share no directory between the two that either can write to, and run no script from one as root.
+- Let it out only to `slack.com` and `*.slack.com` on port 443, if you can. It calls nothing else.
+
+## Connect a bot to Slack
+
+Each bot needs its own Slack app.
+
+1. At [api.slack.com/apps](https://api.slack.com/apps), choose Create New App, From a manifest, and paste
+   [slack-manifest.yaml](slack-manifest.yaml). Change the two names.
+2. Install the app in your workspace. Copy the **Bot User OAuth Token** (`xoxb-…`) from OAuth &
+   Permissions.
+3. Under Basic Information, App-Level Tokens, make a token with the `connections:write` scope (`xapp-…`).
+4. Put both tokens in a file, in any order, and give them to the server. Never put them on the command
+   line, where other programs can read them.
+
+   ```sh
+   orca-connector slack add <bot id> --tokens tokens.txt --channel C0123ABCD
+   rm tokens.txt
+   orca-connector serve
+   ```
+
+   Without `--tokens` the command reads standard input. It checks that both tokens belong to one app and
+   that the bot's owner is a full member of the workspace. It prints the workspace's id.
+5. Point Orca at `http://127.0.0.1:8787` with the token from `token issue`. Open the bot, choose Connect
+   Slack, and press **Update in Slack**. A page from this server opens and says the bot is connected. Orca
+   starts asking for messages only after this step.
+6. Invite the bot to its channel: `/invite @My Orca bot`.
+
+Restart the server after `slack add` or `slack remove`.
+
+| Permission | What it is for |
+| --- | --- |
+| `app_mentions:read` | Hearing `@bot` in a channel |
+| `chat:write` | Answering, the "Working on it" message, private notes |
+| `reactions:write` | 👀 on a message being worked on, ✅ once it is answered |
+| `users:read` | Telling full members from guests, bots and people of other companies |
+| `groups:history`, `groups:read` | Private channels: going on in a thread without a mention, reading what was said in it before, and checking before each answer that the channel isn't shared with another company and who is in it |
+| `channels:history`, `channels:read` | The same in public channels. Without them the bot doesn't work there |
+| `im:history` | Direct messages |
+
+Slack sends an app every message of the channels it is in. This server drops those that aren't for the bot
+without storing or logging them.
+
+## In Slack
+
+- Mention the bot to start. It answers in the thread, and goes on there without another mention. Direct
+  messages need none.
+- In a thread, the agent is also given what was said before, marked by who may ask it and who may not.
+- "Working on it…" goes once there is an answer. An ending without one is said in words.
+- When the agent asks for a decision, the thread says so. Answer it in Orca.
+- A bot's words never notify a whole channel or a user group.
+
+## Who can wake a bot
+
+A bot can run commands on its computer, and Orca trusts this server to decide who may ask it.
+
+- The owner given to `bot add` may ask. No one else may, unless you say `--allow-listed`: then the people
+  Orca lists under the bot's "Who can ask" may too. `--only-owner` takes that back.
+- Guests, bots, deactivated accounts and people of other companies may never ask, even when listed.
+- With `--channel`, the bot is silent everywhere else. Repeat it for more channels. `--channel dm` stands
+  for direct messages, which are off too unless listed. `--all-channels` lifts this.
+- `slack limit <bot id>` changes these without a restart. What you leave out stays as it is, there and when
+  `slack add` brings new tokens. It holds for answers still on their way too.
+- A channel shared with another company, or a group direct message, is never heard and never answered. If
+  Slack doesn't say what a channel is, the answer waits.
+- Anyone else who mentions the bot gets a short note only they can see. What they wrote isn't stored; the
+  agent may later read it in the thread, marked as from someone without access.
+- Someone who loses access, or a bot that is disconnected, also loses the messages that are still waiting.
+- One person can send a bot 30 messages in ten minutes. A bot can post 10 messages of its own in a turn
+  besides its answer, and one answer can mention five people.
+- A bot belongs to one computer. Another computer's token can't reach it.
+- Running `bot add` again changes a bot's owner or computer, and takes back every message still waiting.
+
+Everyone in a channel can read the answers. In a thread the bot takes part in, each message of someone who
+may ask is a request to it, also one meant for somebody else.
+
+## Security
+
+- Each computer has its own token. The database keeps only its SHA-256 hash. `token revoke` takes effect
+  at once.
+- Slack tokens are kept in `orca-connector.db.slack.json`, beside the database.
+- The server listens on 127.0.0.1 and has no TLS. To reach it from another computer, put an HTTPS proxy
+  in front, such as `caddy reverse-proxy --from connector.example.net --to 127.0.0.1:8787`, and start the
+  server with `--public-url https://connector.example.net`. The proxy must allow a response to stay
+  silent for 60 seconds, and request bodies of 4 MB. Slack needs no way in: the server connects to it.
+- Logs hold ids and outcomes, never tokens or message text.
+- The database and the token file are readable only by the user who runs the server.
+- Messages and answers are deleted after 7 days (`serve --keep-days`). The database is kept under 500 MB
+  (`--max-db-mb`) by deleting the oldest that are over sooner.
+
+## Try a bot without Slack
+
+A bot without a Slack app can be talked to from the command line. In Orca, Connect Slack works the same,
+with a made-up workspace.
 
 ```sh
 orca-connector send <bot id> --as U0OWNER "Why does the deploy fail?"
@@ -57,36 +148,15 @@ orca-connector answer <conversation> --as U0OWNER --option <option id>
 orca-connector stop <conversation> --as U0OWNER
 ```
 
-## Who can wake a bot
+These commands are for whoever runs the server: `--as` says who is asking, and nothing proves it. Before
+you give such a bot a real Slack app, remove the made-up workspace from it in Orca.
 
-A bot can run commands on its computer, and Orca trusts this server to decide who may ask it.
-
-- Only the owner given to `bot add` may ask, answer or stop a bot.
-- The people Orca lists under the bot's "Who can ask" may too. Orca sends that list; this server only
-  reads it. Someone taken off it also loses the messages that are still waiting.
-- A bot belongs to one computer. Another computer's token can't reach it.
-- Running `bot add` again changes a bot's owner or computer, and takes back every message still waiting.
-
-The commands above are for whoever runs the server: `--as` says who is asking, and nothing proves it.
-
-## Security
-
-- Each computer has its own token. The database keeps only its SHA-256 hash. `token revoke` takes effect
-  at once.
-- The server listens on 127.0.0.1 and has no TLS. To reach it from another computer, put an HTTPS proxy
-  in front, such as `caddy reverse-proxy --from connector.example.net --to 127.0.0.1:8787`, and start the
-  server with `--public-url https://connector.example.net`. The proxy must allow a response to stay
-  silent for 60 seconds, and request bodies of 4 MB.
-- Logs hold ids and outcomes, never tokens or message text.
-- The database does hold message text, and nothing is deleted from it yet. Every command makes it
-  readable only by the user who runs it.
-
-## What works
+## What Orca can call
 
 | Orca calls | Answer |
 | --- | --- |
 | `PUT hello`, `POST poll`, `acks`, `events`, `replies` | The full delivery loop: `start`, `send`, `answer`, `cancel` |
-| `GET`, `DELETE …/slack`, `POST …/slack/apps` | Connects a bot to a made-up Slack app |
+| `GET`, `DELETE …/slack`, `POST …/slack/apps` | The bot's Slack app |
 | `POST actions` | Refuses every action; Orca isn't offered it |
 | `GET access-requests`, `GET …/slack/members`, `PUT …/avatar` | Empty lists, and an avatar that is ignored |
 | Anything else | A bare 404, which Orca reads as "not available" |
@@ -101,9 +171,10 @@ npm test
 scripts/update-contract.sh v1.4.321
 ```
 
-`src/contract/` holds protocol schemas copied from Orca. `test/orca-client.generated.mjs` holds the code
-Orca's own client reads answers with, and the tests put every answer through it. The script refreshes
-both from a release tag; run the tests after it to see whether that release still fits.
+The tests run against a stand-in for Slack and one for Orca. `src/contract/` holds protocol schemas copied
+from Orca. `test/orca-client.generated.mjs` holds the code Orca's own client reads answers with, and the
+tests put every answer through it. The script refreshes both from a release tag; run the tests after it to
+see whether that release still fits.
 
 ## License
 

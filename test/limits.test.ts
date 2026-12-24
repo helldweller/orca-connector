@@ -75,6 +75,9 @@ test('a request begun before its token was revoked does nothing after', async (t
   await sleep(100)
   server.store.revokeToken('desk')
   assert.deepEqual(await Promise.all(requests.map((finish) => finish())), [401, 401, 401])
+  const refused = await fetch(`${server.origin}/v1/connector/access-requests`)
+  // Orca shows its owner a refusal only with words for them.
+  assert.match(((await refused.json()) as { message: string }).message, /may have been revoked/)
   assert.throws(() => server.ask('let me in', undefined, 'U0INTRUDER'), /may not ask/)
   assert.deepEqual(server.states(conversation), ['start queued'])
   assert.deepEqual(server.replies(conversation), [])
