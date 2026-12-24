@@ -895,11 +895,12 @@ test('an answer the turn waited for is no request of its own', async (t) => {
   assert.deepEqual([find(/Working/), slack.reactionsOn(card)], [undefined, []])
 })
 
-test('an answer that waits stays when the turn ends, if its question does', async (t) => {
-  const { slack, orca, ask, ended, sent } = await running(t)
+test('an answer that waits stays when its turn ends and another starts, if its question does', async (t) => {
+  const { slack, orca, pane, ask, ended, sent } = await running(t)
   await slack.click(await ask(aside()), 'Test')
   await until('queued', () => sent().length === 1)
   await ended('quiet')
+  await orca.events({ ...pane, kind: 'turn-started', at: TURN + 50 })
   assert.deepEqual((await orca.deliveries()).map(({ optionId }) => optionId), ['1'])
 })
 
