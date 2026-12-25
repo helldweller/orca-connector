@@ -7,13 +7,15 @@ import type { ReadEvent } from '../store/store.js'
 
 const [Approval, Question, Unsupported] = ConnectorPendingPromptSchema.options
 /**
- * A prompt with two fields Orca's own contract doesn't have; a build of Orca can add them. `command`: what an
- * approval would run, whole and unchanged, or absent. `intent`: what an option means. What can't be read is
- * taken as absent, and then the question is answered in Orca.
+ * A prompt with fields Orca's own contract doesn't have; a build of Orca can add them. `command`: what an
+ * approval would run, whole and unchanged, or absent. `cwd`: the folder it would run in. `intent`: what an
+ * option means. What can't be read is as good as absent, or for `cwd` blank: then the question is answered
+ * in Orca.
  */
 const PromptSchema = z.discriminatedUnion('kind', [
   Approval.extend({
     command: z.string().optional().catch(undefined),
+    cwd: z.string().optional().catch(''),
     options: z.array(
       Approval.shape.options.element.extend({
         intent: z

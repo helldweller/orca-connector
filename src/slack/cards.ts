@@ -11,7 +11,8 @@ export type PromptState =
   | { at: 'open'; last: 'none' | 'failed' | 'unsure'; away: boolean }
   | { at: 'sending' | 'answered'; choice: string; by: string; unsure?: boolean }
   | { at: 'elsewhere'; choice: string }
-  | { at: 'closed'; unsure: boolean }
+  /** `lost`: Orca no longer tells of it, but the agent may still wait. */
+  | { at: 'closed'; unsure: boolean; lost: boolean }
   /** The question's words may not be shown here, or not any more. */
   | { at: 'off'; open: boolean }
 
@@ -35,10 +36,13 @@ const BOLD = { bold: true }
 export const looksOf = (card: Card): string =>
   createHash('sha256').update(JSON.stringify(card)).digest('hex').slice(0, 16)
 
+const written = (each: string): string =>
+  `⟨U+${each.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`
+
 /** Makes visible what would hide part of a command: characters without a shape, and long gaps. */
 export function plainly(text: string): string {
   return text
-    .replace(/[\p{Cf}\p{Co}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\u2028\u2029]|(?![\n\t])\p{Cc}/gu, (each) => `⟨U+${each.codePointAt(0)!.toString(16).toUpperCase().padStart(4, '0')}⟩`)
+    .replace(/[\p{Cf}\p{Co}\p{Cs}\p{Default_Ignorable_Code_Point}\u2800\u2028\u2029]|(?![\n\t])\p{Cc}/gu, written)
     .replace(/\n(?:[^\S\n]*\n){3,}/g, (gap) => `\n⟨${gap.split('\n').length - 2} empty lines⟩\n`)
     .replace(/[^\S\n]{16,}/g, (gap) => ` ⟨${gap.length} spaces⟩ `)
 }
@@ -47,6 +51,9 @@ export function plainly(text: string): string {
  *  agent waits for holds messages back until it is closed. */
 export const takesWords = (prompt: Prompt): boolean =>
   prompt.kind === 'question' && !!prompt.outlivesTurn && !!prompt.byReply
+
+/** A folder's name, on one line whatever is in it. */
+const folder = (cwd: string): string => plainly(cwd.replace(/[\n\t]/g, written))
 
 /** The options that may be chosen from Slack. What a lasting permission covers isn't shown here, so only
  *  those that hold once; Orca has to say which they are, since a label can say anything. */
@@ -67,14 +74,17 @@ function onlyInOrca(prompt: Prompt): string | null {
   if (prompt.kind === 'unsupported' || !options.length || options.length > MAX_BUTTONS) {
     return 'It can only be answered in Orca.'
   }
-  if (prompt.kind === 'approval' && !prompt.command?.trim()) {
+  if (prompt.kind === 'approval' && !(prompt.command?.trim() && (prompt.cwd ?? '.').trim())) {
     return "What it would run can't be shown here in full. Read and answer it in Orca."
   }
   const choices = options.map(choiceOf)
   if (options.some(({ label }) => !seen(label)) || new Set(choices.map(seen)).size < choices.length) {
     return "Its choices can't be told apart here. Read and answer it in Orca."
   }
-  const asked = plainly((prompt.kind === 'approval' ? prompt.command : prompt.question) ?? '')
+  const asked =
+    prompt.kind === 'approval'
+      ? plainly(prompt.command ?? '') + folder(prompt.cwd ?? '')
+      : plainly(prompt.question)
   return choices.some((each) => each.length > MAX_CHOICE) || (asked + choices.join('')).length > MAX_WORDS
     ? 'It is too long to show here. Read and answer it in Orca.'
     : null
@@ -109,6 +119,7 @@ function question(prompt: Prompt, away: boolean): object[] {
     line(...permission(prompt.tool)),
     line(say('It would run:')),
     { type: 'rich_text_preformatted', elements: [say(plainly(command))] },
+    ...(prompt.cwd === undefined ? [] : [line(say('In the folder: '), say(folder(prompt.cwd), { code: true }))]),
     ...(own?.trim()
       ? [line(say("The agent's own words:")), { type: 'rich_text_quote', elements: [say(plainly(own).slice(0, MAX_WORDS))] }]
       : []),
@@ -172,19 +183,13 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
       return card('Answered in Orca.', [
         words(...asked, line(say('Answered in Orca: '), say(plainly(state.choice), BOLD)))
       ])
-    case 'closed':
-      return card('This question is closed.', [
-        words(
-          ...asked,
-          line(
-            say(
-              state.unsure
-                ? "This question is closed. It isn't clear whether the answer given here got through. Check in Orca."
-                : 'This question is closed.'
-            )
-          )
-        )
-      ])
+    case 'closed': {
+      const answer = state.unsure ? "It isn't clear whether the answer given here got through. " : ''
+      const how = state.lost
+        ? `${answer}The agent may still wait for an answer. Check in Orca.`
+        : `This question is closed.${answer && ` ${answer}Check in Orca.`}`
+      return card(state.lost ? 'Check in Orca.' : 'This question is closed.', [words(...asked, line(say(how)))])
+    }
   }
 }
 

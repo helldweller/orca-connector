@@ -662,6 +662,7 @@ export class SlackBot {
     const bot = store.bot(botId)
     const { key, body, closed, answer, answeredWith } = row
     const open = row.open === 1
+    const lost = closed === 'lost'
     const prompt = JSON.parse(body) as Prompt
     const choice = prompt.kind !== 'unsupported' && prompt.options.find(({ id }) => id === answer?.optionId)?.label
     const chosen = answer && { choice: choice || answer.optionId, by: answer.by }
@@ -671,13 +672,13 @@ export class SlackBot {
     const away = row.channel.startsWith('D') && this.slack.lastAsker(botId, row.channel) !== bot?.owner
     const state: PromptState =
       silent || (away && !takesWords(prompt))
-        ? { at: 'off', open }
+        ? { at: 'off', open: open || lost }
         : closed === 'answered' && chosen
           ? { at: 'answered', ...chosen }
           : closed === 'elsewhere' && answeredWith
             ? { at: 'elsewhere', choice: answeredWith }
             : !open
-              ? { at: 'closed', unsure }
+              ? { at: 'closed', unsure, lost }
               : answer?.under && chosen
                 ? { at: 'sending', ...chosen, unsure }
                 : { at: 'open', last: !answer ? 'none' : unsure ? 'unsure' : 'failed', away }
@@ -690,7 +691,7 @@ export class SlackBot {
     // The channel may have been shared since: then only that there is a question, or was.
     const barred = posted && state.at !== 'off' && (await this.barred(row.channel, 'speak'))
     if (barred) {
-      const off = promptCard(prompt, { at: 'off', open })
+      const off = promptCard(prompt, { at: 'off', open: open || lost })
       if (looksOf(off) !== row.shown) {
         await this.present(key, row, off)
         this.slack.promptShown(row, open ? looksOf(off) : 'final')
@@ -709,7 +710,7 @@ export class SlackBot {
       }
       // The owner must still hear that the agent waits.
       this.options.log('slack-error', { bot: botId, ...error.facts })
-      await this.present(key, row, promptCard(prompt, { at: 'off', open }))
+      await this.present(key, row, promptCard(prompt, { at: 'off', open: open || lost }))
     }
     this.slack.promptShown(row, open ? looks : 'final')
   }

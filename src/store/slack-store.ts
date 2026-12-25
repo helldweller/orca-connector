@@ -43,7 +43,7 @@ export type PromptRow = Thread & {
   key: string
   body: string
   open: number
-  closed: 'answered' | 'elsewhere' | 'gone' | null
+  closed: 'answered' | 'elsewhere' | 'gone' | 'lost' | null
   answeredWith: string | null
   shown: string | null
   /** Of the last answer given from here. */

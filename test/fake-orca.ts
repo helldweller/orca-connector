@@ -102,7 +102,7 @@ export class FakeOrca {
 
   async events(...events: object[]): Promise<void> {
     const sent = await this.call('POST', '/v1/connector/events', {
-      v: 1,
+      v: this.features.includes('prompts.audience') ? 2 : 1,
       helloRev: this.helloRev,
       seq: this.seq++,
       events

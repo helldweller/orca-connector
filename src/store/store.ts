@@ -789,11 +789,11 @@ export class Store extends Database {
 
   /** Orca no longer has the conversation's chat, nor the questions it asked. */
   private unlinked(externalId: string): void {
+    this.closePrompts(externalId, 'gone')
     this.run(
       'UPDATE conversations SET has_chat = 0, pane_key = NULL, turn_id = NULL WHERE external_id = ?',
       externalId
     )
-    this.closePrompts(externalId)
     this.run(
       `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL`,
       externalId
@@ -855,8 +855,11 @@ export class Store extends Database {
         )
         if (prompt !== undefined) {
           // It has room for one question: one that is waited for hides one that isn't.
+          // At work, or asking something else, the agent waits for no other. With neither, Orca may have
+          // forgotten the turn when it restarted.
           this.closePrompts(
             externalId,
+            working || prompt ? 'gone' : 'lost',
             `prompt_id IS ? OR (? AND ${OUTLIVES})`,
             prompt?.promptId ?? null,
             Number(awaited)
@@ -891,7 +894,7 @@ export class Store extends Database {
           externalId
         )
         // Orca may say nothing more of what the turn before asked.
-        this.closePrompts(externalId, `turn_id IS ? OR ${OUTLIVES}`, event.at)
+        this.closePrompts(externalId, 'gone', `turn_id IS ? OR ${OUTLIVES}`, event.at)
         break
       case 'prompt':
         if (event.answered) {
@@ -917,8 +920,15 @@ export class Store extends Database {
             event.turnId
           )
         ) {
-          this.closePrompts(externalId, OUTLIVES)
+          this.closePrompts(externalId, 'gone', OUTLIVES)
         }
+        this.run(
+          `UPDATE prompts SET closed = 'gone', shown = nullif(shown, 'final')
+           WHERE external_id = ? AND closed = 'lost' AND pane_key = ? AND turn_id <= ?`,
+          externalId,
+          event.paneKey,
+          event.turnId
+        )
         // Its words are posted however late they come.
         // stateOnly: the answer comes as a reply. local: the owner typed in Orca, which stays there.
         if (event.lastAssistantMessage && !event.stateOnly && event.origin !== 'local') {
@@ -963,7 +973,7 @@ export class Store extends Database {
       paneKey,
       externalId
     )
-    this.closePrompts(externalId, 'pane_key IS ?', paneKey)
+    this.closePrompts(externalId, 'lost', 'pane_key IS ?', paneKey)
   }
 
   /** The last time a chat asked a question in these words; with `turnId`, in that turn. */
@@ -981,8 +991,10 @@ export class Store extends Database {
   }
 
   private openPrompt(externalId: string, paneKey: string, prompt: ConnectorPendingPrompt): void {
-    // A question from work this conversation didn't ask for is not its people's to see.
+    // A question from work this conversation didn't ask for is not its people's to see, nor its turn theirs
+    // to stop.
     if (prompt.raisedBy === 'orca') {
+      this.run('UPDATE conversations SET turn_id = NULL WHERE external_id = ?', externalId)
       return
     }
     const { turn_id: turnId } = this.conversation(externalId)
@@ -991,7 +1003,7 @@ export class Store extends Database {
       // The same one, told again. Once answered it never opens again: this news is older than the answer.
       this.run(
         `UPDATE prompts SET open = 1, closed = NULL, shown = nullif(shown, 'final')
-         WHERE id = ? AND closed = 'gone'`,
+         WHERE id = ? AND closed IN ('gone', 'lost')`,
         told.id
       )
       return
@@ -999,6 +1011,7 @@ export class Store extends Database {
     // Of those that outlive their turn only the newest is open, and Orca doesn't say that it replaced one.
     this.closePrompts(
       externalId,
+      'gone',
       `prompt_id IS NOT ? AND NOT (? AND ${OUTLIVES})`,
       prompt.promptId,
       Number(!!prompt.outlivesTurn)
@@ -1018,7 +1031,7 @@ export class Store extends Database {
     // The end of a turn can overtake the word that its question was answered from here.
     this.run(
       `UPDATE prompts SET open = 0, closed = ?1, answered_with = ?2, shown = nullif(shown, 'final')
-       WHERE id = ?3 AND (open = 1 OR (?1 = 'answered' AND closed = 'gone'))`,
+       WHERE id = ?3 AND (open = 1 OR (?1 = 'answered' AND closed IN ('gone', 'lost')))`,
       closed,
       answeredWith ?? null,
       id
@@ -1026,10 +1039,19 @@ export class Store extends Database {
     this.takeBackAnswers('id = ?', id)
   }
 
-  /** Closes a conversation's open questions, all but those that `keep` holds for. */
-  private closePrompts(externalId: string, keep = '0', ...values: (string | number | null)[]): void {
+  /** Closes a conversation's open questions, all but those that `keep` holds for. Those that are gone the
+   *  agent waits for no more; whether it waits for a lost one isn't known, until that one is gone, too. */
+  private closePrompts(
+    externalId: string,
+    closed: 'gone' | 'lost',
+    keep = '0',
+    ...values: (string | number | null)[]
+  ): void {
     this.run(
-      `UPDATE prompts SET open = 0, closed = 'gone' WHERE external_id = ? AND open = 1 AND NOT (${keep})`,
+      `UPDATE prompts SET open = 0, closed = ?1, shown = nullif(shown, 'final')
+       WHERE external_id = ?2 AND NOT (${keep}) AND (open = 1 OR (?1 = 'gone' AND closed = 'lost'
+         AND pane_key = (SELECT pane_key FROM conversations WHERE external_id = ?2)))`,
+      closed,
       externalId,
       ...values
     )

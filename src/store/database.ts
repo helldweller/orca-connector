@@ -120,7 +120,7 @@ CREATE TABLE prompts (
   turn_id INTEGER,                          -- the turn that ran then, if one was known
   body TEXT NOT NULL,
   open INTEGER NOT NULL,
-  closed TEXT,                              -- answered | elsewhere | gone; null while open
+  closed TEXT,                              -- answered | elsewhere | gone | lost; null while open
   answered_with TEXT,                       -- what was chosen in Orca
   shown TEXT                                -- which card is in Slack; 'final' once it won't change
 ) STRICT;
