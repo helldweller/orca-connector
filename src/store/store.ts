@@ -104,7 +104,8 @@ export type SnapshotConversation = {
 }
 export type ReadEvent =
   | Exclude<ConnectorEvent, { kind: 'snapshot' }>
-  | { kind: 'snapshot'; conversations: SnapshotConversation[] }
+  /** `whole`: no conversation was left out for want of room, or was unreadable. */
+  | { kind: 'snapshot'; conversations: SnapshotConversation[]; whole: boolean }
 
 type Conversation = {
   external_id: string
@@ -747,8 +748,10 @@ export class Store extends Database {
       return
     }
     if (accepted) {
-      if (result.muted) {
-        this.run(`UPDATE deliveries SET ended = 'quiet' WHERE id = ?`, row.id)
+      // The chat that took it can be deleted by now.
+      const ended = result.muted ? 'quiet' : this.conversation(externalId).has_chat ? null : 'gone'
+      if (ended) {
+        this.run('UPDATE deliveries SET ended = ? WHERE id = ?', ended, row.id)
       }
       return
     }
@@ -794,8 +797,11 @@ export class Store extends Database {
       externalId
     )
     this.closePrompts(externalId)
+    // Also what was given up as lost: until this its question's card says that the agent may still wait. A
+    // message still on its way stays, since it may start the next chat.
     this.run(
-      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL`,
+      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND coalesce(ended, 'lost') = 'lost'
+         AND (state = 'done' OR (state = 'received' AND kind = 'answer'))`,
       externalId
     )
   }
@@ -841,7 +847,8 @@ export class Store extends Database {
 
   private applyEvent(computerId: number, event: ReadEvent, now: number): void {
     if (event.kind === 'snapshot') {
-      for (const { externalId, paneKey, working, turnId, prompt } of event.conversations) {
+      const missing = event.whole ? this.missing(computerId, event.conversations) : []
+      for (const { externalId, paneKey, working, turnId, prompt } of [...event.conversations, ...missing]) {
         if (!this.hosts(computerId, { source: 'slack', externalId })) {
           continue
         }
@@ -957,6 +964,24 @@ export class Store extends Database {
       case 'activity':
         break
     }
+  }
+
+  /**
+   * The conversations thought to run or ask that a whole snapshot leaves out. Orca lists every chat that
+   * works or asks, however old, so these do neither as far as it knows. Their chats may be deleted, or only
+   * have rested for a week: then they are left out too.
+   */
+  private missing(computerId: number, listed: SnapshotConversation[]): SnapshotConversation[] {
+    return this.all<{ externalId: string; paneKey: string }>(
+      `SELECT c.external_id AS externalId, c.pane_key AS paneKey
+       FROM conversations c JOIN bots b ON b.id = c.bot_id
+       WHERE b.computer_id = ? AND c.pane_key IS NOT NULL
+         AND (c.turn_id IS NOT NULL OR EXISTS (
+           SELECT 1 FROM prompts p WHERE p.external_id = c.external_id AND p.open = 1))
+         AND c.external_id NOT IN (SELECT value FROM json_each(?))`,
+      computerId,
+      JSON.stringify(listed.map(({ externalId }) => externalId))
+    ).map((each) => ({ ...each, working: false, prompt: null }))
   }
 
   /** Another chat than before has none of that one's turns and questions. */

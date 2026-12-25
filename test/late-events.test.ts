@@ -43,27 +43,22 @@ async function thread(t: TestContext) {
 }
 type Thread = Awaited<ReturnType<typeof thread>>
 
-const snapshot = ({ from }: Thread, more: object, paneKey = 'chat:2') => ({
-  kind: 'snapshot',
-  conversations: [from(paneKey, { agent: 'claude', working: false, prompt: question('B'), ...more })]
-})
+/** The thread in a snapshot. */
+const entry = ({ from }: Thread, more: object, paneKey = 'chat:2') =>
+  from(paneKey, { agent: 'claude', working: false, prompt: question('B'), ...more })
 /** What the thread has come to by the time the late event arrives. */
 const by: Record<string, (thread: Thread, orca: FakeOrca) => Promise<void>> = {
   'another chat': async (thread, orca) => {
-    await orca.hello()
-    await orca.events(snapshot(thread, { turnId: T2 }))
+    await orca.hello(entry(thread, { turnId: T2 }))
   },
   'another chat, its turn named by an earlier time': async (thread, orca) => {
-    await orca.hello()
-    await orca.events(snapshot(thread, { turnId: T1 - 50 }))
+    await orca.hello(entry(thread, { turnId: T1 - 50 }))
   },
   'another chat, its turn unknown': async (thread, orca) => {
-    await orca.hello()
-    await orca.events(snapshot(thread, {}))
+    await orca.hello(entry(thread, {}))
   },
   'another chat with the very same question': async (thread, orca) => {
-    await orca.hello()
-    await orca.events(snapshot(thread, { prompt: question('A') }))
+    await orca.hello(entry(thread, { prompt: question('A') }))
   },
   'the next turn': ({ from }, orca) =>
     orca.events(
@@ -71,8 +66,7 @@ const by: Record<string, (thread: Thread, orca: FakeOrca) => Promise<void>> = {
       from('chat:1', { kind: 'prompt', prompt: question('B') })
     ),
   'the next turn, as a snapshot tells': async (thread, orca) => {
-    await orca.hello()
-    await orca.events(snapshot(thread, { turnId: T2 }, 'chat:1'))
+    await orca.hello(entry(thread, { turnId: T2 }, 'chat:1'))
   },
   'the next turn, over but for a question': ({ from }, orca) =>
     orca.events(

@@ -98,6 +98,18 @@ export const buttonsOf = (prompt: Prompt) => (onlyInOrca(prompt) ? [] : offered(
 const isListed = (prompt: Prompt, away = false): boolean =>
   away || offered(prompt).some(({ label, description }) => description || plainly(label).length > MAX_SEEN_LABEL)
 
+/** What Orca adds below a command, its other arguments as JSON; of a description alone, only the words.
+ *  Null when it is anything else. */
+function besides(below: string): string | null {
+  try {
+    const { description } = JSON.parse(/^\n(\{.*\})$/.exec(below)![1]!)
+    const alone = typeof description === 'string' && below === `\n${JSON.stringify({ description })}`
+    return alone ? description : below.trim()
+  } catch {
+    return null
+  }
+}
+
 const permission = (tool: string) => [
   say('The agent asks for permission: '),
   say(plainly(tool).replace(/\s+/g, ' ').slice(0, 200), BOLD)
@@ -115,10 +127,12 @@ function question(prompt: Prompt, away: boolean): object[] {
   }
   // The agent writes the summary, and Orca adds the command to it: that is told once, and by us.
   const { command = '' } = prompt
-  const own = prompt.summary?.replace(/(?:^|\n\n)(`{3,})\n([\s\S]*)\n\1$/, '\n\n$2')
-  const words = `\n\n${own ?? ''}`.endsWith(`\n\n${command.trim()}`)
-    ? own!.slice(0, own!.length - command.trim().length)
-    : prompt.summary
+  const own = `\n\n${prompt.summary?.replace(/(?:^|\n\n)(`{3,})\n([\s\S]*)\n\1$/, '\n\n$2') ?? ''}`
+  const told = `\n\n${command.trim()}`
+  const at = own.lastIndexOf(told)
+  const below = at < 0 ? null : own.slice(at + told.length)
+  const more = below && besides(below)
+  const words = more === null ? prompt.summary : `${own.slice(0, at)}\n\n${more}`
   return [
     line(...permission(prompt.tool)),
     line(say('It would run:')),
