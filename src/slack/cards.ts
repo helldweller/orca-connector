@@ -137,26 +137,29 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
         unsure: ["It isn't clear whether the last answer got through. Check in Orca before you choose again."]
       }[state.last]
       const listed = isListed(prompt)
+      const byWords = state.away
+        ? 'Your next message here answers it.'
+        : 'The next message to the bot here answers it too.'
       return card('The agent has a question.', [
         words(...asked),
         ...[...last, ...(elsewhere ? [elsewhere] : [])].map((each) => words(line(say(each)))),
-        ...(elsewhere
-          ? []
-          : state.away
-            ? [hint('Your next message here answers it.')]
-            : [
-                {
-                  type: 'actions',
-                  elements: offered(prompt).map(({ id, label }, index) =>
-                    button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, id)
-                  )
-                },
-                hint(
-                  takesWords(prompt)
-                    ? "Only the bot's owner can press a button. The next message to the bot here answers it too."
-                    : "Only the bot's owner can answer. A message here is not an answer: it waits for one."
+        ...(elsewhere || state.away
+          ? takesWords(prompt)
+            ? [hint(byWords)]
+            : []
+          : [
+              {
+                type: 'actions',
+                elements: offered(prompt).map(({ id, label }, index) =>
+                  button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, id)
                 )
-              ])
+              },
+              hint(
+                takesWords(prompt)
+                  ? `Only the bot's owner can press a button. ${byWords}`
+                  : "Only the bot's owner can answer. A message here is not an answer: it waits for one."
+              )
+            ])
       ])
     }
     case 'sending':

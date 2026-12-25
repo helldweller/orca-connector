@@ -112,6 +112,7 @@ type Conversation = {
   has_chat: number
   pane_key: string | null
   turn_id: number | null
+  last_turn: number
   channel: string | null
 }
 type Delivery = {
@@ -403,12 +404,13 @@ export class Store extends Database {
       userId: string
       optionId: string
       promptId?: string | undefined
+      pressedAt?: number
     },
     now: number,
     expiresAt = now + CONNECTOR_LIMITS.deliveryTtlMs
   ): string {
     return this.tx(() => {
-      const { conversation, userId, optionId, promptId } = press
+      const { conversation, userId, optionId, promptId, pressedAt = now } = press
       const { bot_id: botId, channel } = this.conversation(conversation)
       this.admitOwner(botId, userId)
       const offers = this.all<{ id: number; body: string; underWay: number }>(
@@ -453,7 +455,7 @@ export class Store extends Database {
                   text: prompt.options.find(({ id }) => id === optionId)?.label.trim() || optionId,
                   context: []
                 },
-                askedAt: now
+                askedAt: pressedAt
               }
             : {})
         },
@@ -845,14 +847,22 @@ export class Store extends Database {
           continue
         }
         this.linked(externalId, paneKey)
+        const awaited = !!prompt && !prompt.outlivesTurn
         this.run(
-          'UPDATE conversations SET turn_id = ? WHERE external_id = ?',
+          'UPDATE conversations SET turn_id = ?, last_turn = max(last_turn, ?) WHERE external_id = ?',
           // A turn that waits for an answer is still running, though not at work.
-          working || (prompt && !prompt.outlivesTurn) ? (turnId ?? null) : null,
+          working || awaited ? (turnId ?? null) : null,
+          turnId ?? 0,
           externalId
         )
         if (prompt !== undefined) {
-          this.closePrompts(externalId, 'prompt_id IS ?', prompt?.promptId ?? null)
+          // It has room for one question: one that is waited for hides one that isn't.
+          this.closePrompts(
+            externalId,
+            `prompt_id IS ? OR (? AND ${OUTLIVES})`,
+            prompt?.promptId ?? null,
+            Number(awaited)
+          )
         }
         if (prompt) {
           this.openPrompt(externalId, paneKey, prompt)
@@ -865,26 +875,35 @@ export class Store extends Database {
     }
     const { externalId } = event.conversation
     this.run('UPDATE conversations SET active_at = ? WHERE external_id = ?', now, externalId)
+    // The last words of a turn are posted however late they come.
+    // stateOnly: the answer comes as a reply. local: the owner typed in Orca, which stays there.
+    if (
+      event.kind === 'turn-ended' &&
+      event.lastAssistantMessage &&
+      !event.stateOnly &&
+      event.origin !== 'local'
+    ) {
+      this.saveReply(externalId, {
+        key: `turn:${event.paneKey}:${event.turnId}`,
+        turnId: event.turnId,
+        outcome: 'answered',
+        text: event.lastAssistantMessage
+      }, now)
+    }
+    if (event.kind !== 'reply' && !this.isOfNow(externalId, event)) {
+      return
+    }
     switch (event.kind) {
       case 'linked':
         this.linked(externalId, event.paneKey)
         break
       case 'unlinked':
-        // A late one for a chat already replaced leaves the new chat linked.
-        if (
-          this.get(
-            'SELECT 1 FROM conversations WHERE external_id = ? AND coalesce(pane_key, ?2) = ?2',
-            externalId,
-            event.paneKey
-          )
-        ) {
-          this.unlinked(externalId)
-        }
+        this.unlinked(externalId)
         break
       case 'turn-started':
         this.linked(externalId, event.paneKey)
         this.run(
-          'UPDATE conversations SET turn_id = ? WHERE external_id = ?',
+          'UPDATE conversations SET turn_id = ?1, last_turn = ?1 WHERE external_id = ?2',
           event.at,
           externalId
         )
@@ -893,35 +912,23 @@ export class Store extends Database {
         break
       case 'prompt':
         if (event.answered) {
-          const last = this.lastPrompt(externalId, event.prompt.promptId)
-          if (last?.pane_key === event.paneKey) {
-            this.closePrompt(last.id, 'elsewhere', event.answeredWith)
+          // Asked twice in the same words, it may be the one before: then the owner answers in Orca.
+          const told = this.promptTold(externalId, event.paneKey, event.prompt)
+          if (told) {
+            this.closePrompt(told.id, 'elsewhere', event.answeredWith)
           }
         } else {
           this.openPrompt(externalId, event.paneKey, event.prompt)
         }
         break
       case 'turn-ended':
-        // Its questions end with it, and Orca doesn't say so. A late end of an older turn ends nothing.
-        if (
-          this.run(
-            `UPDATE conversations SET turn_id = NULL
-             WHERE external_id = ?1 AND coalesce(turn_id, ?2) <= ?2`,
-            externalId,
-            event.turnId
-          )
-        ) {
-          this.closePrompts(externalId, OUTLIVES)
-        }
-        // stateOnly: the answer comes as a reply. local: the owner typed in Orca, which stays there.
-        if (event.lastAssistantMessage && !event.stateOnly && event.origin !== 'local') {
-          this.saveReply(externalId, {
-            key: `turn:${event.paneKey}:${event.turnId}`,
-            turnId: event.turnId,
-            outcome: 'answered',
-            text: event.lastAssistantMessage
-          }, now)
-        }
+        // Its questions end with it, and Orca doesn't say so.
+        this.run(
+          'UPDATE conversations SET turn_id = NULL, last_turn = ? WHERE external_id = ?',
+          event.turnId,
+          externalId
+        )
+        this.closePrompts(externalId, OUTLIVES)
         break
       case 'reply':
         this.saveReply(externalId, {
@@ -948,6 +955,26 @@ export class Store extends Database {
     }
   }
 
+  /**
+   * Whether an event is about what goes on in a conversation now. Orca sends the ends of turns again after
+   * it was away, so they can be of the chat before, or of an earlier turn. Only a snapshot, or a turn
+   * newer than any before, gives a conversation that has a chat another one.
+   */
+  private isOfNow(externalId: string, event: Extract<ReadEvent, { paneKey: string }>): boolean {
+    const { pane_key: chat, has_chat: hasChat, last_turn: last } = this.conversation(externalId)
+    const sameChat = chat === event.paneKey || (chat === null && hasChat === 1)
+    switch (event.kind) {
+      case 'turn-started':
+        return event.at > last || (sameChat && event.at === last)
+      case 'turn-ended':
+        return sameChat && event.turnId >= last
+      case 'linked':
+        return sameChat || chat === null
+      default:
+        return sameChat
+    }
+  }
+
   /** Another chat than before has none of that one's turns and questions. */
   private linked(externalId: string, paneKey: string): void {
     this.run(
@@ -959,12 +986,17 @@ export class Store extends Database {
     this.closePrompts(externalId, 'pane_key IS ?', paneKey)
   }
 
-  /** The last time a question was asked under an id. */
-  private lastPrompt(externalId: string, promptId: string) {
-    return this.get<{ id: number; pane_key: string | null; turn_id: number | null; body: string }>(
-      'SELECT * FROM prompts WHERE external_id = ? AND prompt_id = ? ORDER BY id DESC LIMIT 1',
+  /** The last time a chat asked a question in these words; with `turnId`, in that turn. */
+  private promptTold(externalId: string, paneKey: string, prompt: ConnectorPendingPrompt, turnId: number | null = null) {
+    return this.get<{ id: number; newest: number }>(
+      `SELECT id, id = (SELECT max(id) FROM prompts WHERE external_id = ?1 AND prompt_id = ?2) AS newest
+       FROM prompts WHERE external_id = ?1 AND prompt_id = ?2 AND pane_key = ?3 AND body = ?4
+         AND (?5 IS NULL OR turn_id IS ?5) ORDER BY id DESC LIMIT 1`,
       externalId,
-      promptId
+      prompt.promptId,
+      paneKey,
+      JSON.stringify(prompt),
+      turnId
     )
   }
 
@@ -973,19 +1005,14 @@ export class Store extends Database {
     if (prompt.raisedBy === 'orca') {
       return
     }
-    const body = JSON.stringify(prompt)
-    const { turn_id: turnId } = this.get<Conversation>(
-      'SELECT * FROM conversations WHERE external_id = ?',
-      externalId
-    )!
-    const last = this.lastPrompt(externalId, prompt.promptId)
-    const sameTurn = prompt.outlivesTurn || turnId === null || last?.turn_id === turnId
-    if (last?.body === body && last.pane_key === paneKey && sameTurn) {
+    const { turn_id: turnId } = this.conversation(externalId)
+    const told = this.promptTold(externalId, paneKey, prompt, prompt.outlivesTurn ? null : turnId)
+    if (told?.newest) {
       // The same one, told again. Once answered it never opens again: this news is older than the answer.
       this.run(
         `UPDATE prompts SET open = 1, closed = NULL, shown = nullif(shown, 'final')
          WHERE id = ? AND closed = 'gone'`,
-        last.id
+        told.id
       )
       return
     }
@@ -996,6 +1023,10 @@ export class Store extends Database {
       prompt.promptId,
       Number(!!prompt.outlivesTurn)
     )
+    // Other words have taken the place of these. Late, or changed back: nobody can tell, so neither is open.
+    if (told) {
+      return
+    }
     this.run(
       `INSERT INTO prompts (external_id, prompt_id, pane_key, turn_id, body, open)
        VALUES (?, ?, ?, ?, ?, 1)`,
@@ -1003,7 +1034,7 @@ export class Store extends Database {
       prompt.promptId,
       paneKey,
       turnId,
-      body
+      JSON.stringify(prompt)
     )
   }
 

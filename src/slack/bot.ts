@@ -271,7 +271,8 @@ export class SlackBot {
           throw new Refused('not an option shown there')
         }
         const { promptId } = prompt
-        return store.answer({ conversation, userId, optionId: value, promptId }, this.now(), goodUntil)
+        const given = { conversation, userId, optionId: value, promptId, pressedAt }
+        return store.answer(given, this.now(), goodUntil)
       })
       if (taken) {
         log('slack-press-taken', { bot: botId, channel, ts: messageTs, action })

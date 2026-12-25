@@ -575,7 +575,7 @@ for (const [name, place] of [
     if (!direct) {
       slack.channels.set(CHANNEL, { is_ext_shared: true })
     }
-    await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'cat secret'), answered: true, answeredWith: 'a secret' })
+    await orca.events({ ...pane, kind: 'prompt', prompt: approval(), answered: true, answeredWith: 'a secret' })
     await until('closed', () => /closed/.test(slack.read(shown)))
     assert.doesNotMatch(slack.read(shown), /git push|secret/)
     assert.deepEqual(slack.buttons(shown), [])
@@ -736,13 +736,13 @@ test("a snapshot of another chat takes back what waits for the one before, and a
   assert.equal((await next()).optionId, 'reject')
 })
 
-test('a chat that takes a thread over without a word has questions of its own, though all else is the same', async (t) => {
+test('a chat that takes a thread over without a word has questions of its own, though in the same words', async (t) => {
   const { slack, orca, pane, ask, live, sent, settle } = await running(t)
   const card = await ask()
   await slack.click(card, 'Allow once')
   await until('queued', () => sent().length === 1)
   const other = { ...pane, paneKey: 'chat:2' }
-  await orca.events({ ...other, kind: 'turn-started', at: TURN })
+  await orca.events({ ...other, kind: 'turn-started', at: TURN + 50 })
   assert.deepEqual(sent(), ['answer blocked'])
   await orca.events({ ...other, kind: 'prompt', prompt: approval() })
   await until('asked', () => live() !== undefined && live()!.ts !== card.ts)
@@ -868,6 +868,42 @@ test('a question that outlives its turn keeps its buttons, and its answer is a r
   await until('posted', () => slack.posts().includes('The test one, then.'))
   await until('done', () => find(/Working|Stopping/) === undefined && slack.reactionsOn(card).includes('white_check_mark'))
   assert.equal(sent().length, 2)
+})
+
+test('a snapshot that shows what the agent waits for says nothing of a question it does not wait for', async (t) => {
+  const { slack, orca, pane, ask, ended, sent, settle } = await running(t)
+  const card = await ask(aside())
+  await ended('quiet')
+  await slack.click(card, 'Test')
+  await until('queued', () => sent().length === 1)
+  await orca.hello()
+  const entry = { ...pane, agent: 'codex', working: false, turnId: TURN + 50 }
+  await orca.events({ kind: 'snapshot', conversations: [{ ...entry, prompt: approval() }] })
+  assert.deepEqual((await orca.deliveries()).map(({ promptId }) => promptId), ['a1'])
+  await settle()
+  assert.match(slack.read(card), /Passing it on/)
+})
+
+test('the time of an answer is when its button was pressed', async (t) => {
+  const { slack, next, ask } = await running(t)
+  const press = slack.press(await ask(aside()), 'Test')
+  const pressedAt = Date.now() - 40_000
+  const action = { ...press.actions[0], action_ts: `${(pressedAt / 1000).toFixed(3)}000` }
+  await slack.deliver({ ...press, actions: [action] }, 'interactive')
+  assert.equal((await next()).askedAt, pressedAt)
+})
+
+test('without room for buttons the card still says that words answer', async (t) => {
+  const options = [{ id: '1', label: 'x', description: 'y'.repeat(600) }, { id: '2', label: 'z' }]
+  const { slack, orca, pane, ask, find } = await running(t)
+  const card = await ask(aside('a1', { options }))
+  assert.match(slack.read(card), /too long to show here/)
+  assert.match(JSON.stringify(card.blocks), /The next message to the bot here answers it too/)
+  await orca.events({ ...pane, kind: 'prompt', prompt: aside('b1', { options, outlivesTurn: undefined, question: 'And?' }) })
+  const all = () => slack.messages.filter((each) => each.blocks && /too long/.test(slack.read(each)))
+  await until('asked', () => all().length === 2)
+  assert.doesNotMatch(JSON.stringify(all()[1]!.blocks), /answers it too/)
+  assert.ok(find(/Working/))
 })
 
 test('a question that outlives its turn is the same one in the turns after', async (t) => {

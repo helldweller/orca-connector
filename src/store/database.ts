@@ -148,6 +148,10 @@ CREATE TABLE slack_presses (
   PRIMARY KEY (bot_id, channel, message_ts, action_ts, user_id)
 ) STRICT;
 CREATE INDEX slack_presses_waiting ON slack_presses (bot_id, created_at) WHERE handled = 0;
+`,
+  `
+ALTER TABLE conversations ADD COLUMN last_turn INTEGER NOT NULL DEFAULT 0;  -- the newest known, also once over
+UPDATE conversations SET last_turn = coalesce(turn_id, 0);
 `
 ]
 
@@ -176,8 +180,9 @@ export class Database {
       }
       this.db.exec(FIRST_SCHEMA)
       // The version before this one puts its own number back on a file this one has brought up to date.
-      const second = this.get(`SELECT 1 FROM pragma_table_info('prompts') WHERE name = 'pane_key'`)
-      const done = Math.max(version, second ? 2 : 0)
+      const has = (table: string, column: string) =>
+        this.get('SELECT 1 FROM pragma_table_info(?) WHERE name = ?', table, column) !== undefined
+      const done = Math.max(version, has('conversations', 'last_turn') ? 3 : has('prompts', 'pane_key') ? 2 : 0)
       for (const migration of MIGRATIONS.slice(done)) {
         this.db.exec(migration)
       }
