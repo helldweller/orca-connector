@@ -104,10 +104,11 @@ names the permission to add. Install the app again after adding it.
   is there once Orca says which turn runs, and stops that one and no later one.
 - When the agent asks for permission or a choice, the thread shows the question with a button for each
   option. Once it is answered, in Slack or in Orca, or its turn is over, the buttons go and the message says
-  what was chosen and by whom. One that changes, or is asked again in a later turn or after Orca restarted,
-  gets a new message; the buttons of the old one do nothing. While it isn't known whether the agent still
-  waits, the message says to check in Orca.
-- Questions of work the thread didn't ask for, such as a turn typed in Orca, aren't shown.
+  what was chosen and by whom. One that changes, or is asked again in a later turn, gets a new message; the
+  buttons of the old one do nothing.
+- When Orca restarts while the agent waits for an answer, it doesn't tell this server of the question again.
+  The buttons go, and the message says to check in Orca. Once it is answered there, the thread gets the
+  agent's answer.
 - Words never answer a question the agent waits for. "Yes" in the thread is a message like any other: Orca
   keeps it until the question is closed, then gives it to the agent.
 - Some agents ask and go on. Such a question stays open when the turn ends, and the next message to the bot
@@ -191,7 +192,7 @@ you give such a bot a real Slack app, remove the made-up workspace from it in Or
 | `GET access-requests`, `GET …/slack/members`, `PUT …/avatar` | Empty lists, and an avatar that is ignored |
 | Anything else | A bare 404, which Orca reads as "not available" |
 
-The hello announces `threads.owner`, `answers.long`, `replies.outbox` and `prompts.audience`. Orca turns down anything else
+The hello announces `threads.owner`, `answers.long` and `replies.outbox`. Orca turns down anything else
 by itself. Automation triggers, webhooks, bot sharing, GitHub, Linear and Discord are not supported.
 
 Three optional fields of a `prompt` of the kind `approval` aren't in Orca's contract. Without the first and

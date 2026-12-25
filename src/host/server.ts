@@ -17,9 +17,7 @@ import { readEvents } from './events.js'
 //   threads.owner   a chat deleted in Orca frees its conversation, and the next message starts a new one
 //   answers.long    answers up to 32 KB
 //   replies.outbox  answers come as reply events, tied to the messages they answer
-//   prompts.audience  each question says whether its thread's own request raised it (raisedBy); those of
-//                   other work aren't shown. Without it Orca forgets a thread's open question when it restarts
-const FEATURES = ['threads.owner', 'answers.long', 'replies.outbox', 'prompts.audience']
+const FEATURES = ['threads.owner', 'answers.long', 'replies.outbox']
 
 const Hello = z.object({
   v: z.literal(1),

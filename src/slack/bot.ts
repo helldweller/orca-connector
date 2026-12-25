@@ -662,7 +662,7 @@ export class SlackBot {
     const bot = store.bot(botId)
     const { key, body, closed, answer, answeredWith } = row
     const open = row.open === 1
-    const lost = closed === 'lost'
+    const lost = row.lost === 1
     const prompt = JSON.parse(body) as Prompt
     const choice = prompt.kind !== 'unsupported' && prompt.options.find(({ id }) => id === answer?.optionId)?.label
     const chosen = answer && { choice: choice || answer.optionId, by: answer.by }
@@ -694,7 +694,7 @@ export class SlackBot {
       const off = promptCard(prompt, { at: 'off', open: open || lost })
       if (looksOf(off) !== row.shown) {
         await this.present(key, row, off)
-        this.slack.promptShown(row, open ? looksOf(off) : 'final')
+        this.slack.promptShown(row, open || lost ? looksOf(off) : 'final')
       }
       if (open) {
         // Tried again, less and less often, until the channel is open to it.
@@ -712,7 +712,7 @@ export class SlackBot {
       this.options.log('slack-error', { bot: botId, ...error.facts })
       await this.present(key, row, promptCard(prompt, { at: 'off', open: open || lost }))
     }
-    this.slack.promptShown(row, open ? looks : 'final')
+    this.slack.promptShown(row, open || lost ? looks : 'final')
   }
 
   /** Makes a message of the bot's say what `card` does, posting it if there is none yet. Throws until Slack

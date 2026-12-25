@@ -12,7 +12,7 @@ export type PromptState =
   | { at: 'open'; last: 'none' | 'failed' | 'unsure'; away: boolean; stop: boolean }
   | { at: 'sending' | 'answered'; choice: string; by: string; unsure?: boolean }
   | { at: 'elsewhere'; choice: string }
-  /** `lost`: Orca no longer tells of it, but the agent may still wait. */
+  /** `lost`: Orca forgot it, but the agent may still wait. */
   | { at: 'closed'; unsure: boolean; lost: boolean }
   /** The question's words may not be shown here, or not any more. */
   | { at: 'off'; open: boolean }
