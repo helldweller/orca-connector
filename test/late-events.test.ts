@@ -1,5 +1,6 @@
-// Every kind of event Orca sends, come too late: from the chat before, from the turn before, or about a
-// question that says something else by now. None may touch what goes on, and no words may be lost.
+// Events about what is over: the chat before, the turn before, or a question that says something else by now.
+// None may touch what goes on, and no words may be lost. Orca sends its events in order, and under a new hello
+// only the ends of turns and replies again, so the start of a turn or a question is never late.
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
 import type { FakeOrca } from './fake-orca.js'
@@ -52,6 +53,10 @@ const by: Record<string, (thread: Thread, orca: FakeOrca) => Promise<void>> = {
     await orca.hello()
     await orca.events(snapshot(thread, { turnId: T2 }))
   },
+  'another chat, its turn named by an earlier time': async (thread, orca) => {
+    await orca.hello()
+    await orca.events(snapshot(thread, { turnId: T1 - 50 }))
+  },
   'another chat, its turn unknown': async (thread, orca) => {
     await orca.hello()
     await orca.events(snapshot(thread, {}))
@@ -78,13 +83,15 @@ const by: Record<string, (thread: Thread, orca: FakeOrca) => Promise<void>> = {
   'other words of the question': ({ from }, orca) =>
     orca.events(from('chat:1', { kind: 'prompt', prompt: question('B') }))
 }
-const OTHER_CHAT = ['another chat', 'another chat, its turn unknown', 'another chat with the very same question']
+const OTHER_CHAT = [
+  'another chat',
+  'another chat, its turn named by an earlier time',
+  'another chat, its turn unknown',
+  'another chat with the very same question'
+]
 const NEXT_TURN = ['the next turn', 'the next turn, as a snapshot tells', 'the next turn, over but for a question']
 const late: { kind: string; event: object; by: string[]; words?: string }[] = [
-  { kind: 'linked', event: { kind: 'linked', agent: 'claude' }, by: OTHER_CHAT },
   { kind: 'unlinked', event: { kind: 'unlinked' }, by: OTHER_CHAT },
-  { kind: 'turn-started', event: { kind: 'turn-started', at: T1 }, by: [...OTHER_CHAT, ...NEXT_TURN] },
-  { kind: 'prompt', event: { kind: 'prompt', prompt: question('A') }, by: OTHER_CHAT },
   {
     kind: 'answered',
     event: { kind: 'prompt', prompt: question('A'), answered: true, answeredWith: 'Allow once' },
@@ -122,28 +129,38 @@ for (const { kind, event, by: moves, words } of late) {
   }
 }
 
-test('what cannot be told from the present closes the question: it is answered in Orca then', async (t) => {
-  // The same words in the next turn, and news that they were answered in one of the two.
-  const one = await thread(t)
-  await one.orca.events(
-    one.from('chat:1', { kind: 'turn-started', at: T2 }),
-    one.from('chat:1', { kind: 'prompt', prompt: question('A') }),
-    one.from('chat:1', { kind: 'prompt', prompt: question('A'), answered: true })
+test('news that fits two askings of one question closes the last: it is answered in Orca then', async (t) => {
+  const { orca, from, state } = await thread(t)
+  await orca.events(
+    from('chat:1', { kind: 'turn-started', at: T2 }),
+    from('chat:1', { kind: 'prompt', prompt: question('A') }),
+    from('chat:1', { kind: 'prompt', prompt: question('A'), answered: true })
   )
-  assert.deepEqual(one.state().open, [])
-  // Words that were replaced already come again: late, or changed back.
-  const two = await thread(t)
-  await two.orca.events(
-    two.from('chat:1', { kind: 'prompt', prompt: question('B') }),
-    two.from('chat:1', { kind: 'prompt', prompt: question('A') })
-  )
-  assert.deepEqual([two.state().open, two.state().asked!.n], [[], 2])
+  assert.deepEqual([state().open, state().asked!.n], [[], 2])
 })
 
-test('a new chat has the thread once its first turn starts', async (t) => {
+test('a question changed back is asked again', async (t) => {
+  const { orca, from, state } = await thread(t)
+  await orca.events(
+    from('chat:1', { kind: 'prompt', prompt: question('B') }),
+    from('chat:1', { kind: 'prompt', prompt: question('A') })
+  )
+  assert.deepEqual([state().open.map(({ id }) => id), state().asked!.n], [[3], 3])
+})
+
+test('a chat that takes the thread over has it at once, also without a turn of its own', async (t) => {
   const { orca, from, state, press } = await thread(t)
   press()
-  await orca.events(from('chat:2', { kind: 'linked', agent: 'claude' }), from('chat:2', { kind: 'turn-started', at: T2 }))
+  await orca.events(from('chat:2', { kind: 'linked', agent: 'claude' }))
   const { chat, open, answers } = state()
-  assert.deepEqual([chat!.pane_key, chat!.turn_id, open, answers[0]!.state], ['chat:2', T2, [], 'blocked'])
+  assert.deepEqual([chat!.pane_key, chat!.turn_id, open, answers[0]!.state], ['chat:2', null, [], 'blocked'])
+  await orca.events(from('chat:2', { kind: 'prompt', prompt: question('A') }))
+  assert.equal(state().open.length, 1)
+})
+
+test('the end of a turn closes nothing while it is unknown which one runs', async (t) => {
+  const all = await thread(t)
+  await by['another chat, its turn unknown']!(all, all.orca)
+  await all.orca.events(all.from('chat:2', { kind: 'turn-ended', turnId: T2, at: T2 + 9, stopReason: 'success' }))
+  assert.equal(all.state().open.length, 1)
 })

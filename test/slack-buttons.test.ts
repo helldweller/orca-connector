@@ -550,6 +550,27 @@ test('a stop pressed for one turn does not reach the next, though it comes in on
   assert.equal((await orca.deliveries())[0]!.turnId, TURN + 50)
 })
 
+test('a turn is stopped, and its end counts, though the clock it is named by went back', async (t) => {
+  const { slack, orca, next, pane, asked, ended, find, live } = await running(t)
+  await ended('quiet')
+  await until('over', () => find(/Working/) === undefined)
+  const earlier = TURN - 60_000
+  await slack.say('U0OWNER', 'again', { thread_ts: asked.ts })
+  await orca.accept(await next())
+  await orca.events({ ...pane, kind: 'turn-started', at: earlier })
+  await until('Stop', () => slack.buttons(find(/Working/)).length === 1)
+  await slack.click(find(/Working/)!, 'Stop')
+  assert.equal((await next()).turnId, earlier)
+
+  // A new watch in Orca can name the running turn by an earlier time, too.
+  await orca.hello()
+  const entry = { ...pane, agent: 'claude', working: false, turnId: earlier - 5, prompt: approval() }
+  await orca.events({ kind: 'snapshot', conversations: [entry] })
+  await until('asked', () => live() !== undefined)
+  await orca.events({ ...pane, kind: 'turn-ended', turnId: earlier - 5, at: TURN, stopReason: null, stateOnly: true })
+  await until('closed', () => live() === undefined)
+})
+
 test('there is no Stop before there is a turn to stop', async (t) => {
   const { slack, find, begin } = await running(t, {}, false)
   assert.deepEqual(slack.buttons(find(/Working/)), [])

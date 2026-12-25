@@ -112,7 +112,6 @@ type Conversation = {
   has_chat: number
   pane_key: string | null
   turn_id: number | null
-  last_turn: number
   channel: string | null
 }
 type Delivery = {
@@ -849,10 +848,9 @@ export class Store extends Database {
         this.linked(externalId, paneKey)
         const awaited = !!prompt && !prompt.outlivesTurn
         this.run(
-          'UPDATE conversations SET turn_id = ?, last_turn = max(last_turn, ?) WHERE external_id = ?',
+          'UPDATE conversations SET turn_id = ? WHERE external_id = ?',
           // A turn that waits for an answer is still running, though not at work.
           working || awaited ? (turnId ?? null) : null,
-          turnId ?? 0,
           externalId
         )
         if (prompt !== undefined) {
@@ -875,35 +873,20 @@ export class Store extends Database {
     }
     const { externalId } = event.conversation
     this.run('UPDATE conversations SET active_at = ? WHERE external_id = ?', now, externalId)
-    // The last words of a turn are posted however late they come.
-    // stateOnly: the answer comes as a reply. local: the owner typed in Orca, which stays there.
-    if (
-      event.kind === 'turn-ended' &&
-      event.lastAssistantMessage &&
-      !event.stateOnly &&
-      event.origin !== 'local'
-    ) {
-      this.saveReply(externalId, {
-        key: `turn:${event.paneKey}:${event.turnId}`,
-        turnId: event.turnId,
-        outcome: 'answered',
-        text: event.lastAssistantMessage
-      }, now)
-    }
-    if (event.kind !== 'reply' && !this.isOfNow(externalId, event)) {
-      return
-    }
     switch (event.kind) {
       case 'linked':
         this.linked(externalId, event.paneKey)
         break
       case 'unlinked':
-        this.unlinked(externalId)
+        // One for a chat already replaced leaves the new chat linked.
+        if ((this.conversation(externalId).pane_key ?? event.paneKey) === event.paneKey) {
+          this.unlinked(externalId)
+        }
         break
       case 'turn-started':
         this.linked(externalId, event.paneKey)
         this.run(
-          'UPDATE conversations SET turn_id = ?1, last_turn = ?1 WHERE external_id = ?2',
+          'UPDATE conversations SET turn_id = ? WHERE external_id = ?',
           event.at,
           externalId
         )
@@ -918,17 +901,34 @@ export class Store extends Database {
             this.closePrompt(told.id, 'elsewhere', event.answeredWith)
           }
         } else {
+          this.linked(externalId, event.paneKey)
           this.openPrompt(externalId, event.paneKey, event.prompt)
         }
         break
       case 'turn-ended':
-        // Its questions end with it, and Orca doesn't say so.
-        this.run(
-          'UPDATE conversations SET turn_id = NULL, last_turn = ? WHERE external_id = ?',
-          event.turnId,
-          externalId
-        )
-        this.closePrompts(externalId, OUTLIVES)
+        // Its questions end with it, and Orca doesn't say so. Orca sends ends again after it was away, so one
+        // can be of an earlier turn or chat. When in doubt the question stays: Orca turns down a late answer.
+        if (
+          this.run(
+            `UPDATE conversations SET turn_id = NULL
+             WHERE external_id = ? AND pane_key = ? AND turn_id <= ?`,
+            externalId,
+            event.paneKey,
+            event.turnId
+          )
+        ) {
+          this.closePrompts(externalId, OUTLIVES)
+        }
+        // Its words are posted however late they come.
+        // stateOnly: the answer comes as a reply. local: the owner typed in Orca, which stays there.
+        if (event.lastAssistantMessage && !event.stateOnly && event.origin !== 'local') {
+          this.saveReply(externalId, {
+            key: `turn:${event.paneKey}:${event.turnId}`,
+            turnId: event.turnId,
+            outcome: 'answered',
+            text: event.lastAssistantMessage
+          }, now)
+        }
         break
       case 'reply':
         this.saveReply(externalId, {
@@ -952,26 +952,6 @@ export class Store extends Database {
       case 'workers':
       case 'activity':
         break
-    }
-  }
-
-  /**
-   * Whether an event is about what goes on in a conversation now. Orca sends the ends of turns again after
-   * it was away, so they can be of the chat before, or of an earlier turn. Only a snapshot, or a turn
-   * newer than any before, gives a conversation that has a chat another one.
-   */
-  private isOfNow(externalId: string, event: Extract<ReadEvent, { paneKey: string }>): boolean {
-    const { pane_key: chat, has_chat: hasChat, last_turn: last } = this.conversation(externalId)
-    const sameChat = chat === event.paneKey || (chat === null && hasChat === 1)
-    switch (event.kind) {
-      case 'turn-started':
-        return event.at > last || (sameChat && event.at === last)
-      case 'turn-ended':
-        return sameChat && event.turnId >= last
-      case 'linked':
-        return sameChat || chat === null
-      default:
-        return sameChat
     }
   }
 
@@ -1023,10 +1003,6 @@ export class Store extends Database {
       prompt.promptId,
       Number(!!prompt.outlivesTurn)
     )
-    // Other words have taken the place of these. Late, or changed back: nobody can tell, so neither is open.
-    if (told) {
-      return
-    }
     this.run(
       `INSERT INTO prompts (external_id, prompt_id, pane_key, turn_id, body, open)
        VALUES (?, ?, ?, ?, ?, 1)`,
