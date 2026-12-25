@@ -151,7 +151,7 @@ class Connection {
         return
       }
       try {
-        if (message.type === 'events_api') {
+        if (message.type === 'events_api' || message.type === 'interactive') {
           keep(message.payload ?? {})
         }
       } catch (error) {

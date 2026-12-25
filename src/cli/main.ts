@@ -6,6 +6,7 @@ import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot } from '../slack/bot.js'
 import { checkChannels, checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
 import { SlackStore } from '../store/slack-store.js'
+import { NewerDatabase } from '../store/database.js'
 import { Refused, Store, type SlackApp } from '../store/store.js'
 
 const USAGE = `orca-connector: an unofficial connector server for Orca
@@ -26,8 +27,8 @@ const USAGE = `orca-connector: an unofficial connector server for Orca
 
 To try a bot without Slack:
   send <bot id> --as <user id> [--conversation <id>] <text>
-  answer <conversation> --as <user id> --option <id> [--prompt <id>]
-  stop <conversation> --as <user id>
+  answer <conversation> --as <owner's id> --option <id> [--prompt <id>]
+  stop <conversation> --as <owner's id>
   show <bot id> [--conversation <id>]    deliveries, open prompts and replies
 
 Every command takes --db <file> (default orca-connector.db, or $ORCA_CONNECTOR_DB). Slack tokens are kept
@@ -276,7 +277,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
 try {
   await run()
 } catch (error) {
-  const known = error instanceof Refused || (error as NodeJS.ErrnoException).code?.startsWith('ERR_PARSE_ARGS')
+  const known =
+    error instanceof Refused || error instanceof NewerDatabase || (error as NodeJS.ErrnoException).code?.startsWith('ERR_PARSE_ARGS')
   console.error(known ? (error as Error).message : error)
   process.exitCode = 1
 }

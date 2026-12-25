@@ -5,13 +5,39 @@ import { ConnectorConversationSchema } from '../contract/connector-wire-scalars.
 import { EpochMsSchema, OpaqueIdSchema } from '../contract/wire-scalars.js'
 import type { ReadEvent } from '../store/store.js'
 
+const [Approval, Question, Unsupported] = ConnectorPendingPromptSchema.options
+/**
+ * A prompt with fields Orca's own contract doesn't have; a build of Orca can add them. `command`: what an
+ * approval would run, whole and unchanged, or absent. `cwd`: the folder it would run in. `intent`: what an
+ * option means. What can't be read is as good as absent, or for `cwd` blank: then the question is answered
+ * in Orca.
+ */
+const PromptSchema = z.discriminatedUnion('kind', [
+  Approval.extend({
+    command: z.string().optional().catch(undefined),
+    cwd: z.string().optional().catch(''),
+    options: z.array(
+      Approval.shape.options.element.extend({
+        intent: z
+          .enum(['allow_once', 'allow_always', 'reject_once', 'reject_always'])
+          .optional()
+          .catch(undefined)
+      })
+    )
+  }),
+  Question,
+  Unsupported
+])
+export type Prompt = z.infer<typeof PromptSchema>
+
+const Prompted = z.object({ prompt: PromptSchema })
 const Snapshot = z.object({ kind: z.literal('snapshot'), conversations: z.array(z.unknown()) })
 const SnapshotEntry = z.object({
   conversation: ConnectorConversationSchema,
   paneKey: OpaqueIdSchema,
   working: z.boolean(),
   turnId: EpochMsSchema.optional().catch(undefined),
-  prompt: ConnectorPendingPromptSchema.nullable().optional().catch(undefined)
+  prompt: PromptSchema.nullable().optional().catch(undefined)
 })
 
 /** Reads a batch one event at a time, and a snapshot one conversation at a time, dropping only what is
@@ -23,7 +49,7 @@ export function readEvents(raw: readonly unknown[]): { events: ReadEvent[]; drop
     if (!snapshot.success) {
       const event = ConnectorEventSchema.safeParse(item)
       if (event.success && event.data.kind !== 'snapshot') {
-        return [event.data]
+        return [event.data.kind === 'prompt' ? { ...event.data, ...Prompted.parse(item) } : event.data]
       }
       dropped++
       return []

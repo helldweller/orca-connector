@@ -236,9 +236,9 @@ test('a bot is woken only while its computer lists it and its Slack is connected
   assert.deepEqual(await orca.deliveries(), [])
 })
 
-test('a press answers its prompt, a stop names its turn, and both need access', async (t) => {
+test('a press answers its prompt, a stop names its turn, and both are for the owner alone', async (t) => {
   const server = await startServer(t)
-  const orca = await connectOrca(server)
+  const orca = await connectOrca(server, [MEMBER])
   const { conversation } = server.ask('push it')
   const [start] = await orca.deliveries()
   await orca.accept(start!)
@@ -259,8 +259,10 @@ test('a press answers its prompt, a stop names its turn, and both need access', 
   )
   const now = Date.now()
   const press = { conversation, userId: OWNER, optionId: 'allow_once' }
-  assert.throws(() => server.store.answer({ ...press, userId: STRANGER }, now), /may not ask/)
-  assert.throws(() => server.store.cancel(conversation, STRANGER, now), /may not ask/)
+  for (const userId of [STRANGER, MEMBER]) {
+    assert.throws(() => server.store.answer({ ...press, userId }, now), /only the owner/)
+    assert.throws(() => server.store.cancel(conversation, userId, now), /only the owner/)
+  }
   assert.throws(() => server.store.answer({ ...press, optionId: 'allow_all' }, now), /no open prompt/)
 
   // Two prompts with the same options: a press has to say which.
@@ -277,4 +279,35 @@ test('a press answers its prompt, a stop names its turn, and both need access', 
   server.store.cancel(conversation, OWNER, now)
   const [cancel] = await orca.deliveries()
   assert.deepEqual([cancel?.kind, cancel?.turnId], ['cancel', 1_800_000_001_000])
+
+  // They aren't messages, of which one person can send 30 in a while.
+  for (let sent = 1; sent < 30; sent++) {
+    server.ask('more', conversation)
+  }
+  assert.throws(() => server.ask('one too many', conversation), /too many/)
+
+  await orca.events({ ...pane, kind: 'prompt', prompt: prompt('item-3') })
+  await orca.call('DELETE', '/v1/connector/bots/bot-1/slack')
+  assert.throws(() => server.store.answer(press, now), /not connected/)
+  assert.throws(() => server.store.cancel(conversation, OWNER, now), /not connected/)
+})
+
+test('one past its time is not handed out again, and its late result still counts', async (t) => {
+  const server = await startServer(t)
+  const orca = await connectOrca(server)
+  const { conversation } = server.ask('push it')
+  const [start] = await orca.deliveries()
+  await orca.accept(start!)
+  const prompt = { kind: 'approval', promptId: 'p', tool: 'Bash', options: [{ id: 'once', label: 'Allow once' }] }
+  await orca.events(
+    { conversation: start!.conversation, paneKey: 'chat:1', kind: 'turn-started', at: 1_800_000_001_000 },
+    { conversation: start!.conversation, paneKey: 'chat:1', kind: 'prompt', prompt }
+  )
+  server.store.answer({ conversation, userId: OWNER, optionId: 'once' }, server.now())
+  const [answer] = await orca.deliveries()
+  server.clock.ahead += 5 * 60_000 + 1_000
+  assert.deepEqual(await orca.deliveries(), [])
+  await orca.accept(answer!)
+  assert.deepEqual(server.states(conversation), ['start done', 'answer done'])
+  assert.deepEqual(server.store.show('bot-1')[0]!.openPrompts, [])
 })

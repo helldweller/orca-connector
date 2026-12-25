@@ -42,6 +42,11 @@ export type RefusalCode =
   | 'not_listed'
   | 'bad_length'
   | 'too_many'
+  | 'owner_only'
+  | 'closed'
+  | 'not_running'
+  | 'already'
+  | 'late'
   | 'other'
 
 /** A request the store turns down; `message` is for the person at the command line. */
@@ -105,6 +110,7 @@ type Conversation = {
   external_id: string
   bot_id: string
   has_chat: number
+  pane_key: string | null
   turn_id: number | null
   channel: string | null
 }
@@ -115,6 +121,7 @@ type Delivery = {
   author: string
   state: string
   slack_ts: string | null
+  prompt: number | null
 }
 
 export class Store extends Database {
@@ -244,7 +251,18 @@ export class Store extends Database {
     )
   }
 
-  /** The one check of who may wake, answer or stop a bot. Orca trusts it and asks no one again. */
+  /** Answering and stopping are the owner's alone: an answer can let the agent run a command. */
+  private admitOwner(botId: string, userId: string): void {
+    const bot = this.bot(botId)
+    if (bot?.owner !== userId) {
+      throw new Refused(`only the owner of ${botId} may answer or stop it`, 'owner_only')
+    }
+    if (!bot.connected) {
+      throw new Refused(`${botId} is not connected`, 'not_connected')
+    }
+  }
+
+  /** The one check of who may wake a bot. Orca trusts it and asks no one again. */
   private admit(botId: string, userId: string): { bot: Bot; role: ConnectorAsker['role'] } {
     const bot = this.bot(botId)
     if (!bot) {
@@ -301,7 +319,7 @@ export class Store extends Database {
       }
       const { recent } = this.get<{ recent: number }>(
         `SELECT count(*) AS recent FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
-         WHERE c.bot_id = ? AND d.author = ? AND (d.created_at > ? OR d.state IN ('queued', 'leased'))`,
+         WHERE c.bot_id = ? AND d.author = ? AND d.kind IN ('start', 'send') AND (d.created_at > ? OR d.state IN ('queued', 'leased'))`,
         botId,
         userId,
         now - RECENT_MS
@@ -378,68 +396,105 @@ export class Store extends Database {
     })
   }
 
-  /** Queues a press on an open prompt's option. */
+  /** Queues a press on an open prompt's option. `expiresAt`: when it is too late to hand it over. */
   answer(
     press: {
       conversation: string
       userId: string
       optionId: string
       promptId?: string | undefined
+      pressedAt?: number
     },
-    now: number
+    now: number,
+    expiresAt = now + CONNECTOR_LIMITS.deliveryTtlMs
   ): string {
     return this.tx(() => {
-      const { conversation, userId, optionId, promptId } = press
-      this.admit(this.botIdOf(conversation), userId)
-      const offers = this.all<{ body: string }>(
-        'SELECT body FROM prompts WHERE external_id = ? AND open = 1',
+      const { conversation, userId, optionId, promptId, pressedAt = now } = press
+      const { bot_id: botId, channel } = this.conversation(conversation)
+      this.admitOwner(botId, userId)
+      const offers = this.all<{ id: number; body: string; underWay: number }>(
+        `SELECT id, body, EXISTS (SELECT 1 FROM deliveries d WHERE d.prompt = prompts.id
+           AND d.state IN ('queued', 'leased', 'received')) AS underWay
+         FROM prompts WHERE external_id = ? AND open = 1`,
         conversation
       )
-        .map(({ body }) => JSON.parse(body) as ConnectorPendingPrompt)
+        .map(({ id, body, underWay }) => ({ ...(JSON.parse(body) as ConnectorPendingPrompt), id, underWay }))
         .filter(
           (prompt) =>
             optionsOf(prompt).includes(optionId) && (!promptId || prompt.promptId === promptId)
         )
       const [prompt] = offers
       if (!prompt) {
-        throw new Refused(`no open prompt in ${conversation} offers ${optionId}`)
+        throw new Refused(`no open prompt in ${conversation} offers ${optionId}`, 'closed')
       }
       // Never guess: one of them may approve another command.
       if (offers.length > 1) {
         throw new Refused(`several open prompts offer ${optionId}; name one with --prompt`)
       }
+      if (prompt.underWay) {
+        throw new Refused(`that prompt is being answered already`, 'already')
+      }
       return this.enqueue(
         conversation,
         userId,
-        { kind: 'answer', promptId: prompt.promptId, optionId },
-        now + CONNECTOR_LIMITS.deliveryTtlMs,
-        { now }
+        {
+          kind: 'answer',
+          promptId: prompt.promptId,
+          optionId,
+          // Orca makes a message of this answer, and without its author the agent takes it for a stranger's.
+          ...(prompt.outlivesTurn && prompt.kind === 'question'
+            ? {
+                asker: {
+                  userId,
+                  role: 'owner',
+                  place: {
+                    kind: channel?.startsWith('D') ? 'direct_message' : 'channel',
+                    id: channel ?? TEST_CHANNEL_ID
+                  },
+                  text: prompt.options.find(({ id }) => id === optionId)?.label.trim() || optionId,
+                  context: []
+                },
+                askedAt: pressedAt
+              }
+            : {})
+        },
+        expiresAt,
+        { now, prompt: prompt.id }
       )
     })
   }
 
-  /** Queues a stop for the running turn. */
-  cancel(externalId: string, userId: string, now: number): string {
+  /** Queues a stop for the running turn; with `meant`, as `TURN` names one, only if that one still runs. */
+  cancel(
+    externalId: string,
+    userId: string,
+    now: number,
+    meant?: string,
+    expiresAt = now + CONNECTOR_LIMITS.deliveryTtlMs
+  ): string {
     return this.tx(() => {
-      this.admit(this.botIdOf(externalId), userId)
-      const turnId = this.get<Conversation>(
-        'SELECT * FROM conversations WHERE external_id = ?',
+      this.admitOwner(this.botIdOf(externalId), userId)
+      const { turn_id: turnId, turn } = this.get<Conversation & { turn: string | null }>(
+        `SELECT c.*, ${TURN} AS turn FROM conversations c WHERE external_id = ?`,
         externalId
-      )?.turn_id
-      if (turnId == null) {
-        throw new Refused(`no turn is running in ${externalId}`)
+      )!
+      if (turnId === null || (meant !== undefined && meant !== turn)) {
+        throw new Refused(`no turn is running in ${externalId}`, 'not_running')
+      }
+      if (this.get(`SELECT 1 FROM conversations c WHERE c.external_id = ? AND ${STOPPING}`, externalId)) {
+        throw new Refused(`${externalId} is stopping already`, 'already')
       }
       return this.enqueue(
         externalId,
         userId,
         { kind: 'cancel', turnId },
-        now + CONNECTOR_LIMITS.deliveryTtlMs,
+        expiresAt,
         { now }
       )
     })
   }
 
-  private botIdOf(externalId: string): string {
+  private conversation(externalId: string): Conversation {
     const row = this.get<Conversation>(
       'SELECT * FROM conversations WHERE external_id = ?',
       externalId
@@ -447,7 +502,11 @@ export class Store extends Database {
     if (!row) {
       throw new Refused(`no conversation ${externalId}`)
     }
-    return row.bot_id
+    return row
+  }
+
+  private botIdOf(externalId: string): string {
+    return this.conversation(externalId).bot_id
   }
 
   /** Named as a Slack thread is, since Orca reads the workspace, channel and thread out of the id. */
@@ -460,13 +519,13 @@ export class Store extends Database {
   }
 
   /** `at`: the place in the conversation's order a replacement takes over. `slackTs`: the message that
-   *  asked, which shows how the request goes. */
+   *  asked, which shows how the request goes. `prompt`: the question an answer is for. */
   private enqueue(
     externalId: string,
     author: string,
     work: Record<string, unknown> & { kind: string },
     expiresAt: number,
-    more: { now: number; at?: number; slackTs?: string | null | undefined }
+    more: { now: number; at?: number; slackTs?: string | null | undefined; prompt?: number }
   ): string {
     const seq =
       more.at ??
@@ -476,15 +535,16 @@ export class Store extends Database {
       )!.next
     const delivery = ConnectorDeliverySchema.parse({
       ...work,
-      deliveryId: randomUUID(),
+      // Orca sends the answers it kept in the order of these ids, so they sort as the messages came.
+      deliveryId: `${String(seq).padStart(10, '0')}-${randomUUID()}`,
       seq,
       expiresAt,
       conversation: { source: 'slack', externalId }
     })
     this.run(
       `INSERT INTO deliveries
-         (id, external_id, seq, kind, author, body, state, expires_at, created_at, slack_ts)
-       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?)`,
+         (id, external_id, seq, kind, author, body, state, expires_at, created_at, slack_ts, prompt)
+       VALUES (?, ?, ?, ?, ?, ?, 'queued', ?, ?, ?, ?)`,
       delivery.deliveryId,
       externalId,
       seq,
@@ -493,7 +553,8 @@ export class Store extends Database {
       JSON.stringify(delivery),
       expiresAt,
       more.now,
-      more.slackTs ?? null
+      more.slackTs ?? null,
+      more.prompt ?? null
     )
     return delivery.deliveryId
   }
@@ -595,15 +656,17 @@ export class Store extends Database {
             computerId
           )
         : []
-      // One conversation's deliveries go one at a time: the next once the last is received or over.
+      // One conversation's deliveries go one at a time: the next once the last is received or over. One past
+      // its time may be with its computer, so its result is waited for, but it isn't handed out again.
       const rows = this.all<{ id: string; body: string }>(
         `SELECT d.id, d.body FROM deliveries d ${mine}
-         WHERE b.connected = 1 AND b.agent IS NOT NULL
+         WHERE b.connected = 1 AND b.agent IS NOT NULL AND d.expires_at > ?
            AND (d.state = 'queued' OR (d.state = 'leased' AND d.leased_until <= ?))
            AND NOT EXISTS (SELECT 1 FROM deliveries e WHERE e.external_id = d.external_id
              AND e.seq < d.seq AND e.state IN ('queued', 'leased'))
          ORDER BY d.rowid LIMIT ?`,
         computerId,
+        now,
         now,
         CONNECTOR_LIMITS.maxDeliveriesPerPoll
       )
@@ -670,8 +733,15 @@ export class Store extends Database {
       this.run('UPDATE conversations SET has_chat = 1 WHERE external_id = ?', externalId)
     }
     // Orca doesn't report an answer it took from here, so the prompt closes on the answer's own result.
-    if (delivery.kind === 'answer' && (accepted || reason === 'prompt_not_pending')) {
-      this.closePrompt(externalId, delivery.promptId)
+    if (row.prompt !== null && (accepted || reason === 'prompt_not_pending')) {
+      this.closePrompt(row.prompt, accepted ? 'answered' : 'gone')
+      // Where no turn waited for it, the answer starts one, shown and stopped like a message's: the card
+      // stands for that message.
+      this.run(
+        `UPDATE deliveries SET slack_ts = (SELECT s.ts FROM slack_posts s JOIN prompts p ON s.key = 'prompt:' || p.id
+           WHERE p.id = deliveries.prompt AND p.closed = 'answered' AND ${OUTLIVES}) WHERE id = ?`,
+        row.id
+      )
     }
     if (delivery.kind !== 'start' && delivery.kind !== 'send') {
       return
@@ -723,10 +793,9 @@ export class Store extends Database {
       'UPDATE conversations SET has_chat = 0, pane_key = NULL, turn_id = NULL WHERE external_id = ?',
       externalId
     )
-    this.run('UPDATE prompts SET open = 0 WHERE external_id = ?', externalId)
+    this.closePrompts(externalId)
     this.run(
-      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL
-         AND kind IN ('start', 'send')`,
+      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL`,
       externalId
     )
   }
@@ -777,16 +846,28 @@ export class Store extends Database {
           continue
         }
         this.linked(externalId, paneKey)
+        const awaited = !!prompt && !prompt.outlivesTurn
         this.run(
           'UPDATE conversations SET turn_id = ? WHERE external_id = ?',
-          working ? (turnId ?? null) : null,
+          // A turn that waits for an answer is still running, though not at work.
+          working || awaited ? (turnId ?? null) : null,
           externalId
         )
         if (prompt !== undefined) {
-          this.run('UPDATE prompts SET open = 0 WHERE external_id = ?', externalId)
+          // Orca forgets a thread's turn and question when it restarts, though the agent still waits.
+          if (!prompt && !working) {
+            this.run(`UPDATE prompts SET open = 0, closed = 'lost' WHERE external_id = ? AND open = 1`, externalId)
+          }
+          // It has room for one question: one that is waited for hides one that isn't.
+          this.closePrompts(
+            externalId,
+            `prompt_id IS ? OR (? AND ${OUTLIVES})`,
+            prompt?.promptId ?? null,
+            Number(awaited)
+          )
         }
         if (prompt) {
-          this.openPrompt(externalId, prompt)
+          this.openPrompt(externalId, paneKey, prompt)
         }
       }
       return
@@ -801,14 +882,8 @@ export class Store extends Database {
         this.linked(externalId, event.paneKey)
         break
       case 'unlinked':
-        // A late one for a chat already replaced leaves the new chat linked.
-        if (
-          this.get(
-            'SELECT 1 FROM conversations WHERE external_id = ? AND coalesce(pane_key, ?2) = ?2',
-            externalId,
-            event.paneKey
-          )
-        ) {
+        // One for a chat already replaced leaves the new chat linked.
+        if ((this.conversation(externalId).pane_key ?? event.paneKey) === event.paneKey) {
           this.unlinked(externalId)
         }
         break
@@ -819,20 +894,36 @@ export class Store extends Database {
           event.at,
           externalId
         )
+        // Orca may say nothing more of what the turn before asked.
+        this.closePrompts(externalId, `turn_id IS ? OR ${OUTLIVES}`, event.at)
         break
       case 'prompt':
         if (event.answered) {
-          this.closePrompt(externalId, event.prompt.promptId)
+          // Asked twice in the same words, it may be the one before: then the owner answers in Orca.
+          const told = this.promptTold(externalId, event.paneKey, event.prompt)
+          if (told) {
+            this.closePrompt(told.id, 'elsewhere', event.answeredWith)
+          }
         } else {
-          this.openPrompt(externalId, event.prompt)
+          this.linked(externalId, event.paneKey)
+          this.openPrompt(externalId, event.paneKey, event.prompt)
         }
         break
       case 'turn-ended':
-        this.run(
-          'UPDATE conversations SET turn_id = NULL WHERE external_id = ? AND turn_id <= ?',
-          externalId,
-          event.turnId
-        )
+        // Its questions end with it, and Orca doesn't say so. Orca sends ends again after it was away, so one
+        // can be of an earlier turn or chat. When in doubt the question stays: Orca turns down a late answer.
+        if (
+          this.run(
+            `UPDATE conversations SET turn_id = NULL
+             WHERE external_id = ? AND pane_key = ? AND turn_id <= ?`,
+            externalId,
+            event.paneKey,
+            event.turnId
+          )
+        ) {
+          this.closePrompts(externalId, OUTLIVES)
+        }
+        // Its words are posted however late they come.
         // stateOnly: the answer comes as a reply. local: the owner typed in Orca, which stays there.
         if (event.lastAssistantMessage && !event.stateOnly && event.origin !== 'local') {
           this.saveReply(externalId, {
@@ -868,33 +959,94 @@ export class Store extends Database {
     }
   }
 
+  /** Another chat than before has none of that one's turns and questions. */
   private linked(externalId: string, paneKey: string): void {
     this.run(
-      'UPDATE conversations SET has_chat = 1, pane_key = ? WHERE external_id = ?',
+      `UPDATE conversations SET has_chat = 1, pane_key = ?1, turn_id = iif(pane_key IS ?1, turn_id, NULL)
+       WHERE external_id = ?2`,
       paneKey,
       externalId
     )
+    this.closePrompts(externalId, 'pane_key IS ?', paneKey)
   }
 
-  private openPrompt(externalId: string, prompt: ConnectorPendingPrompt): void {
+  /** The last time a chat asked a question in these words; with `turnId`, in that turn. */
+  private promptTold(externalId: string, paneKey: string, prompt: ConnectorPendingPrompt, turnId: number | null = null) {
+    return this.get<{ id: number; newest: number }>(
+      `SELECT id, id = (SELECT max(id) FROM prompts WHERE external_id = ?1 AND prompt_id = ?2) AS newest
+       FROM prompts WHERE external_id = ?1 AND prompt_id = ?2 AND pane_key = ?3 AND body = ?4
+         AND (?5 IS NULL OR turn_id IS ?5) ORDER BY id DESC LIMIT 1`,
+      externalId,
+      prompt.promptId,
+      paneKey,
+      JSON.stringify(prompt),
+      turnId
+    )
+  }
+
+  private openPrompt(externalId: string, paneKey: string, prompt: ConnectorPendingPrompt): void {
     // A question from work this conversation didn't ask for is not its people's to see.
     if (prompt.raisedBy === 'orca') {
       return
     }
+    const { turn_id: turnId } = this.conversation(externalId)
+    const told = this.promptTold(externalId, paneKey, prompt, prompt.outlivesTurn ? null : turnId)
+    if (told?.newest) {
+      // The same one, told again. Once answered it never opens again: this news is older than the answer.
+      this.run(
+        `UPDATE prompts SET open = 1, closed = NULL, shown = nullif(shown, 'final')
+         WHERE id = ? AND closed IN ('gone', 'lost')`,
+        told.id
+      )
+      return
+    }
+    // Of those that outlive their turn only the newest is open, and Orca doesn't say that it replaced one.
+    this.closePrompts(
+      externalId,
+      `prompt_id IS NOT ? AND NOT (? AND ${OUTLIVES})`,
+      prompt.promptId,
+      Number(!!prompt.outlivesTurn)
+    )
     this.run(
-      `INSERT INTO prompts (external_id, prompt_id, body, open) VALUES (?, ?, ?, 1)
-       ON CONFLICT DO UPDATE SET body = excluded.body, open = 1`,
+      `INSERT INTO prompts (external_id, prompt_id, pane_key, turn_id, body, open)
+       VALUES (?, ?, ?, ?, ?, 1)`,
       externalId,
       prompt.promptId,
+      paneKey,
+      turnId,
       JSON.stringify(prompt)
     )
   }
 
-  private closePrompt(externalId: string, promptId: string): void {
+  private closePrompt(id: number, closed: string, answeredWith?: string): void {
+    // The end of a turn can overtake the word that its question was answered from here.
     this.run(
-      'UPDATE prompts SET open = 0 WHERE external_id = ? AND prompt_id = ?',
+      `UPDATE prompts SET open = 0, closed = ?1, answered_with = ?2, shown = nullif(shown, 'final')
+       WHERE id = ?3 AND (open = 1 OR (?1 = 'answered' AND closed IN ('gone', 'lost')))`,
+      closed,
+      answeredWith ?? null,
+      id
+    )
+    this.takeBackAnswers('id = ?', id)
+  }
+
+  /** Closes a conversation's open questions, all but those that `keep` holds for. */
+  private closePrompts(externalId: string, keep = '0', ...values: (string | number | null)[]): void {
+    this.run(
+      `UPDATE prompts SET open = 0, closed = 'gone' WHERE external_id = ? AND open = 1 AND NOT (${keep})`,
       externalId,
-      promptId
+      ...values
+    )
+    this.takeBackAnswers('external_id = ?', externalId)
+  }
+
+  /** Takes back the answers still waiting for questions that are closed. One that is with its computer
+   *  already may have been given all the same, and its result still counts. */
+  private takeBackAnswers(of: string, value: string | number): void {
+    this.run(
+      `UPDATE deliveries SET state = 'blocked', ended = 'blocked' WHERE state IN ('queued', 'leased')
+         AND prompt IN (SELECT id FROM prompts WHERE ${of} AND open = 0)`,
+      value
     )
   }
 
@@ -1016,6 +1168,18 @@ function slackLinks(teamId: string, { channel, threadTs, ts }: SlackSource) {
 
 const roleOf = (bot: Bot, userId: string): ConnectorAsker['role'] =>
   userId === bot.owner ? 'owner' : 'member'
+
+/** SQL for a question the agent doesn't wait for: it stays when the turn ends, and any words answer it. */
+const OUTLIVES = `coalesce(body ->> 'outlivesTurn', 0)`
+
+/** SQL that names the running turn of a conversation `c`; null without one. Turns are numbered by when they
+ *  began, which two chats can have in common. */
+export const TURN = `c.turn_id || ':' || c.pane_key`
+
+/** SQL for a conversation `c` whose running turn was told to stop. */
+export const STOPPING = `EXISTS (SELECT 1 FROM deliveries x WHERE x.external_id = c.external_id
+  AND x.kind = 'cancel' AND x.body ->> 'turnId' = c.turn_id AND (x.state IN ('queued', 'leased', 'received')
+    OR (x.state = 'done' AND x.result ->> 'outcome' = 'accepted')))`
 
 const optionsOf = (prompt: ConnectorPendingPrompt): string[] =>
   prompt.kind === 'unsupported' ? [] : prompt.options.map((option) => option.id)

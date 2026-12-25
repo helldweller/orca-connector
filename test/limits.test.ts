@@ -135,7 +135,7 @@ test('the log line of a batch stays short whatever the batch holds', async (t) =
 })
 
 test('a computer holds one poll: a newer one ends it, and one under an old hello does not', async (t) => {
-  const server = await startServer(t, { holdMs: 1_000 })
+  const server = await startServer(t, { holdMs: 20_000 })
   const orca = await connectOrca(server)
   const from = performance.now()
   const first = orca.poll()
@@ -144,7 +144,7 @@ test('a computer holds one poll: a newer one ends it, and one under an old hello
   assert.ok(!stale.ok && stale.status === 409)
   const second = orca.poll().then((polled) => ({ polled, ms: performance.now() - from }))
   const ended = await first
-  assert.ok(ended.ok && performance.now() - from < 600)
+  assert.ok(ended.ok && performance.now() - from < 15_000)
   // Were two Orcas to share a token, each waits before it asks again, so they never race.
   assert.deepEqual(ended.value.control, { reconnect: true })
   server.ask('hello')

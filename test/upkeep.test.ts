@@ -81,3 +81,47 @@ test('a database of the first version is brought up to date', (t) => {
     store.close()
   }
 })
+
+test('answers and stops an earlier version left are taken back, also after a step back', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-connector-back-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  const path = join(dir, 'back.db')
+  const raw = (run: (db: DatabaseSync) => void): void => {
+    const db = new DatabaseSync(path)
+    run(db)
+    db.close()
+  }
+  const add = (id: string, kind: string, author = OWNER) => `INSERT INTO deliveries
+    (id, external_id, seq, kind, author, body, state, expires_at)
+    VALUES ('${id}', 'c', 1, '${kind}', '${author}', '{"promptId":"p","turnId":5}', 'queued', ${Date.now() + DAY});`
+  const states = (store: Store) =>
+    store.show('bot-1')[0]!.deliveries.map(({ id, state }) => `${id} ${state}`).sort()
+  const ask = `INSERT INTO prompts (external_id, prompt_id, body, open)
+    VALUES ('c', 'p', '{"kind":"approval","promptId":"p","options":[{"id":"once"}]}', 1)
+    ON CONFLICT DO UPDATE SET body = excluded.body, open = 1;`
+  raw((db) =>
+    db.exec(`${FIRST_SCHEMA}
+      INSERT INTO computers (name) VALUES ('desk');
+      INSERT INTO bots (id, computer_id, owner, agent, connected) VALUES ('bot-1', 1, '${OWNER}', 'claude', 1);
+      INSERT INTO conversations (external_id, bot_id, has_chat, turn_id) VALUES ('c', 'bot-1', 1, 5);
+      ${ask} ${add('a1', 'answer')} ${add('a2', 'answer')} ${add('a3', 'answer', 'U0MEMBER')}
+      ${add('stop', 'cancel')} ${add('words', 'send')}`)
+  )
+  const left = ['a1 blocked', 'a2 blocked', 'a3 blocked', 'stop blocked', 'words queued']
+  let store = new Store(path)
+  assert.deepEqual(states(store), left)
+  // The question is still open, and can be answered by the rules of this version.
+  store.answer({ conversation: 'c', userId: OWNER, optionId: 'once' }, Date.now())
+  store.close()
+  // The version before opened the file again and put its own number on it.
+  raw((db) => db.exec(`PRAGMA user_version = 1; DELETE FROM deliveries WHERE id NOT IN ('a1', 'a2', 'a3', 'stop', 'words');
+    ${ask} ${add('b1', 'answer', 'U0MEMBER')}`))
+  store = new Store(path)
+  assert.deepEqual(states(store), [...left.slice(0, 3), 'b1 blocked', ...left.slice(3)])
+  assert.equal(store.show('bot-1')[0]!.openPrompts.length, 1)
+  store.close()
+  // One made by a later version isn't touched.
+  raw((db) => db.exec('PRAGMA user_version = 99'))
+  assert.throws(() => new Store(path), /newer version/)
+  raw((db) => assert.equal(db.prepare('PRAGMA user_version').get()!.user_version, 99))
+})

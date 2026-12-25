@@ -4,14 +4,15 @@ A small server that [Orca](https://github.com/stablyai/orca) can use in place of
 service, so messages for your bots go through a machine you run. It connects bots to Slack.
 
 > **Unofficial.** This project is not made or supported by the makers of Orca or Slack. It speaks Orca's
-> internal connector protocol, which can change in any release. It is written against Orca v1.4.321.
+> internal connector protocol, which can change in any release. It is written against Orca v1.4.322
+> and also works with v1.4.321.
 
-> **Early.** Slack works in words: mentions, threads, direct messages, answers. Buttons, files,
+> **Early.** Mentions, threads, direct messages, answers, and buttons for questions and Stop work. Files,
 > `orca slack` commands and Slack automations don't work yet.
 
 Orca itself has no setting for another connector server. You need a build of Orca that sends its
-connector requests to an address of your choice, with a token issued here. This repository doesn't
-include one.
+connector requests to an address of your choice, with a token issued here, such as
+[helldweller/orca](https://github.com/helldweller/orca), an unofficial fork based on Orca v1.4.322.
 
 ## Run it
 
@@ -75,7 +76,8 @@ Each bot needs its own Slack app.
    starts asking for messages only after this step.
 6. Invite the bot to its channel: `/invite @My Orca bot`.
 
-Restart the server after `slack add` or `slack remove`.
+Restart the server after `slack add` or `slack remove`. If you made the app before there were buttons, turn
+on Interactivity & Shortcuts in its settings; it needs no address and no new token.
 
 | Permission | What it is for |
 | --- | --- |
@@ -98,8 +100,28 @@ names the permission to add. Install the app again after adding it.
 - Mention the bot to start. It answers in the thread, and goes on there without another mention. Direct
   messages need none.
 - In a thread, the agent is also given what was said before, marked by who may ask it and who may not.
-- "Working on it…" goes once there is an answer. An ending without one is said in words.
-- When the agent asks for a decision, the thread says so. Answer it in Orca.
+- "Working on it…" goes once there is an answer. An ending without one is said in words. Its **Stop** button
+  is there once Orca says which turn runs, and stops that one and no later one.
+- When the agent asks for permission or a choice, the thread shows the question with a button for each
+  option. Once it is answered, in Slack or in Orca, or its turn is over, the buttons go and the message says
+  what was chosen and by whom. One that changes, or is asked again in a later turn, gets a new message; the
+  buttons of the old one do nothing.
+- When Orca restarts while the agent waits for an answer, it doesn't tell this server of the question again.
+  The buttons go, and the message says to check in Orca. Once it is answered there, the thread gets the
+  agent's answer.
+- Words never answer a question the agent waits for. "Yes" in the thread is a message like any other: Orca
+  keeps it until the question is closed, then gives it to the agent.
+- Some agents ask and go on. Such a question stays open when the turn ends, and the next message to the bot
+  in its thread, from anyone who may ask, answers it as a button does. The card says so.
+- A permission can be given from Slack only when Orca sends the whole command, in a field that Orca itself
+  doesn't have yet (see [What Orca can call](#what-orca-can-call)). Without it the thread only says that the
+  agent asks, and the owner answers in Orca. The command stands apart from what the agent says about it, and
+  characters that would hide part of it are written out.
+- Only "once" and "no" can be chosen from Slack. A lasting permission covers more than the card shows, so it
+  is given in Orca.
+- A question whose choices look the same, or are too long to show, is answered in Orca too.
+- An answer or a stop that Orca doesn't take within five minutes of the press does nothing. If nobody can
+  tell whether an answer arrived, the card says so.
 - A bot's words never notify a whole channel or a user group.
 
 ## Who can wake a bot
@@ -116,6 +138,9 @@ A bot can run commands on its computer, and Orca trusts this server to decide wh
   with Slack first. Taking one away, or going back to `--only-owner`, asks nothing and works offline.
 - A channel shared with another company, or a group direct message, is never heard and never answered. If
   Slack doesn't say what a channel is, the answer waits.
+- Only the owner can press the buttons, whoever else may ask. The server goes by who Slack says pressed, and
+  checks again that they are a full member, are in the channel, and that the bot is still allowed there.
+  Anyone else gets a note only they can see.
 - Anyone else who mentions the bot gets a short note only they can see. What they wrote isn't stored; the
   agent may later read it in the thread, marked as from someone without access.
 - Someone who loses access, or a bot that is disconnected, also loses the messages that are still waiting.
@@ -170,11 +195,20 @@ you give such a bot a real Slack app, remove the made-up workspace from it in Or
 The hello announces `threads.owner`, `answers.long` and `replies.outbox`. Orca turns down anything else
 by itself. Automation triggers, webhooks, bot sharing, GitHub, Linear and Discord are not supported.
 
+Three optional fields of a `prompt` of the kind `approval` aren't in Orca's contract. Without the first and
+the last a permission is answered in Orca, never from Slack:
+
+- `command`: what would run if it is allowed, whole and unchanged. It must be left out when it was cut, or
+  when something it doesn't say changes what would happen.
+- `cwd`: the folder it would run in. It is shown beside the command.
+- `options[].intent`: `allow_once`, `allow_always`, `reject_once` or `reject_always`. Only the options that
+  hold once get a button.
+
 ## Develop
 
 ```sh
 npm test
-scripts/update-contract.sh v1.4.321
+scripts/update-contract.sh v1.4.322
 ```
 
 The tests run against a stand-in for Slack and one for Orca. `src/contract/` holds protocol schemas copied
