@@ -40,8 +40,7 @@ export class FakeOrca {
     >
   }
 
-  /** `linked`: the conversations its snapshot lists, as the first events under the new hello. */
-  async hello(...linked: object[]): Promise<void> {
+  async hello(): Promise<void> {
     const said = await this.call(
       'PUT',
       '/v1/connector/hello',
@@ -73,7 +72,7 @@ export class FakeOrca {
     this.helloRev = said.value.helloRev
     this.features = said.value.features
     this.seq = 0
-    await this.events({ kind: 'snapshot', conversations: linked })
+    await this.events({ kind: 'snapshot', conversations: [] })
   }
 
   poll() {

@@ -27,6 +27,7 @@ const MAX_LABEL = 75
 const MAX_SEEN_LABEL = 30
 const MAX_CHOICE = 500
 const MAX_WORDS = 2_500
+const TOO_LONG = 'It is too long to show here. Read and answer it in Orca.'
 
 const say = (text: string, style?: object) => ({ type: 'text', text, ...(style ? { style } : {}) })
 const line = (...elements: object[]) => ({ type: 'rich_text_section', elements })
@@ -78,6 +79,9 @@ function onlyInOrca(prompt: Prompt): string | null {
   if (prompt.kind === 'approval' && !(prompt.command?.trim() && (prompt.cwd ?? '.').trim())) {
     return "What it would run can't be shown here in full. Read and answer it in Orca."
   }
+  if (prompt.kind === 'approval' && ownWords(prompt).length > MAX_WORDS) {
+    return TOO_LONG
+  }
   const choices = options.map(choiceOf)
   if (options.some(({ label }) => !seen(label)) || new Set(choices.map(seen)).size < choices.length) {
     return "Its choices can't be told apart here. Read and answer it in Orca."
@@ -87,7 +91,7 @@ function onlyInOrca(prompt: Prompt): string | null {
       ? plainly(prompt.command ?? '') + folder(prompt.cwd ?? '')
       : plainly(prompt.question)
   return choices.some((each) => each.length > MAX_CHOICE) || (asked + choices.join('')).length > MAX_WORDS
-    ? 'It is too long to show here. Read and answer it in Orca.'
+    ? TOO_LONG
     : null
 }
 
@@ -110,6 +114,17 @@ function besides(below: string): string | null {
   }
 }
 
+/** What the agent says of a permission. It writes the summary, and Orca adds the command to it: that is told
+ *  once, and by us. */
+function ownWords({ command = '', summary = '' }: Extract<Prompt, { kind: 'approval' }>): string {
+  const own = `\n\n${summary.replace(/(?:^|\n\n)(`{3,})\n([\s\S]*)\n\1$/, '\n\n$2')}`
+  const told = `\n\n${command.trim()}`
+  const at = own.lastIndexOf(told)
+  const below = at < 0 ? null : own.slice(at + told.length)
+  const more = below && besides(below)
+  return plainly((more === null ? summary : `${own.slice(0, at)}\n\n${more}`).trim())
+}
+
 const permission = (tool: string) => [
   say('The agent asks for permission: '),
   say(plainly(tool).replace(/\s+/g, ' ').slice(0, 200), BOLD)
@@ -125,21 +140,14 @@ function question(prompt: Prompt, away: boolean): object[] {
       ? [line(say('The agent asks: ', BOLD), say(plainly(prompt.question))), ...choices]
       : [line(say('The agent has a question.')), ...choices]
   }
-  // The agent writes the summary, and Orca adds the command to it: that is told once, and by us.
-  const { command = '' } = prompt
-  const own = `\n\n${prompt.summary?.replace(/(?:^|\n\n)(`{3,})\n([\s\S]*)\n\1$/, '\n\n$2') ?? ''}`
-  const told = `\n\n${command.trim()}`
-  const at = own.lastIndexOf(told)
-  const below = at < 0 ? null : own.slice(at + told.length)
-  const more = below && besides(below)
-  const words = more === null ? prompt.summary : `${own.slice(0, at)}\n\n${more}`
+  const words = ownWords(prompt)
   return [
     line(...permission(prompt.tool)),
     line(say('It would run:')),
-    { type: 'rich_text_preformatted', elements: [say(plainly(command))] },
+    { type: 'rich_text_preformatted', elements: [say(plainly(prompt.command ?? ''))] },
     ...(prompt.cwd === undefined ? [] : [line(say('In the folder: '), say(folder(prompt.cwd), { code: true }))]),
-    ...(words?.trim()
-      ? [line(say("The agent's own words:")), { type: 'rich_text_quote', elements: [say(plainly(words.trim()).slice(0, MAX_WORDS))] }]
+    ...(words
+      ? [line(say("The agent's own words:")), { type: 'rich_text_quote', elements: [say(words)] }]
       : []),
     ...choices
   ]

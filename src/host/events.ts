@@ -56,12 +56,10 @@ export function readEvents(raw: readonly unknown[]): { events: ReadEvent[]; drop
     }
     // As many as Orca puts in one, newest first.
     const listed = snapshot.data.conversations.slice(0, CONNECTOR_LIMITS.maxSnapshotConversations)
-    let whole = listed.length < CONNECTOR_LIMITS.maxSnapshotConversations
     const conversations = listed.flatMap((entry) => {
       const read = SnapshotEntry.safeParse(entry)
       if (!read.success) {
         dropped++
-        whole = false
         return []
       }
       const { conversation, paneKey, working, turnId, prompt } = read.data
@@ -69,7 +67,7 @@ export function readEvents(raw: readonly unknown[]): { events: ReadEvent[]; drop
         ? [{ externalId: conversation.externalId, paneKey, working, turnId, prompt }]
         : []
     })
-    return [{ kind: 'snapshot', conversations, whole }]
+    return [{ kind: 'snapshot', conversations }]
   })
   return { events, dropped }
 }
