@@ -681,7 +681,7 @@ export class SlackBot {
               ? { at: 'closed', unsure, lost }
               : answer?.under && chosen
                 ? { at: 'sending', ...chosen, unsure }
-                : { at: 'open', last: !answer ? 'none' : unsure ? 'unsure' : 'failed', away }
+                : { at: 'open', last: !answer ? 'none' : unsure ? 'unsure' : 'failed', away, stop: row.stop === 1 }
     const card = promptCard(prompt, state)
     const looks = looksOf(card)
     const posted = this.slack.post(key)

@@ -7,8 +7,9 @@ export type Card = { text: string; blocks: object[] }
 
 /** How a question stands. `unsure`: an answer was given from here, and nobody knows whether it arrived. */
 export type PromptState =
-  /** `last`: how a press before went. `away`: the owner isn't there to press anything. */
-  | { at: 'open'; last: 'none' | 'failed' | 'unsure'; away: boolean }
+  /** `last`: how a press before went. `away`: the owner isn't there to press anything. `stop`: the thread has
+   *  a Stop button now. */
+  | { at: 'open'; last: 'none' | 'failed' | 'unsure'; away: boolean; stop: boolean }
   | { at: 'sending' | 'answered'; choice: string; by: string; unsure?: boolean }
   | { at: 'elsewhere'; choice: string }
   /** `lost`: Orca no longer tells of it, but the agent may still wait. */
@@ -114,14 +115,17 @@ function question(prompt: Prompt, away: boolean): object[] {
   }
   // The agent writes the summary, and Orca adds the command to it: that is told once, and by us.
   const { command = '' } = prompt
-  const own = prompt.summary?.replace(/(?:^|\n\n)(`{3,})\n([\s\S]*)\n\1$/, (all, _, inner) => (inner.trim() === command.trim() ? '' : all))
+  const own = prompt.summary?.replace(/(?:^|\n\n)(`{3,})\n([\s\S]*)\n\1$/, '\n\n$2')
+  const words = `\n\n${own ?? ''}`.endsWith(`\n\n${command.trim()}`)
+    ? own!.slice(0, own!.length - command.trim().length)
+    : prompt.summary
   return [
     line(...permission(prompt.tool)),
     line(say('It would run:')),
     { type: 'rich_text_preformatted', elements: [say(plainly(command))] },
     ...(prompt.cwd === undefined ? [] : [line(say('In the folder: '), say(folder(prompt.cwd), { code: true }))]),
-    ...(own?.trim()
-      ? [line(say("The agent's own words:")), { type: 'rich_text_quote', elements: [say(plainly(own).slice(0, MAX_WORDS))] }]
+    ...(words?.trim()
+      ? [line(say("The agent's own words:")), { type: 'rich_text_quote', elements: [say(plainly(words.trim()).slice(0, MAX_WORDS))] }]
       : []),
     ...choices
   ]
@@ -151,6 +155,11 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
       const byWords = state.away
         ? 'Your next message here answers it.'
         : 'The next message to the bot here answers it too.'
+      // Some agents offer no "no": there is only the end of the turn.
+      const refusal =
+        prompt.kind === 'approval' && !offered(prompt).some((option) => 'intent' in option && option.intent === 'reject_once')
+          ? ` To refuse, ${state.stop ? 'press Stop or ' : ''}answer in Orca.`
+          : ''
       return card('The agent has a question.', [
         words(...asked),
         ...[...last, ...(elsewhere ? [elsewhere] : [])].map((each) => words(line(say(each)))),
@@ -168,7 +177,7 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
               hint(
                 takesWords(prompt)
                   ? `Only the bot's owner can press a button. ${byWords}`
-                  : "Only the bot's owner can answer. A message here is not an answer: it waits for one."
+                  : `Only the bot's owner can answer. A message here is not an answer: it waits for one.${refusal}`
               )
             ])
       ])

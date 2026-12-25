@@ -46,6 +46,8 @@ export type PromptRow = Thread & {
   closed: 'answered' | 'elsewhere' | 'gone' | 'lost' | null
   answeredWith: string | null
   shown: string | null
+  /** Whether "Working on it" has its Stop button in Slack now. */
+  stop: number
   /** Of the last answer given from here. */
   answer: { optionId: string; by: string; under: number; unsure: number } | null
 }
@@ -298,7 +300,8 @@ export class SlackStore {
     return this.store
       .all<Omit<PromptRow, 'answer'> & { optionId: string | null; by: string; under: number; unsure: number }>(
         `SELECT ${THREAD}, p.id, ${PROMPT_KEY} AS key, p.body, p.open, p.closed,
-           p.answered_with AS answeredWith, p.shown, d.body ->> 'optionId' AS optionId, d.author AS by,
+           p.answered_with AS answeredWith, p.shown,
+           c.status_on = 1 AND c.status_shown LIKE 'working:_%' AS stop, d.body ->> 'optionId' AS optionId, d.author AS by,
            d.state IN ('queued', 'leased', 'received') AS under,
            CASE WHEN d.state = 'done' THEN d.result ->> 'outcome' = 'unknown'
              WHEN p.open = 1 AND d.state IN ('queued', 'leased', 'received') THEN d.expires_at + ? < ?
