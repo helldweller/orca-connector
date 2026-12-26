@@ -139,12 +139,13 @@ git pull --ff-only &&
 docker compose up --build --wait
 ```
 
+If the copy fails, the server stays stopped. Run `docker compose start` to bring it back.
+
 ### Roll back
 
 Use the timestamp of the chosen archive and its matching image. The fresh project gets its own
 volume and keeps the original port and public URL. Use a new project name if retrying a failed
-restore. To move data from a test image with a different UID, restore into a fresh volume using
-the new image so files are extracted as its runtime user.
+restore.
 
 ```sh
 stamp='20261227T120000Z' &&
@@ -173,8 +174,9 @@ its data. The same UID on a Linux Docker host can also expose container data thr
 Keep the checkout, data and admin credentials out of the agents' reach. The connector needs
 outbound access only to `slack.com` and `*.slack.com` on port 443.
 
-Run these checks as the agent account. Ask the server operator for its host PID and replace
-`12345` with that PID. Use the same SSH targets and aliases available to the agent.
+Run these checks as the agent account. Ask the server operator for its host PID, shown by `docker
+compose top connector`, and replace `12345` with that PID. Use the same SSH targets and aliases
+available to the agent.
 
 ```sh
 id -nG "$(id -un)"
@@ -195,10 +197,11 @@ A timeout or an unavailable context proves little about what the agent can acces
 
 A stolen computer token from the Orca profile can read that computer's bot deliveries, impersonate
 it in replies and show a fake Slack approval card that gets the owner to approve a different
-command. A fork build that binds the approval button to the command rejects the substituted
-approval. Until you use such a build, protect the token as a credential that can authorize
-command execution. The token grants no direct access to other computers' bots, Slack credentials
-or the admin CLI. If it leaks, run `token revoke`, issue a replacement and update Orca.
+command. With `--allow-listed`, it can also add its holder to the list of people who may ask. A fork
+build that binds the approval button to the command rejects the substituted approval. Until you use
+such a build, protect the token as a credential that can authorize command execution. The token
+grants no direct access to other computers' bots, Slack credentials or the admin CLI. If it leaks,
+run `token revoke`, issue a replacement and update Orca.
 
 ## In Slack
 
@@ -214,7 +217,8 @@ or the admin CLI. If it leaks, run `token revoke`, issue a replacement and updat
   Look for `slack-caught-up` and `slack-catch-up-limited` in the log.
 - The owner can ask. Use `--allow-listed` to include people listed in Orca and `--only-owner` to revert.
   Guests, bots, deactivated accounts and external users are refused. Shared external channels and group
-  DMs are refused. `--channel dm` enables DMs. `slack limit` changes these limits without a restart.
+  DMs are refused. `slack limit` changes these limits without a restart. `--channel` replaces the whole
+  list, so name every place at once: `--channel C0123ABCD --channel dm` keeps the channel and DMs.
 - Logs hold IDs and outcomes. Messages and replies are kept for 7 days (`--keep-days`) and old
   data is pruned to stay within the database budget (`--max-db-mb`, default 500).
 
