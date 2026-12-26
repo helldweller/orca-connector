@@ -3,6 +3,5 @@
 !package.json
 !package-lock.json
 !tsconfig.json
-!src/
 !src/**/*.ts
 !src/contract/LICENSE

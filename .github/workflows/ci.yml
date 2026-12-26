@@ -33,9 +33,9 @@ jobs:
       - name: Check health, non-root CLI and persistent data
         run: |
           docker compose up --build --wait --wait-timeout 60
-          uid=$(docker compose exec -T connector id -u)
-          test "$uid" -gt 0
-          token=$(docker compose exec -T connector orca-connector token issue ci)
+          test "$(docker compose exec -T connector id -u)" -eq 10001
+          test "$(docker compose exec -T connector id -g)" -eq 10001
+          token=$(docker compose exec -T connector orca-connector token issue ci </dev/null)
 
           container=$(docker compose ps -q connector)
           docker compose stop
