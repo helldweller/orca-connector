@@ -101,7 +101,6 @@ CREATE TABLE slack_presses (
 ) STRICT;
 INSERT INTO slack_presses VALUES('bot-1','C0ROOM','1798301051.191001','1798301051.200005','U0OWNER','1800000000.000100','answer','once',1,1798301051201);
 PRAGMA writable_schema=ON;
-CREATE TABLE IF NOT EXISTS sqlite_sequence(name,seq);
 DELETE FROM sqlite_sequence;
 INSERT INTO sqlite_sequence VALUES('prompts',1);
 INSERT INTO sqlite_sequence VALUES('computers',1);
