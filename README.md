@@ -88,6 +88,7 @@ on Interactivity & Shortcuts in its settings; it needs no address and no new tok
 | `groups:history`, `groups:read` | Private channels: going on in a thread without a mention, reading what was said in it before, and checking before each answer that the channel isn't shared with another company and who is in it |
 | `channels:history`, `channels:read` | The same in public channels. Without them the bot doesn't work there |
 | `im:history` | Direct messages |
+| `im:read` (not in the manifest) | Optional: finding [what was missed](#after-a-stop) from someone who had never written to the bot directly |
 
 Slack sends an app every message of the channels it is in. This server drops those that aren't for the bot
 without storing or logging them.
@@ -124,6 +125,20 @@ names the permission to add. Install the app again after adding it.
 - An answer or a stop that Orca doesn't take within five minutes of the press does nothing. If nobody can
   tell whether an answer arrived, the card says so.
 - A bot's words never notify a whole channel or a user group.
+
+### After a stop
+
+Slack sends no event of what is written while the server is off or its connection is broken. So after each
+connection the server reads what it missed, and treats it as if it had just come: the same people may ask, in
+the same places, and a thread keeps its order.
+
+- It reads the channels the bot is in, the direct messages it was asked in before, and its threads of the last
+  7 days. A first mention inside a thread that is older than the stop isn't found; mention the bot again.
+- Nothing older than 24 hours is asked. The log says how much of it there was: `tooOld` of `slack-caught-up`.
+- An edited message counts as it reads now, a deleted one not at all.
+- Buttons pressed meanwhile are lost. Press again.
+- A bot new in Slack, or connected again in Orca, starts from that moment.
+- If the app lacks a permission for this, the log names it once, in `slack-catch-up-limited`. The rest works.
 
 ## Who can wake a bot
 

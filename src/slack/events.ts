@@ -2,6 +2,7 @@ import { z } from 'zod'
 import { BARE_MENTION_TEXT } from '../contract/delivery-messages.js'
 import type { InboxMessage, Press } from '../store/slack-store.js'
 import type { SlackApp } from '../store/store.js'
+import type { SlackAnswer } from './api.js'
 import { ANSWER_ACTION, STOP_ACTION } from './cards.js'
 
 const Id = z.string().regex(/^[A-Z][A-Z0-9]{1,31}$/)
@@ -53,7 +54,7 @@ export function readSlackEvent(
   app: SlackApp,
   asks: {
     mayAsk: (userId: string) => boolean
-    takesPart: (channel: string, thread: string) => boolean
+    takesPart: (channel: string, thread: string, ts: string) => boolean
   }
 ): Omit<InboxMessage, 'receivedAt'> | null {
   const read = Payload.safeParse(payload)
@@ -87,7 +88,7 @@ export function readSlackEvent(
   const mention = new RegExp(`[ \\t]?<@${app.botUserId}(?:\\|[^>]*)?>[ \\t]?`, 'g')
   const mentioned = event.text.search(mention) !== -1
   const threadTs = event.thread_ts && event.thread_ts !== ts ? event.thread_ts : null
-  if (!direct && !mentioned && !(threadTs && asks.takesPart(channel, threadTs))) {
+  if (!direct && !mentioned && !(threadTs && asks.takesPart(channel, threadTs, ts))) {
     return null
   }
   // In a channel shared with another company, people of both write: only this workspace's may ask.
@@ -120,6 +121,22 @@ export function readSlackEvent(
   }
   return { ...base, text: words || BARE_MENTION_TEXT }
 }
+
+/** When an event was written, by Slack's clock, whatever it says; null for anything else. */
+export function timeOf(payload: SlackAnswer, app: SlackApp): string | null {
+  const { type, ts } = payload.event ?? {}
+  const ours = payload.api_app_id === app.appId && (type === 'message' || type === 'app_mention')
+  return ours && Ts.safeParse(ts).success ? ts : null
+}
+
+/** Puts a message of Slack's history as the event it was. It is read as it stands now, so that it was
+ *  edited doesn't count. */
+export const asEvent = (message: SlackAnswer, app: SlackApp, channel: string): SlackAnswer => ({
+  type: 'event_callback',
+  api_app_id: app.appId,
+  team_id: app.teamId,
+  event: { ...message, type: 'message', channel, edited: undefined }
+})
 
 const Pressed = z.object({
   type: z.literal('block_actions'),

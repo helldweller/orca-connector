@@ -49,6 +49,7 @@ export async function startSlack(
       paceMs: 0,
       landMs: 50,
       backoffMs: 20,
+      readMs: 5,
       ...options.bot
     })
     bot.start()

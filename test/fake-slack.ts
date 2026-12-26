@@ -39,6 +39,10 @@ export class FakeSlack {
   members = [...this.users.keys()]
   /** What conversations.info says of a channel beside the usual. */
   readonly channels = new Map<string, object>()
+  /** Channels the bot was put out of. */
+  readonly left = new Set<string>()
+  /** The most messages in one answer. */
+  pageSize = 200
   messages: Message[] = []
   readonly ephemeral: { channel: string; user: string; text: string; thread_ts?: string }[] = []
   readonly reactions = new Map<string, string[]>()
@@ -51,7 +55,8 @@ export class FakeSlack {
   socketApp = APP
   scopes =
     'app_mentions:read,chat:write,groups:history,groups:read,im:history,reactions:write,users:read'
-  private clock = 1_800_000_000
+  // Ahead of the bot's first connection, so that what is written in a test is written after it.
+  private clock = Math.floor(Date.now() / 1000) + 10
   private envelopes = 0
   private readonly http = createServer((request, response) => void this.answer(request, response))
   private readonly wss = new WebSocketServer({ server: this.http })
@@ -227,6 +232,10 @@ export class FakeSlack {
     response.end(JSON.stringify(answer))
   }
 
+  private isPublic(channel: string): boolean {
+    return (this.channels.get(channel) as { is_private?: boolean } | undefined)?.is_private === false
+  }
+
   private handle(method: string, args: Record<string, string>): object {
     const { channel = '', ts = '', user = '', name = '', timestamp = '' } = args
     const no = (error: string) => ({ ok: false, error })
@@ -240,7 +249,7 @@ export class FakeSlack {
       case 'users.info':
         return this.users.has(user) ? { ok: true, user: this.users.get(user) } : no('user_not_found')
       case 'conversations.info': {
-        const info = { id: channel, is_member: true, is_private: true, ...this.channels.get(channel) }
+        const info = { id: channel, is_member: !this.left.has(channel), is_private: true, ...this.channels.get(channel) }
         const needed = info.is_private ? 'groups:read' : 'channels:read'
         return this.scopes.includes(needed)
           ? { ok: true, channel: info }
@@ -250,19 +259,63 @@ export class FakeSlack {
         return { ok: true, members: this.members }
       case 'conversations.replies':
       case 'conversations.history': {
-        const { oldest = '0', latest = '9' } = args
+        const { oldest = '0', latest = '9', cursor = '0', limit = '100' } = args
         const thread = method === 'conversations.replies' ? ts : undefined
-        const messages = this.messages.filter(
-          (each) =>
-            each.channel === channel &&
-            (thread ? each.ts === thread || each.thread_ts === thread : !each.thread_ts) &&
-            each.ts > oldest &&
-            each.ts < latest
-        )
-        if (args.include_all_metadata !== 'true') {
-          return { ok: true, messages: messages.map(({ metadata: _, ...message }) => message) }
+        const needed = channel.startsWith('D') ? 'im:history' : this.isPublic(channel) ? 'channels:history' : 'groups:history'
+        if (!this.scopes.includes(needed)) {
+          return { ...no('missing_scope'), needed }
         }
-        return { ok: true, messages }
+        if (this.left.has(channel)) {
+          return no(thread ? 'channel_not_found' : 'not_in_channel')
+        }
+        const here = this.messages
+          .filter((each) => each.channel === channel)
+          .sort((one, other) => (one.ts < other.ts ? -1 : 1))
+        const found = here.filter((each) =>
+          thread
+            ? each.ts === thread || (each.thread_ts === thread && each.ts > oldest && each.ts < latest)
+            : (!each.thread_ts || each.subtype === 'thread_broadcast') && each.ts > oldest && each.ts < latest
+        )
+        if (!thread) {
+          found.reverse()
+        }
+        const end = Number(cursor) + Math.min(Number(limit), this.pageSize)
+        const messages = found.slice(Number(cursor), end).map(({ metadata, channel_type: _, ...message }) => {
+          const replies = here.filter((each) => each.thread_ts === message.ts)
+          return {
+            team: TEAM,
+            ...message,
+            ...(args.include_all_metadata === 'true' && metadata ? { metadata } : {}),
+            ...(replies.length
+              ? { thread_ts: message.ts, reply_count: replies.length, latest_reply: replies.at(-1)!.ts }
+              : {})
+          }
+        })
+        const next_cursor = end < found.length ? String(end) : ''
+        return { ok: true, messages, has_more: next_cursor !== '', response_metadata: { next_cursor } }
+      }
+      case 'users.conversations': {
+        const scopeOf = { public_channel: 'channels:read', private_channel: 'groups:read', im: 'im:read' }
+        const types = args.types!.split(',') as (keyof typeof scopeOf)[]
+        const needed = types.map((type) => scopeOf[type]).find((scope) => !this.scopes.includes(scope))
+        if (needed) {
+          return { ...no('missing_scope'), needed }
+        }
+        const ids = new Set([CHANNEL, ...this.channels.keys(), ...this.messages.map((each) => each.channel)])
+        const channels = [...ids]
+          .filter((id) => !this.left.has(id))
+          .map((id) =>
+            id.startsWith('D')
+              ? { id, is_im: true, type: 'im' }
+              : {
+                  id,
+                  is_private: true,
+                  type: this.isPublic(id) ? 'public_channel' : 'private_channel',
+                  ...this.channels.get(id)
+                }
+          )
+          .filter(({ type }) => types.includes(type as never))
+        return { ok: true, channels }
       }
       case 'chat.postMessage': {
         const posted = this.write(BOT, args.markdown_text ?? args.text ?? '', {

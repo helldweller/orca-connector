@@ -18,6 +18,8 @@ export type SocketOptions = {
   appId: string
   /** Keeps an event for good, before Slack is told it arrived. Throwing leaves it for Slack to repeat. */
   keep: (payload: SlackAnswer) => void
+  /** Slack said hello on a new connection. Called before any event of it is kept. */
+  connected: () => void
   log: (event: string, facts: Record<string, string | number | undefined>) => void
   signal: AbortSignal
   silentForMs?: number
@@ -106,7 +108,7 @@ class Connection {
   }
 
   constructor(url: string, options: SocketOptions) {
-    const { appId, keep, log, signal, silentForMs = SILENT_FOR_MS } = options
+    const { appId, keep, connected, log, signal, silentForMs = SILENT_FOR_MS } = options
     const hello = Promise.withResolvers<void>()
     const over = Promise.withResolvers<string>()
     this.ready = hello.promise
@@ -138,6 +140,7 @@ class Connection {
       switch (message.type) {
         case 'hello':
           if (message.connection_info?.app_id === appId) {
+            connected()
             hello.resolve()
           } else {
             end('wrong_app')
