@@ -591,7 +591,7 @@ class Action {
       if (error instanceof SlackError && BARRED[error.code]) {
         throw new Refusal('not_allowed', BARRED[error.code]!)
       }
-      if (error instanceof SlackError && error.code === 'post_without_key') {
+      if (error instanceof SlackError && ['post_without_key', 'post_not_found'].includes(error.code)) {
         throw UNCERTAIN
       }
       throw error

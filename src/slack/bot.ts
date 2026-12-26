@@ -1209,7 +1209,8 @@ export class SlackBot {
    * Posts a message once, however often it is called for one key. Slack has no way to repeat a post
    * safely, so one whose result was lost is looked for in its thread first. Returns its ts, or null when
    * it can't be posted, or may not be any more. A card says how things stand, so for one that `throws`
-   * instead: it is due as long as they do. So does a post an agent waits for, to be told why.
+   * instead: it is due as long as they do. So does a post an agent waits for, to be told why; and since Slack
+   * may take one even later than it was looked for, that is never made again, but left to the agent.
    */
   async postOnce(
     key: string,
@@ -1224,6 +1225,9 @@ export class SlackBot {
       const ts = before.ts ?? (await this.findLost(key, thread, before.started_at))
       if (ts !== null) {
         return ts || null
+      }
+      if (throws && typeof words === 'string') {
+        throw new SlackError('chat.postMessage', 'post_not_found', false)
       }
     }
     const isCard = typeof words !== 'string'

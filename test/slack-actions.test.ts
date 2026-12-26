@@ -355,10 +355,18 @@ test('a post whose answer was lost is looked for before it is made again', async
   assert.equal(found.value.result.target.ref, `${ROOM}::${slack.messages.at(-1)!.ts}`)
   assert.deepEqual(slack.posts(), ['one'])
 
-  // Never arrived.
+  // Not there yet: Slack may still take it, so making it again could show it twice.
+  const slow = { postId: 'slow', text: 'two' }
   slack.failNext('chat.postMessage', { hang: true })
-  assert.equal((await send('post', '#room', { postId: 'gone', text: 'two' }, {}, origin)).ok, false)
-  assert.ok((await send('post', '#room', { postId: 'gone', text: 'two' }, {}, origin)).ok)
+  assert.equal((await send('post', '#room', slow, {}, origin)).ok, false)
+  const unclear = await send('post', '#room', slow, {}, origin)
+  assert.ok(unclear.ok)
+  assert.equal(unclear.value.refusal, 'post_uncertain')
+  assert.deepEqual(slack.posts(), ['one'])
+  const { ts } = slack.write(BOT, 'two', { ts: `${(server.now() / 1000).toFixed(6)}`, metadata: { event_type: 'orca_connector_post', event_payload: { key: 'post:bot-1:slow' } } })
+  const taken = await send('post', '#room', slow, {}, origin)
+  assert.ok(taken.ok)
+  assert.equal(taken.value.result.target.ref, `${ROOM}::${ts}`)
   assert.deepEqual(slack.posts(), ['one', 'two'])
 })
 

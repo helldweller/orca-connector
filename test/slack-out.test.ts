@@ -187,6 +187,7 @@ for (const [name, failure] of [
     slack.failNext('chat.postMessage', failure)
     await orca.answer(start, 'the answer')
     await until('settled', () => !slack.posts().some((text) => /Working/.test(text)))
+    await until('answered', () => slack.posts().length > 0)
     await settle()
     assert.deepEqual(slack.posts(), ['the answer'])
   })
