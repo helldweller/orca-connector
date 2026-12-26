@@ -608,6 +608,12 @@ export class Store extends Database {
     })
   }
 
+  /** Has every computer say hello again. Only the answer to that tells it what this server takes, and after a
+   *  quick restart it would go on under the answer of the version before. */
+  askHellos(): void {
+    this.run('UPDATE computers SET hello_rev = hello_rev + 1')
+  }
+
   /** A computer that polls is there; one gone quiet shows no bot of its as working. */
   seen(computerId: number, now: number): void {
     this.run('UPDATE computers SET seen_at = ? WHERE id = ?', now, computerId)

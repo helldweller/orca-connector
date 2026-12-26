@@ -267,6 +267,7 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   server.listen(port, host, () => {
     log('listening', { host, port: (server.address() as AddressInfo).port })
     // Only now: a second server on this port must not take the bots' messages.
+    store.askHellos()
     upkeep()
     timer = setInterval(upkeep, 60_000)
     bots.forEach((bot) => bot.start())

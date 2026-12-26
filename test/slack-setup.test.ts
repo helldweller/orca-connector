@@ -212,6 +212,7 @@ test('from Slack to Orca and back, with the server killed on the way', { timeout
   await until('disconnected', () => slack.sockets.size === 0)
 
   orca.origin = await serve()
+  await orca.hello()
   // Kept before Slack was told it arrived, so the next process has it.
   const [start] = await orca.deliveries()
   assert.equal(start?.prompt, 'go')
