@@ -100,7 +100,9 @@ export function slackApi(
         ...(slackNow ? { slackNow } : {})
       }
     }
-    const code = typeof answer.error === 'string' ? answer.error : `http_${response.status}`
+    // Only what looks like a code, as below.
+    const code =
+      typeof answer.error !== 'string' ? `http_${response.status}` : /^\w{1,64}$/.test(answer.error) ? answer.error : 'unknown_error'
     const unsure = response.status >= 500 || UNSURE.has(code) || !answer.error
     throw new SlackError(method, code, unsure, 0, scopeNames(answer.needed))
   }

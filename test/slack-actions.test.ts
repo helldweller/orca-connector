@@ -1,5 +1,6 @@
 // `orca slack` and `orca bot connectors`: what an agent may do in Slack by itself, and what it may not.
 import assert from 'node:assert/strict'
+import { createHash } from 'node:crypto'
 import { test, type TestContext } from 'node:test'
 import { CONNECTOR_LIMITS } from '../src/contract/connector-limits.js'
 import { SlackStore } from '../src/store/slack-store.js'
@@ -13,6 +14,9 @@ const ROOM = `slack:${TEAM}:${CHANNEL}`
 const SHARED = 'C0SHARED'
 const SECRET = 'C0SECRET'
 const DIRECT = { channel: 'D0OWNER', channel_type: 'im' }
+
+/** By which a post is known in Slack and the database. */
+const keyOf = (postId: string) => `post:bot-1:${createHash('sha256').update(postId).digest('hex')}`
 
 type Extra = { conversation?: object; turnFor?: string; botId?: string }
 
@@ -179,7 +183,7 @@ test('post, edit, delete and react, as the bot', async (t) => {
 
   // Slack makes several messages of a long post, and they go together.
   const rest = slack.write(BOT, 'its second part')
-  new SlackStore(server.store).postLanded('post:bot-1:long', `post:bot-1:${CHANNEL}`, posted.ts, [rest.ts], 0)
+  new SlackStore(server.store).postLanded(keyOf('long'), `post:bot-1:${CHANNEL}`, posted.ts, [rest.ts], 0)
   await did('delete', target.ref)
   assert.ok(!slack.messages.includes(posted) && !slack.messages.includes(rest))
   assert.equal((await no('edit', target.ref, { text: 'back' })).refusal, 'not_own_post')
@@ -363,7 +367,7 @@ test('a post whose answer was lost is looked for before it is made again', async
   assert.ok(unclear.ok)
   assert.equal(unclear.value.refusal, 'post_uncertain')
   assert.deepEqual(slack.posts(), ['one'])
-  const { ts } = slack.write(BOT, 'two', { ts: `${(server.now() / 1000).toFixed(6)}`, metadata: { event_type: 'orca_connector_post', event_payload: { key: 'post:bot-1:slow' } } })
+  const { ts } = slack.write(BOT, 'two', { ts: `${(server.now() / 1000).toFixed(6)}`, metadata: { event_type: 'orca_connector_post', event_payload: { key: keyOf('slow') } } })
   const taken = await send('post', '#room', slow, {}, origin)
   assert.ok(taken.ok)
   assert.equal(taken.value.result.target.ref, `${ROOM}::${ts}`)
@@ -535,4 +539,116 @@ test('who can ask: someone added may ask, someone removed may not, and --only-ow
   await slack.say('U0MEMBER', `${AT} still?`)
   await settle()
   assert.deepEqual(await orca.deliveries(), [])
+})
+
+test('a postId used again for another place or other words is refused, also after a restart', async (t) => {
+  const { did, no, send, slack, server, stopBot, startBot } = await start(t)
+  slack.channels.set('C0SECOND', { name: 'second' })
+  const root = slack.write('U0OWNER', 'a thread')
+  const others: [string, object][] = [
+    ['#second', { postId: 'same', text: 'first' }],
+    [`${ROOM}:${root.ts}`, { postId: 'same', text: 'first' }],
+    ['#room', { postId: 'same', text: 'revised' }]
+  ]
+  const { target } = await did('post', '#room', { postId: 'same', text: 'first' })
+  const calls = slack.callsTo('chat.postMessage').length
+  for (const [ref, args] of others) {
+    assert.equal((await no('post', ref, args)).refusal, 'post_id_used', ref)
+  }
+  assert.equal((await did('post', ROOM, { postId: 'same', text: 'first' })).target.ref, target.ref)
+  await stopBot()
+  await server.crash()
+  await startBot()
+  const origin = new FakeOrca(server.origin, server.token)
+  for (const [ref, args] of others) {
+    assert.equal((await no('post', ref, args, {}, origin)).refusal, 'post_id_used', ref)
+  }
+  assert.equal((await did('post', '#room', { postId: 'same', text: 'first' }, {}, origin)).target.ref, target.ref)
+  assert.equal(slack.callsTo('chat.postMessage').length, calls)
+
+  // At the same time: one of them is posted, the other refused.
+  slack.meanwhile('chat.postMessage', () => new Promise((resolve) => setTimeout(resolve, 50)))
+  const both = await Promise.all(['one', 'two'].map((text) => send('post', '#room', { postId: 'both', text }, {}, origin)))
+  assert.deepEqual(both.map((each) => each.ok && (each.value.ok || each.value.refusal)).sort(), ['post_id_used', true])
+  assert.equal(slack.posts().length, 2)
+})
+
+test('posts whose postIds begin alike are changed, deleted and found each on its own', async (t) => {
+  const { did, no, send, slack } = await start(t)
+  const post = async (postId: string) => (await did('post', '#room', { postId, text: postId })).target.ref
+  const [draft] = [await post('draft'), await post('draft:second'), await post('draft:1.000100')]
+  await did('edit', draft!, { text: 'revised' })
+  assert.deepEqual(slack.posts(), ['revised', 'draft:second', 'draft:1.000100'])
+  await did('delete', draft!)
+  assert.deepEqual(slack.posts(), ['draft:second', 'draft:1.000100'])
+
+  // The one whose answer is lost is not taken for the other, whichever of them is there.
+  for (const [lost, there] of [['lost', 'lost:more'], ['late:more', 'late']] as const) {
+    slack.failNext('chat.postMessage', { hang: true })
+    assert.equal((await send('post', '#room', { postId: lost, text: lost })).ok, false)
+    await post(there)
+    assert.equal((await no('post', '#room', { postId: lost, text: lost })).refusal, 'post_uncertain')
+  }
+})
+
+test('direct messages stay closed to a run with no, another’s or a former chat there', async (t) => {
+  const { did, no, slack, orca, next, limits } = await start(t, { members: ['U0MEMBER', 'U0STRANGER'] })
+  const chat = async (user: string, channel: string) => {
+    await slack.say(user, `private to ${user}`, { channel, channel_type: 'im' })
+    const work = await next()
+    await orca.accept(work)
+    return { conversation: work.conversation }
+  }
+  const member = await chat('U0MEMBER', 'D0MEMBER')
+  const stranger = await chat('U0STRANGER', 'D0STRANGER')
+  const room = await (async () => {
+    await slack.say('U0MEMBER', `${AT} go`)
+    const work = await next()
+    await orca.accept(work)
+    return { conversation: work.conversation }
+  })()
+  const closed = async (extra: Extra, why: string) => {
+    const reads = () => slack.calls.filter(({ method, args }) => /history|replies/.test(method) && args.channel === 'D0MEMBER').length
+    const before = reads()
+    for (const ref of ['D0MEMBER', 'user:U0MEMBER', `slack:${TEAM}:D0MEMBER`, `slack:${TEAM}:D0MEMBER::1.000100`]) {
+      const { refusal, message } = await no('read', ref, {}, extra)
+      assert.equal(refusal, 'not_allowed', `${why}: ${ref}`)
+      assert.doesNotMatch(message, /private/)
+    }
+    assert.equal(reads(), before, why)
+  }
+  assert.ok(JSON.stringify(await did('read', 'D0MEMBER', {}, member)).includes('private to U0MEMBER'))
+  await closed({}, 'no chat')
+  await closed({ turnFor: 'owner' }, 'the owner, elsewhere')
+  await closed(stranger, 'another person’s direct messages')
+  await closed(room, 'their own chat in a channel')
+  await closed({ conversation: { source: 'slack', externalId: `${TEAM}:D0MEMBER:D0MEMBER:U0OTHER` } }, 'a chat the bot never had')
+
+  // Taken off the list, or gone from the workspace, with their chat still there.
+  limits({ onlyOwner: true, channels: [] })
+  await closed(member, 'off the list')
+  limits({ onlyOwner: false, channels: [] })
+  await did('read', 'D0MEMBER', {}, member)
+  for (const more of [{ deleted: true }, { is_restricted: true }]) {
+    slack.users.set('U0MEMBER', { ...slack.users.get('U0STRANGER')!, id: 'U0MEMBER', ...more })
+    await closed(member, JSON.stringify(more))
+    assert.equal((await no('post', 'D0MEMBER', { text: 'hi' })).refusal, 'not_allowed')
+  }
+  slack.users.set('U0MEMBER', { ...slack.users.get('U0STRANGER')!, id: 'U0MEMBER' })
+  await did('read', 'D0MEMBER', {}, member)
+
+  await orca.events({ kind: 'unlinked', paneKey: 'chat:1', ...member })
+  await closed(member, 'a chat deleted in Orca')
+})
+
+test('neither a postId nor an odd error of Slack’s gets into the log', async (t) => {
+  const { did, no, slack, server } = await start(t)
+  await did('post', '#room', { postId: 'private id', text: 'hi' })
+  slack.failNext('chat.postMessage', { error: 'private words, not a code' })
+  await no('post', '#room', { postId: 'private other', text: 'hi' })
+  slack.failNext('reactions.add', { status: 500, error: 'private words, not a code' })
+  await slack.say('U0OWNER', `${AT} go`)
+  await until('failed', () => server.logs.some((line) => /reactions.add/.test(line)))
+  assert.match(server.logs.join('\n'), /"event":"slack-posted"/)
+  assert.doesNotMatch(server.logs.join('\n'), /private/)
 })

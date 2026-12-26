@@ -166,7 +166,7 @@ export class SlackBot {
   private readonly live = new Set<string>()
   private lacking = ''
   /** Posts an agent waits for: Orca asks again for one that takes longer than it waits. */
-  readonly posting = new Map<string, Promise<ConnectorActionResult>>()
+  readonly posting = new Map<string, { request: string; result: Promise<ConnectorActionResult> }>()
   private running: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly options: SlackBotOptions) {
@@ -1211,12 +1211,13 @@ export class SlackBot {
    * it can't be posted, or may not be any more. A card says how things stand, so for one that `throws`
    * instead: it is due as long as they do. So does a post an agent waits for, to be told why; and since Slack
    * may take one even later than it was looked for, that is never made again, but left to the agent.
+   * `request`: what such a post was asked to be, kept with it.
    */
   async postOnce(
     key: string,
     thread: Thread,
     words: string | Card,
-    throws = typeof words !== 'string'
+    request?: string
   ): Promise<string | null> {
     const { log, botId: bot, paceMs = 1_000 } = this.options
     const { externalId, channel, threadTs } = thread
@@ -1226,16 +1227,17 @@ export class SlackBot {
       if (ts !== null) {
         return ts || null
       }
-      if (throws && typeof words === 'string') {
+      if (request) {
         throw new SlackError('chat.postMessage', 'post_not_found', false)
       }
     }
     const isCard = typeof words !== 'string'
+    const throws = isCard || request !== undefined
     const barred = await this.barred(channel, 'speak')
     if (barred && throws) {
       throw new SlackError('chat.postMessage', barred, false)
     }
-    this.slack.postStarted(key, externalId, this.now())
+    this.slack.postStarted(key, externalId, this.now(), request)
     if (barred) {
       log('slack-not-posted', { bot, key, code: barred })
       this.slack.postGivenUp(key)
