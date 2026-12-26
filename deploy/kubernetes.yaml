@@ -1,0 +1,160 @@
+# orca-connector for a cluster with ingress-nginx. See "On Kubernetes" in README.md.
+# Before applying: replace connector.example.com and check ingressClassName.
+# The server stays closed to everyone until you also list your VPN subnets in the Ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: orca-connector
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: orca-connector
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        # The namespace of the Ingress controller. Change it if yours runs elsewhere.
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: ingress-nginx
+      ports:
+        - protocol: TCP
+          port: 8787
+  egress:
+    # DNS, and HTTPS to Slack.
+    - ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - ports:
+        - { protocol: TCP, port: 443 }
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: orca-connector-data
+spec:
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests:
+      storage: 2Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: orca-connector
+spec:
+  # SQLite and Socket Mode allow only one copy: never more replicas, never a rolling update.
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: orca-connector
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: orca-connector
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        # Keeps Kubernetes from adding group access to the files again at every start.
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # The volume's root belongs to the storage driver. The data goes in a directory of our own.
+        - name: private-data
+          image: ghcr.io/helldweller/orca-connector:latest
+          command:
+            - sh
+            - -ec
+            - mkdir -p /data/private; chmod 0700 /data/private; find /data/private -type f -exec chmod 0600 {} +
+          securityContext: &locked
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: [ALL]
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 256Mi }
+          volumeMounts: &data
+            - name: data
+              mountPath: /data
+      containers:
+        - name: connector
+          image: ghcr.io/helldweller/orca-connector:latest
+          args:
+            - serve
+            - --host
+            - 0.0.0.0
+            - --public-url
+            - https://connector.example.com
+          env:
+            - name: ORCA_CONNECTOR_DB
+              value: /data/private/orca-connector.db
+            - name: SQLITE_TMPDIR
+              value: /data/private
+          ports:
+            - name: http
+              containerPort: 8787
+          readinessProbe:
+            httpGet: { path: /connected, port: http }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /connected, port: http }
+            periodSeconds: 10
+            timeoutSeconds: 3
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          securityContext: *locked
+          volumeMounts: *data
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: orca-connector-data
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: orca-connector
+spec:
+  selector:
+    app.kubernetes.io/name: orca-connector
+  ports:
+    - name: http
+      port: 80
+      targetPort: http
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: orca-connector
+  annotations:
+    # WARNING: an empty or removed list lets EVERYONE in.
+    # Who may connect, as comma-separated CIDRs. 192.0.2.0/32 is a documentation address that nobody
+    # has, so as shipped everyone gets 403. Keep it and add your VPN subnets after it.
+    nginx.ingress.kubernetes.io/whitelist-source-range: "192.0.2.0/32"
+    nginx.ingress.kubernetes.io/proxy-body-size: 4m
+    # Orca's poll is answered after 50 seconds when there is nothing to do.
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "90"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts: [connector.example.com]
+      secretName: orca-connector-tls
+  rules:
+    - host: connector.example.com
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: orca-connector
+                port:
+                  name: http

@@ -53,6 +53,74 @@ Keep the published port on loopback. Run an HTTPS proxy, for example
 `https://connector.example.net` (`--public-url` without Docker). Allow 4 MB requests and at least
 60 seconds without a response. Orca and your browser need access to the proxy.
 
+### On Kubernetes
+
+[deploy/kubernetes.yaml](deploy/kubernetes.yaml) runs `ghcr.io/helldweller/orca-connector` (amd64)
+behind ingress-nginx, for use inside your VPN only. You need a CNI that enforces NetworkPolicy and a
+`ReadWriteOnce` volume.
+
+Edit these in the file:
+
+- `connector.example.com`: your domain, in the Ingress and in `--public-url`.
+- `ingressClassName`, and the controller's namespace in the NetworkPolicy if it is not
+  `ingress-nginx`.
+- `whitelist-source-range`: your VPN subnets.
+
+```sh
+sed -i 's/connector\.example\.com/connector.your.domain/g' deploy/kubernetes.yaml
+kubectl create namespace orca-connector
+kubectl -n orca-connector create secret tls orca-connector-tls --cert=fullchain.pem --key=privkey.pem
+kubectl -n orca-connector apply -f deploy/kubernetes.yaml
+kubectl -n orca-connector rollout status deploy/orca-connector
+```
+
+**VPN only.** As shipped, the list holds only `192.0.2.0/32`, which nobody has, so everyone gets 403.
+Keep it and add your subnets: `"192.0.2.0/32,10.8.0.0/16"`.
+
+**An empty or removed list lets everyone in.** Check from outside the VPN that the server does not
+answer.
+
+The list works only if the controller sees the client's real address. Behind a load balancer or NAT
+you may need `externalTrafficPolicy: Local`, the PROXY protocol or forwarded headers trusted from the
+balancer alone. Otherwise listing the balancer's address lets everyone in. The controller's access
+log shows what it sees.
+
+Instead of subnets you can use an Ingress class that only the VPN reaches: set it in
+`ingressClassName`, and with ingress-nginx put `0.0.0.0/0` in the list. Other controllers ignore the
+list, so use them only this way. ingress-nginx itself is no longer maintained since March 2026.
+
+**Certificate.** Put a ready certificate in the secret and renew it before it expires. Let's Encrypt
+cannot reach a server inside a VPN, so use the DNS-01 challenge. With your own CA, every user's
+computer must trust it, for Orca's desktop app and for the browser. On Linux Orca reads
+`~/.pki/nssdb`: `certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n my-ca -i ca.crt`.
+
+**Colleagues.** Give each their own computer token.
+
+```sh
+orca-connector() {
+  kubectl -n orca-connector exec -i deploy/orca-connector -c connector -- orca-connector "$@"
+}
+orca-connector token issue anna </dev/null
+```
+
+Revoke it when they leave.
+
+```sh
+orca-connector token revoke anna
+```
+
+Then follow [Connect a bot to Slack](#connect-a-bot-to-slack). If you connect **By hand**, restart
+with `kubectl -n orca-connector rollout restart deploy/orca-connector`. Slack needs no inbound
+connection: events arrive over Socket Mode, and after **Allow** your own browser opens
+`https://connector.your.domain/slack/oauth/callback`.
+
+Whoever can `exec` into the pod or read the volume can read the Slack tokens and everyone's messages.
+
+**Update.** [Back up](deploy/README.md) first: a newer version can change the database so that the
+older one refuses it. `latest` follows `master`, and
+`kubectl -n orca-connector rollout restart deploy/orca-connector` pulls it. To pin a version, put its
+tag in both `image:` lines and apply the file again.
+
 ## Connect a bot to Slack
 
 First connect the Orca computer that hosts the bot. Issue its token and save it when printed.
