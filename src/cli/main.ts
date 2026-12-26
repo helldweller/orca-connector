@@ -27,7 +27,7 @@ const USAGE = `orca-connector: an unofficial connector server for Orca
 
 To try a bot without Slack:
   send <bot id> --as <user id> [--conversation <id>] <text>
-  answer <conversation> --as <owner's id> --option <id> [--prompt <id>]
+  answer <conversation> --as <owner's id> --option=<id> [--prompt <id>]
   stop <conversation> --as <owner's id>
   show <bot id> [--conversation <id>]    deliveries, open prompts and replies
 

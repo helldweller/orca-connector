@@ -95,6 +95,10 @@ function onlyInOrca(prompt: Prompt): string | null {
     : null
 }
 
+/** What a button carries for an option. Orca's own id gives the answer, and anyone who reads the channel through
+ *  Slack's API sees this, so it only lets the id be recognized. */
+export const buttonValue = (optionId: string): string => createHash('sha256').update(optionId).digest('hex')
+
 /** The options a prompt can be answered with from Slack. */
 export const buttonsOf = (prompt: Prompt) => (onlyInOrca(prompt) ? [] : offered(prompt))
 
@@ -193,7 +197,7 @@ export function promptCard(prompt: Prompt, state: PromptState): Card {
               {
                 type: 'actions',
                 elements: offered(prompt).map(({ id, label }, index) =>
-                  button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, id)
+                  button(`${ANSWER_ACTION}:${index}`, `${listed ? `${index + 1}. ` : ''}${plainly(label)}`, buttonValue(id))
                 )
               },
               hint(

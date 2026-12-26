@@ -16,7 +16,7 @@ import {
 } from '../store/slack-store.js'
 import { Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
 import { slackApi, SlackError, type SlackAnswer, type SlackCall } from './api.js'
-import { buttonsOf, looksOf, promptCard, statusCard, takesWords, type Card, type PromptState } from './cards.js'
+import { buttonsOf, buttonValue, looksOf, promptCard, statusCard, takesWords, type Card, type PromptState } from './cards.js'
 import { asEvent, hears, plainText, readSlackEvent, readSlackPress, timeOf } from './events.js'
 import { runSocket } from './socket.js'
 import { replyText, splitPosts, withFewMentions, withoutBroadcasts } from './text.js'
@@ -583,11 +583,13 @@ export class SlackBot {
           throw new Refused('no open question there', 'closed')
         }
         const { externalId: conversation, prompt } = asked
-        if (!buttonsOf(prompt).some(({ id }) => id === value)) {
-          throw new Refused('not an option shown there')
+        const option = buttonsOf(prompt).find(({ id }) => buttonValue(id) === value)
+        if (!option) {
+          // Shown by a version that put something else in its buttons; the card is drawn anew.
+          throw new Refused('not an option shown there now', 'late')
         }
         const { promptId } = prompt
-        const given = { conversation, userId, optionId: value, promptId, pressedAt }
+        const given = { conversation, userId, optionId: option.id, promptId, pressedAt }
         return store.answer(given, this.now(), goodUntil)
       })
       if (taken) {
@@ -1000,7 +1002,7 @@ export class SlackBot {
     const lost = row.lost === 1
     const prompt = JSON.parse(body) as Prompt
     const choice = prompt.kind !== 'unsupported' && prompt.options.find(({ id }) => id === answer?.optionId)?.label
-    const chosen = answer && { choice: choice || answer.optionId, by: answer.by }
+    const chosen = answer && { choice: choice || 'an option without a name', by: answer.by }
     const unsure = answer?.unsure === 1
     const silent = !bot?.slack || !bot.connected || !hears(bot.slack, row.channel)
     // In someone else's direct messages the owner isn't there to press anything.

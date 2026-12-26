@@ -1149,6 +1149,65 @@ test('a question open when Orca restarts is one to answer there, and the answer 
   await until('closed', () => /This question is closed\.$/.test(slack.read(card)))
 })
 
+test('a question asked again after Orca restarted, with other option ids, leaves no card of before waiting', async (t) => {
+  const { slack, orca, next, pane, ask, live } = await running(t)
+  const card = await ask()
+  await orca.hello()
+  await orca.events({ kind: 'snapshot', conversations: [{ ...pane, agent: 'claude', working: false, prompt: null }] })
+  await until('unknown', () => /may still wait/.test(slack.read(card)))
+  const anew = options.map((option) => ({ ...option, id: `new-${option.id}` }))
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval('p1', 'git push', { options: anew }) })
+  await until('asked again', () => live() !== undefined)
+  assert.notEqual(live()!.ts, card.ts)
+  await until('closed', () => /This question is closed\.$/.test(slack.read(card)))
+  await slack.click(live()!, 'Allow once')
+  assert.equal((await next()).optionId, 'new-once')
+})
+
+test("Orca's option ids reach neither Slack nor the log", async (t) => {
+  const { slack, orca, next, pane, start, ask, server } = await running(t)
+  const secret = options.map((option) => ({ ...option, id: `hidden-${option.id}` }))
+  const card = await ask(approval('p1', 'git push', { options: secret }))
+  await slack.click(card, 'Allow once')
+  const answer = await next()
+  assert.equal(answer.optionId, 'hidden-once')
+  await orca.ack(done(answer, { outcome: 'refused', reason: 'agent_not_reachable' }))
+  await until('back', () => /didn't get through/.test(slack.read(card)))
+  // One without a name can only be chosen at the command line.
+  const nameless = [...secret, { id: 'hidden-nameless', label: '' }]
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval('p2', 'git pull', { options: nameless }) })
+  const second = () => slack.messages.find((each) => each.blocks && /git pull/.test(slack.read(each)))
+  await until('second', () => second() !== undefined)
+  const conversation = start.conversation.externalId
+  server.store.answer({ conversation, userId: 'U0OWNER', optionId: 'hidden-nameless' }, server.now())
+  await until('sending', () => /chosen by/.test(slack.read(second()!)))
+  assert.doesNotMatch(JSON.stringify([slack.calls, slack.messages, slack.ephemeral, server.logs]), /hidden-/)
+})
+
+test('a button shown by the version before chooses nothing, and its card is drawn anew', async (t) => {
+  const { slack, next, ask, stopBot, startBot, handled, sent, server } = await running(t)
+  const card = await ask({
+    kind: 'question',
+    promptId: 'q1',
+    question: 'Which?',
+    options: [{ id: '1', label: 'Test' }, { id: '2', label: 'Production' }, { id: '0', label: 'None' }]
+  })
+  const drawn = slack.buttons(card).map(({ value }) => value)
+  await stopBot()
+  // That version put Orca's ids there.
+  slack.buttons(card).forEach((button, index) => (button.value = ['1', '2', '0'][index]!))
+  server.store.run(`UPDATE prompts SET shown = 'before'`)
+  const old = slack.press(card, 'Test')
+  await startBot()
+  await slack.deliver(old, 'interactive')
+  await handled(1)
+  await until('drawn anew', () => slack.buttons(card).every(({ value }, index) => value === drawn[index]))
+  assert.deepEqual(sent(), [])
+  await until('told', () => /Press again/.test(slack.ephemeral.at(-1)?.text ?? ''))
+  await slack.click(card, 'Test')
+  assert.equal((await next()).optionId, '1')
+})
+
 test('a question answered in Orca while this server was away is closed for certain once Orca says how it went on', async (t) => {
   for (const working of [true, false]) {
     const { slack, orca, pane, ask, ended } = await running(t)

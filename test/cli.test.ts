@@ -65,6 +65,14 @@ test('end to end through the command line, across a killed server', { timeout: 6
     [1, 'done', ['General Kenobi.']]
   )
 
+  // An option's id may start with a hyphen, as the help shows how to give.
+  const { conversation } = start
+  const prompt = { kind: 'question', promptId: 'q1', question: 'Which?', options: [{ id: '-x', label: 'X' }] }
+  await orca.events({ kind: 'prompt', conversation, paneKey: `chat:${conversation.externalId}`, prompt })
+  assert.match(await cli('--help'), /answer .* --option=<id>/)
+  await cli('answer', sent.conversation, '--as', 'U0OWNER', '--option=-x')
+  assert.equal((await orca.deliveries())[0]?.optionId, '-x')
+
   const last = orca.poll()
   setTimeout(() => server!.kill('SIGTERM'), 200)
   const stopped = await last
