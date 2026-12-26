@@ -17,7 +17,7 @@ import {
 import { Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
 import { slackApi, SlackError, type SlackAnswer, type SlackCall } from './api.js'
 import { buttonsOf, looksOf, promptCard, statusCard, takesWords, type Card, type PromptState } from './cards.js'
-import { hears, plainText, readSlackEvent, readSlackPress } from './events.js'
+import { asEvent, hears, plainText, readSlackEvent, readSlackPress, timeOf } from './events.js'
 import { runSocket } from './socket.js'
 import { replyText, splitPosts, withFewMentions, withoutBroadcasts } from './text.js'
 
@@ -53,6 +53,21 @@ const BAD_CARD = new Set(['invalid_blocks', 'invalid_blocks_format', 'msg_blocks
 // There is no message left to change.
 const NO_MESSAGE = new Set(['message_not_found', 'cant_update_message', 'channel_not_found'])
 const MAX_HOLD_MS = 5 * 60_000
+// A message older than this wakes no one; one that was missed is only counted.
+const TOO_OLD_MS = 24 * 60 * 60_000
+// Read again before what was heard last: Slack may send events in another order than they were written.
+const OVERLAP_MS = 2 * 60_000
+// Each of the bot's threads takes a call to read, so those quiet for longer aren't.
+const THREAD_QUIET_MS = 7 * 24 * 60 * 60_000
+// There is nothing to read any more, or not for this bot. Anything else Slack says may pass.
+const GONE = new Set(['channel_not_found', 'thread_not_found', 'not_in_channel', 'is_archived', 'missing_scope'])
+const JOINED = new Set(['channel_join', 'group_join'])
+// By kind of conversation, as Slack names them: what finding and reading what was missed there takes.
+const READING = {
+  public_channel: ['channels:read', 'channels:history'],
+  private_channel: ['groups:read', 'groups:history'],
+  im: ['im:read', 'im:history']
+}
 // What the agent may post by itself in one turn, and all it may post in a thread in ten minutes. The
 // answer to a request always fits: at 32 KB it is three or four posts, and requests have a limit too.
 const MAX_POSTS_IN_TURN = 10
@@ -75,15 +90,56 @@ export type SlackBotOptions = {
   paceMs?: number
   /** How long after a post whose answer was lost to look whether it landed. */
   landMs?: number
+  /** Between two calls that read what was missed: Slack takes 50 a minute, and what comes live needs some. */
+  readMs?: number
   backoffMs?: number
   silentForMs?: number
 }
 
 type Person = { name: string | undefined; member: boolean; at: number }
 
+/** Where messages may have been missed: a channel, direct messages, or a thread in either. */
+type Place = {
+  key: string
+  channel: string
+  thread: string | null
+  kind: InboxMessage['kind']
+  /** The last message of the page before: where the next one starts. */
+  from?: string | undefined
+}
+
+/** What to read after a connection. */
+class Round {
+  listed = false
+  taken = 0
+  readonly tooOld = new Set<string>()
+  readonly todo = new Map<string, Place>()
+  readonly done = new Set<string>()
+  /** When the bot last came into a channel, where that is seen. */
+  readonly joined = new Map<string, string>()
+
+  /** `since`: when the connection was made, by Slack's clock. */
+  constructor(readonly connected: boolean, readonly since?: number) {}
+
+  add(channel: string, thread: string | null, kind: InboxMessage['kind']): void {
+    const key = placeKey(channel, thread)
+    if (!this.done.has(key) && !this.todo.has(key)) {
+      this.todo.set(key, { key, channel, thread, kind })
+    }
+  }
+}
+
+const readMethod = (thread: string | null): string =>
+  thread ? 'conversations.replies' : 'conversations.history'
+const placeKey = (channel: string, thread: string | null): string => `read:${channel}:${thread ?? ''}`
+/** A time as Slack writes it. */
+const slackTime = (ms: number): string => (ms / 1000).toFixed(6)
+
 /** Slack's plain no: making the call again would change nothing. */
 const isRefusal = (error: unknown): error is SlackError =>
   error instanceof SlackError && !error.unsure && !error.badToken && !error.retryMs
+
+const isGone = (error: unknown): error is SlackError => error instanceof SlackError && GONE.has(error.code)
 
 export class SlackBot {
   private readonly slack: SlackStore
@@ -95,6 +151,13 @@ export class SlackBot {
   /** What failed and waits for its next try, so that nothing else waits with it. */
   private readonly held = new Map<string, { until: number; tries: number }>()
   private readonly now: () => number
+  /** Null once nothing is missed; until then the database's `readTo` stays where it is. */
+  private round: Round | null = new Round(false)
+  /** Conversations in which something new waits for what was missed, and since when. */
+  private readonly waits = new Map<string, number>()
+  /** Messages that came live: their authors were in the channel a moment ago. */
+  private readonly live = new Set<string>()
+  private lacking = ''
   private running: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly options: SlackBotOptions) {
@@ -124,16 +187,25 @@ export class SlackBot {
     }
     const { botId, tokens, log, backoffMs, silentForMs } = this.options
     const open = this.api(tokens.app)
+    let openedAt: number | undefined
     this.running = Promise.all([
       runSocket({
-        open: async () => String((await open('apps.connections.open')).url),
+        open: async () => {
+          const { url, slackNow } = await open('apps.connections.open')
+          openedAt = slackNow
+          return String(url)
+        },
         appId: app.appId,
         keep: (payload) => this.keep(payload),
+        connected: () => {
+          this.round = new Round(true, openedAt)
+        },
         log: (event, facts) => log(event, { bot: botId, ...facts }),
         signal: this.stopping.signal,
         ...(backoffMs === undefined ? {} : { backoffMs }),
         ...(silentForMs === undefined ? {} : { silentForMs })
       }),
+      this.repeat(() => this.catchUp(), this.options.readMs ?? 1_500),
       this.repeat(() => this.takeMessages(), this.options.tickMs ?? 250),
       this.repeat(() => this.takePresses(), this.options.tickMs ?? 250),
       this.repeat(() => this.show(), this.options.tickMs ?? 250),
@@ -187,20 +259,264 @@ export class SlackBot {
       const { channel, messageTs, action } = press
       log('slack-press', { bot: botId, channel, ts: messageTs, action })
     }
-    const message = readSlackEvent(payload, app, {
-      mayAsk: (userId) => this.slack.mayAsk(botId, userId),
-      takesPart: (channel, thread) => this.slack.takesPart(botId, app, channel, thread)
+    const at = timeOf(payload, app)
+    this.options.store.tx(() => {
+      if (this.hear(payload, app)) {
+        if (this.live.size > 5_000) {
+          this.live.clear()
+        }
+        this.live.add(`${payload.event.channel}:${at}`)
+      }
+      if (at && !this.round) {
+        this.slack.readUpTo(botId, slackTime(Number(at) * 1000 - OVERLAP_MS))
+      }
     })
-    if (message && this.slack.receive(botId, message, this.now())) {
-      const { channel, ts, text } = message
-      log('slack-message', { bot: botId, channel, ts, may: text === null ? 'no' : 'yes' })
+  }
+
+  private readMessage(payload: SlackAnswer, app: SlackApp, inAnyThread = false) {
+    const { botId } = this.options
+    return readSlackEvent(payload, app, {
+      mayAsk: (userId) => this.slack.mayAsk(botId, userId),
+      takesPart: (channel, thread, ts) =>
+        inAnyThread || this.slack.takesPart(botId, app, channel, thread, ts)
+    })
+  }
+
+  /**
+   * Keeps a message for the bot; true when it is new. Of any other only its time is kept: read again later,
+   * changed or under other rights by then, it must not pass for one that was missed.
+   */
+  private hear(payload: SlackAnswer, app: SlackApp, kind?: InboxMessage['kind']): boolean {
+    const { botId, log } = this.options
+    const message = this.readMessage(payload, app)
+    if (message) {
+      const { channel, ts, threadTs, text } = message
+      const called = threadTs !== null && this.slack.takesPart(botId, app, channel, threadTs, ts)
+      const isNew = this.slack.receive(botId, { ...message, kind: kind ?? message.kind }, this.now(), called)
+      if (isNew) {
+        log('slack-message', { bot: botId, channel, ts, may: text === null ? 'no' : 'yes' })
+      }
+      return isNew
     }
+    const ts = timeOf(payload, app)
+    const { channel, hidden, edited } = payload.event ?? {}
+    // An edit comes after the message itself; if that was missed, it is still to be read.
+    if (ts && typeof channel === 'string' && !hidden && !edited) {
+      const thread = this.readMessage(payload, app, true)?.threadTs ?? null
+      this.slack.dismiss(botId, channel, ts, thread, this.now())
+    }
+    return false
+  }
+
+  /** `upTo`: until when nothing was missed, by Slack's clock; without it that stays as it was. */
+  private endRound(upTo?: number): void {
+    if (upTo) {
+      this.slack.readUpTo(this.options.botId, slackTime(upTo))
+    }
+    this.round = null
+    this.waits.clear()
+  }
+
+  /**
+   * Reads what was missed before the last connection, a call at a time, and keeps it as if it had just
+   * come. How far that was is noted only once all is read, so whatever ends this, the next connection
+   * starts from the same point; what was kept by then is known, and isn't kept twice.
+   */
+  private async catchUp(): Promise<void> {
+    const { store, botId, log } = this.options
+    const { round } = this
+    const bot = store.bot(botId)
+    if (round?.connected === false || !bot?.slack || !bot.connected) {
+      return
+    }
+    if (bot.readTo === null) {
+      // New in Slack: what was said before is not for it.
+      await this.tryRead('read:list', async () => {
+        const { slackNow } = await this.call('auth.test')
+        if (!slackNow) {
+          throw new SlackError('auth.test', 'no_date', true)
+        }
+        // The header leaves out the part of a second.
+        this.endRound(slackNow + 1_000)
+      })
+      return
+    }
+    if (!round) {
+      return
+    }
+    // First where something new waits for what came before it.
+    const waiting = this.slack.waitingMessages(botId).filter((message) => this.isAhead(message))
+    for (const { channel, threadTs, kind } of waiting) {
+      const key = placeKey(channel, threadTs)
+      round.add(channel, threadTs, kind)
+      this.waits.set(key, this.waits.get(key) ?? this.now())
+    }
+    // A thread nothing waits in comes after its channel, which tells when the bot came there.
+    const isDue = ({ key, channel, thread }: Place): boolean =>
+      !this.isHeld(key) &&
+      !this.isHeld(readMethod(thread)) &&
+      !(thread && !this.waits.has(key) && round.todo.has(placeKey(channel, null)))
+    const place =
+      waiting.map(({ channel, threadTs }) => round.todo.get(placeKey(channel, threadTs))!).find(isDue) ??
+      [...round.todo.values()].find(isDue)
+    if (place) {
+      await this.read(round, place, bot.readTo)
+    } else if (!round.listed) {
+      await this.tryRead('read:list', () => this.listPlaces(round, bot.slack!))
+    } else if (!round.todo.size) {
+      this.endRound(round.since && round.since - OVERLAP_MS)
+      log('slack-caught-up', { bot: botId, taken: round.taken, tooOld: round.tooOld.size })
+    }
+  }
+
+  private async tryRead(key: string, run: () => Promise<void>): Promise<void> {
+    if (!this.isHeld(key)) {
+      try {
+        await run()
+        this.held.delete(key)
+      } catch (error) {
+        this.hold(key, error)
+      }
+    }
+  }
+
+  /** Whether what was said before a message in its thread, or direct messages, may still have to be read.
+   *  One of someone who may not ask only gets a note. */
+  private isAhead({ channel, threadTs, ts, text }: InboxMessage): boolean {
+    const { round } = this
+    const bot = this.options.store.bot(this.options.botId)
+    if (!round || !bot?.connected || bot.readTo === null || !(threadTs || channel.startsWith('D'))) {
+      return false
+    }
+    const key = placeKey(channel, threadTs)
+    const waited = this.now() - (this.waits.get(key) ?? this.now())
+    return text !== null && ts > bot.readTo && !round.done.has(key) && waited < DROPPED_AFTER_MS
+  }
+
+  /** Finds the conversations the bot is in, and its threads there. */
+  private async listPlaces(round: Round, app: SlackApp): Promise<void> {
+    const { botId, log } = this.options
+    const { scopes = [] } = await this.call('auth.test')
+    const kinds = Object.entries(READING).filter(
+      ([kind]) => !app.channels.length || app.channels.some((each) => (each === 'dm') === (kind === 'im'))
+    )
+    const lacking = kinds.flatMap(([, needed]) => needed.filter((scope) => !scopes.includes(scope))).join()
+    if (lacking && lacking !== this.lacking) {
+      log('slack-catch-up-limited', { bot: botId, needed: lacking })
+    }
+    this.lacking = lacking
+    const talks = this.slack.talks(botId)
+    const places = new Map<string, InboxMessage['kind']>()
+    if (scopes.includes('im:history')) {
+      // Slack lists these only with im:read; those the bot was asked in are on record.
+      talks.forEach(({ channel }) => channel.startsWith('D') && places.set(channel, 'direct_message'))
+    }
+    const types = kinds.filter(([, needed]) => needed.every((scope) => scopes.includes(scope)))
+    let cursor: string | undefined
+    do {
+      const answer = types.length
+        ? await this.call('users.conversations', {
+            types: types.map(([kind]) => kind).join(),
+            exclude_archived: true,
+            limit: 200,
+            cursor
+          })
+        : {}
+      for (const info of Array.isArray(answer.channels) ? answer.channels : []) {
+        const kind = info.is_im ? 'direct_message' : info.is_private ? 'private_channel' : 'public_channel'
+        if (channelTrouble(info) === null) {
+          places.set(String(info.id), kind)
+        }
+      }
+      cursor = answer.response_metadata?.next_cursor || undefined
+    } while (cursor)
+    const heard = [...places].filter(([channel]) => hears(app, channel))
+    heard.forEach(([channel, kind]) => round.add(channel, null, kind))
+    for (const { channel, threadTs, activeAt } of talks) {
+      if (threadTs && places.has(channel) && hears(app, channel) && this.now() - activeAt < THREAD_QUIET_MS) {
+        round.add(channel, threadTs, places.get(channel)!)
+      }
+    }
+    round.listed = true
+  }
+
+  private async read(round: Round, place: Place, readTo: string): Promise<void> {
+    const { key, thread } = place
+    let isLast = false
+    try {
+      isLast = await this.readPage(round, place, readTo)
+      this.held.delete(key)
+      this.held.delete(readMethod(thread))
+    } catch (error) {
+      if (!isGone(error)) {
+        this.hold(error instanceof SlackError && error.retryMs ? readMethod(thread) : key, error)
+        return
+      }
+      this.options.log('slack-error', { bot: this.options.botId, ...error.facts })
+      isLast = true
+    }
+    if (isLast) {
+      round.todo.delete(key)
+      round.done.add(key)
+      this.waits.delete(key)
+    }
+  }
+
+  /** Slack gives a channel from its end and a thread from its start. The next page starts by time, where this
+   *  one ended: a cursor together with `oldest` is known to leave out replies. Returns whether it was the last. */
+  private async readPage(round: Round, place: Place, readTo: string): Promise<boolean> {
+    const { channel, thread, kind, from } = place
+    const method = readMethod(thread)
+    const answer = await this.call(method, {
+      channel,
+      ...(thread ? { ts: thread, oldest: from ?? readTo, limit: 1_000 } : { oldest: readTo, latest: from, limit: 200 })
+    })
+    const { app } = this
+    if (!Array.isArray(answer.messages)) {
+      throw new SlackError(method, 'no_messages', true)
+    }
+    // A thread's first message comes whatever its age, and with each page.
+    const messages = answer.messages
+      .filter(({ ts }) => typeof ts === 'string' && ts > ((thread && from) || readTo) && (thread || !from || ts < from))
+      .sort((one, other) => (one.ts < other.ts ? -1 : 1))
+    // What was said before the bot was there was never sent to it.
+    const joined = messages.findLast(({ subtype, user }) => JOINED.has(subtype) && user === app?.botUserId)
+    if (joined) {
+      round.joined.set(channel, joined.ts)
+    }
+    const start = round.joined.get(channel) ?? ''
+    const now = answer.slackNow ?? this.now()
+    const isOld = (ts: string): boolean => now - Number(ts) * 1000 > TOO_OLD_MS
+    this.options.store.tx(() => {
+      for (const message of app ? messages.filter(({ ts }) => ts > start) : []) {
+        const { ts, reply_count: replies, latest_reply: latest } = message
+        // Slack lists a channel without what was said in its threads.
+        if (!thread && replies && !(latest <= readTo || isOld(latest))) {
+          round.add(channel, ts, kind)
+        }
+        const event = asEvent(message, app!, channel)
+        if (!isOld(ts)) {
+          round.taken += Number(this.hear(event, app!, kind))
+        } else if (this.readMessage(event, app!)?.text && !this.slack.knows(this.options.botId, channel, ts)) {
+          round.tooOld.add(`${channel}:${ts}`)
+        }
+      }
+    })
+    if (joined || !(answer.has_more || answer.response_metadata?.next_cursor)) {
+      return true
+    }
+    const end = messages.at(thread ? -1 : 0)?.ts
+    if (!end) {
+      throw new SlackError(method, 'empty_page', true)
+    }
+    place.from = end
+    return false
   }
 
   private async takeMessages(): Promise<void> {
     const { botId, log } = this.options
     await this.each(
-      this.slack.waitingMessages(botId),
+      this.slack.waitingMessages(botId).filter((message) => !this.isAhead(message)),
       ({ channel, threadTs, ts }) => `in:${channel}:${threadTs ?? (channel.startsWith('D') ? '' : ts)}`,
       async (message) => {
         try {
@@ -293,15 +609,13 @@ export class SlackBot {
     keyOf: (item: T) => string,
     run: (item: T) => Promise<void>
   ): Promise<void> {
-    const { log, botId: bot, landMs = 5_000 } = this.options
     const waiting = new Set<string>()
     for (const item of items) {
       const key = keyOf(item)
-      const hold = this.held.get(key)
       if (this.stopping.signal.aborted) {
         return
       }
-      if (waiting.has(key) || (hold && hold.until > this.now())) {
+      if (waiting.has(key) || this.isHeld(key)) {
         waiting.add(key)
         continue
       }
@@ -309,27 +623,43 @@ export class SlackBot {
         await run(item)
         this.held.delete(key)
       } catch (error) {
-        if (!(error instanceof SlackError) || error.badToken || this.stopping.signal.aborted) {
-          throw error
-        }
-        const tries = (hold?.tries ?? 0) + 1
-        const wait = Math.max(error.retryMs, Math.min(MAX_HOLD_MS, landMs * 2 ** Math.min(tries - 1, 10)))
-        if (this.held.size > 5_000) {
-          this.held.clear()
-        }
-        this.held.set(key, { until: this.now() + wait, tries })
+        this.hold(key, error)
         waiting.add(key)
-        log('slack-error', { bot, ...error.facts })
       }
     }
   }
 
+  private isHeld(key: string): boolean {
+    return (this.held.get(key)?.until ?? 0) > this.now()
+  }
+
+  /** Puts off the next try of what Slack failed. Throws anything else, and what no other try can mend. */
+  private hold(key: string, error: unknown): void {
+    const { log, botId: bot, landMs = 5_000 } = this.options
+    if (!(error instanceof SlackError) || error.badToken || this.stopping.signal.aborted) {
+      throw error
+    }
+    const tries = (this.held.get(key)?.tries ?? 0) + 1
+    const wait = Math.max(error.retryMs, Math.min(MAX_HOLD_MS, landMs * 2 ** Math.min(tries - 1, 10)))
+    if (this.held.size > 5_000) {
+      this.held.clear()
+    }
+    this.held.set(key, { until: this.now() + wait, tries })
+    log('slack-error', { bot, ...error.facts })
+  }
+
   private async take(message: InboxMessage): Promise<void> {
-    const { store, botId } = this.options
+    const { store, botId, log } = this.options
     const { app } = this
     const { channel, ts, threadTs, userId, text, mentioned, kind } = message
     if (!app) {
       return this.slack.handle(botId, message, () => {})
+    }
+    if (this.now() - Number(ts) * 1000 > TOO_OLD_MS) {
+      // Kept before the server stopped, or while Slack failed.
+      this.slack.handle(botId, message, () => {})
+      log('slack-message-dropped', { bot: botId, channel, code: 'too_old' })
+      return
     }
     // Being on the list isn't enough: guests and people from other companies may not ask.
     const person = text === null ? null : await this.person(app, userId)
@@ -340,8 +670,13 @@ export class SlackBot {
       refused = 'not_allowed'
     } else {
       // Direct messages outside a thread are one conversation; in a channel each message starts a thread.
-      const root = threadTs ?? (kind === 'direct_message' ? null : ts)
+      const direct = kind === 'direct_message'
+      const root = threadTs ?? (direct ? null : ts)
       const context = threadTs ? await this.context(app, message, threadTs) : []
+      // One that was missed, or kept before a stop, may be of someone who has left since.
+      if (!direct && !this.live.has(`${channel}:${ts}`) && !(await this.isIn(channel, userId))) {
+        return this.slack.handle(botId, message, () => {})
+      }
       // Asked last: its channels may have been narrowed since the message came, or this one shared.
       if (await this.barred(channel, 'hear')) {
         return this.slack.handle(botId, message, () => {})
@@ -602,7 +937,7 @@ export class SlackBot {
         cursor = answer.response_metadata?.next_cursor || undefined
       } while (cursor)
     } catch (error) {
-      if (!isRefusal(error)) {
+      if (!isGone(error)) {
         throw error
       }
     }

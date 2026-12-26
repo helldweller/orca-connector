@@ -183,7 +183,8 @@ for (const [name, failures] of [
     await until('working landed', () => slack.posts().length === 1)
     await orca.answer(start, 'THE ANSWER')
     await until('checked', () => slack.reactionsOn(asked).includes('white_check_mark'))
-    await until('only the answer', () => slack.posts().length === 1)
+    // Not just one post: that is "Working on it" while the answer waits for its second try.
+    await until('only the answer', () => slack.posts().join() === 'THE ANSWER')
     await settle()
     assert.deepEqual(slack.posts(), ['THE ANSWER'])
   })

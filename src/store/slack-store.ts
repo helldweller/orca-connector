@@ -72,6 +72,8 @@ const RUNNING = `d.slack_ts IS NOT NULL AND d.ended IS NULL AND d.state IN ('rec
 const COMPUTER_GONE_MS = 3 * 60_000
 // Orca reports the end of every request; one that went quiet with no turn running was lost there.
 const LOST_AFTER_MS = 15 * 60_000
+// Longer than a missed message may still be asked, so one that was handled is never read as a new one.
+const HANDLED_KNOWN_MS = 2 * 24 * 60 * 60_000
 
 /** One per conversation: a thread in a channel, or a person's direct messages. */
 export const conversationId = (
@@ -156,30 +158,55 @@ export class SlackStore {
 
   // --- From Slack ---
 
-  /** Whether the bot already takes part in a thread, or is about to. */
-  takesPart(botId: string, app: SlackApp, channel: string, thread: string): boolean {
+  /** Whether the bot already took part in a thread, or was about to, when message `ts` came. What was said
+   *  there before it was called isn't for it, however late that is read. */
+  takesPart(botId: string, app: SlackApp, channel: string, thread: string, ts: string): boolean {
     return (
       this.store.get(
-        `SELECT 1 FROM conversations WHERE external_id = ?1 AND bot_id = ?2
+        `SELECT 1 FROM conversations WHERE external_id = ?1 AND bot_id = ?2 AND ?5 > ifnull(
+           (SELECT min(slack_ts) FROM deliveries WHERE external_id = ?1), '')
          UNION ALL
-         SELECT 1 FROM slack_inbox WHERE bot_id = ?2 AND handled = 0 AND text IS NOT NULL
-           AND channel = ?3 AND coalesce(thread_ts, ts) = ?4`,
+         SELECT 1 FROM slack_inbox INDEXED BY slack_inbox_waiting WHERE bot_id = ?2 AND handled = 0 AND text IS NOT NULL
+           AND channel = ?3 AND coalesce(thread_ts, ts) = ?4 AND ts < ?5`,
         conversationId(app, channel, thread),
         botId,
         channel,
-        thread
+        thread,
+        ts
       ) !== undefined
     )
   }
 
-  /** Keeps a message for handling; false when Slack sent it before, as itself or as a mention. */
-  receive(botId: string, message: Omit<InboxMessage, 'receivedAt'>, now: number): boolean {
+  /** Notes that nothing up to then was missed in Slack. Never goes back. */
+  readUpTo(botId: string, ts: string): void {
+    this.store.run(
+      `UPDATE bots SET slack_read_to = ?1 WHERE id = ?2 AND ifnull(slack_read_to, '') < ?1`,
+      ts,
+      botId
+    )
+  }
+
+  /** Where the bot has talked: its threads, and direct messages, those of late first. */
+  talks(botId: string): { channel: string; threadTs: string | null; activeAt: number }[] {
+    return this.store.all(
+      `SELECT channel, thread_ts AS threadTs, active_at AS activeAt FROM conversations
+       WHERE bot_id = ? AND channel IS NOT NULL ORDER BY active_at DESC`,
+      botId
+    )
+  }
+
+  /** Keeps a message for handling; false when Slack sent it before, as itself or as a mention. `called`: the
+   *  bot was in its thread by then, so that one dismissed before that was known is kept after all. */
+  receive(botId: string, message: Omit<InboxMessage, 'receivedAt'>, now: number, called = false): boolean {
     const { channel, ts, threadTs, userId, text, mentioned, kind } = message
     return (
       this.store.run(
         `INSERT INTO slack_inbox
            (bot_id, channel, ts, thread_ts, user_id, text, mentioned, kind, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO UPDATE SET user_id = excluded.user_id, text = excluded.text, handled = 0,
+           mentioned = excluded.mentioned, kind = excluded.kind, created_at = excluded.created_at
+           WHERE ? AND slack_inbox.kind = '' AND slack_inbox.thread_ts IS NOT NULL`,
         botId,
         channel,
         ts,
@@ -188,15 +215,43 @@ export class SlackStore {
         text,
         Number(mentioned),
         kind,
-        now
+        now,
+        Number(called)
       ) > 0
     )
   }
 
+  /** Whether a message was kept before, handled or not. */
+  knows(botId: string, channel: string, ts: string): boolean {
+    return (
+      this.store.get('SELECT 1 FROM slack_inbox WHERE bot_id = ? AND channel = ? AND ts = ?', botId, channel, ts) !==
+      undefined
+    )
+  }
+
+  /** Remembers a message that isn't for the bot, by its time alone. `thread`: the one it would be for the bot
+   *  in, had the bot been called there before. */
+  dismiss(botId: string, channel: string, ts: string, thread: string | null, now: number): void {
+    this.store.run(
+      `INSERT INTO slack_inbox (bot_id, channel, ts, thread_ts, user_id, mentioned, kind, handled, created_at)
+       VALUES (?, ?, ?, ?, '', 0, '', 1, ?) ON CONFLICT DO NOTHING`,
+      botId,
+      channel,
+      ts,
+      thread,
+      now
+    )
+  }
+
+  /** The first of each conversation, so that none keeps the others out. By when they were written: one that
+   *  was missed may be read after a later one came. */
   waitingMessages(botId: string): InboxMessage[] {
     return this.store
       .all(
-        'SELECT * FROM slack_inbox WHERE bot_id = ? AND handled = 0 ORDER BY created_at, ts LIMIT 200',
+        `SELECT * FROM (SELECT *, row_number() OVER (
+             PARTITION BY channel, coalesce(thread_ts, iif(channel LIKE 'D%', '', ts)) ORDER BY ts) AS place
+           FROM slack_inbox INDEXED BY slack_inbox_waiting WHERE bot_id = ? AND handled = 0)
+         WHERE place = 1 ORDER BY ts LIMIT 200`,
         botId
       )
       .map((row) => ({
@@ -573,10 +628,10 @@ export class SlackStore {
     for (let older = keepMs / 2; this.store.size() > maxBytes && older > 60_000; older /= 2) {
       gone += this.deleteOver(now - older, oldest)
     }
-    // Slack may repeat a message for hours: what was handled is remembered a day, without its words.
+    // What was handled is remembered a while, without its words: Slack may repeat it, or it is read again.
     this.store.run(
       'DELETE FROM slack_inbox WHERE handled = 1 AND created_at < ?',
-      Math.min(oldest, now - 24 * 60 * 60_000)
+      Math.min(oldest, now - HANDLED_KNOWN_MS)
     )
     this.store.run(
       'DELETE FROM slack_presses WHERE handled = 1 AND created_at < ?',

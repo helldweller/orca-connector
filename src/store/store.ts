@@ -92,6 +92,8 @@ export type Bot = {
   agent: string | null
   connected: boolean
   slack: SlackApp | null
+  /** Slack's time up to which nothing was missed there; null before the first connection. */
+  readTo: string | null
 }
 
 /** A snapshot's conversation; `prompt` is undefined when it was unreadable, so nothing is concluded. */
@@ -207,7 +209,8 @@ export class Store extends Database {
           members: JSON.parse(String(row.members)) as string[],
           agent: row.agent as string | null,
           connected: row.connected === 1,
-          slack: row.slack ? (JSON.parse(String(row.slack)) as SlackApp) : null
+          slack: row.slack ? (JSON.parse(String(row.slack)) as SlackApp) : null,
+          readTo: row.slack_read_to as string | null
         }
       : null
   }
@@ -223,11 +226,13 @@ export class Store extends Database {
     return this.readBot(this.get('SELECT * FROM bots WHERE id = ?', botId))
   }
 
-  /** Disconnecting takes back what is waiting, so nothing old wakes the bot once it is back. */
+  /** Disconnecting takes back what is waiting, so nothing old wakes the bot once it is back; nor does
+   *  what was said in Slack meanwhile. */
   setConnected(computerId: number, botId: string, connected: boolean): void {
     this.tx(() => {
       const changed = this.run(
-        'UPDATE bots SET connected = ? WHERE id = ? AND computer_id = ?',
+        `UPDATE bots SET connected = ?, slack_read_to = iif(connected, slack_read_to, NULL)
+         WHERE id = ? AND computer_id = ?`,
         Number(connected),
         botId,
         computerId
@@ -363,6 +368,8 @@ export class Store extends Database {
         ...(slack ? slackLinks(bot.slack!.teamId, slack) : {})
       }
       const bare = slack?.bare ? { bareMention: true } : {}
+      // When it was written: it may have been missed for hours, and a day is all it may wait.
+      const askedAt = slack ? Math.min(now, Math.floor(Number(slack.ts) * 1000)) : now
       const deliveryId = this.enqueue(
         externalId,
         userId,
@@ -371,7 +378,7 @@ export class Store extends Database {
               kind: 'send',
               text,
               asker,
-              askedAt: now,
+              askedAt,
               ...bare,
               ...(slack?.mentioned ? { mentioned: true } : {})
             }
@@ -380,10 +387,10 @@ export class Store extends Database {
               prompt: text,
               mentioned: slack?.mentioned ?? true,
               asker,
-              askedAt: now,
+              askedAt,
               ...bare
             },
-        now + CONNECTOR_LIMITS.requestWaitMs,
+        askedAt + CONNECTOR_LIMITS.requestWaitMs,
         { now, slackTs: slack?.ts }
       )
       this.run(

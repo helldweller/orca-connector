@@ -181,6 +181,11 @@ export class Database {
       for (const migration of MIGRATIONS.slice(done)) {
         this.db.exec(migration)
       }
+      if (!this.get(`SELECT 1 FROM pragma_table_info('bots') WHERE name = 'slack_read_to'`)) {
+        // Slack's time up to which nothing was missed; null: from the next connection on. No migration, since
+        // the version before this one opens no file with a higher number. It never reads this.
+        this.db.exec('ALTER TABLE bots ADD COLUMN slack_read_to TEXT')
+      }
       if (version < MIGRATIONS.length) {
         this.db.exec(`${TAKE_BACK} PRAGMA user_version = ${MIGRATIONS.length}`)
       }

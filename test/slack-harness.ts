@@ -28,6 +28,7 @@ export async function startSlack(
   const slack = await new FakeSlack().start()
   t.after(() => slack.stop())
   const server = await startServer(t)
+  slack.now = server.now
   const app = { teamId: TEAM, teamName: 'Home', appId: APP, botUserId: BOT, onlyOwner: false, channels: [], ...options.app }
   new SlackStore(server.store).setApp('bot-1', app)
   const orca = new FakeOrca(server.origin, server.token, [{ id: 'bot-1', members: options.members ?? [] }])
@@ -49,12 +50,15 @@ export async function startSlack(
       paceMs: 0,
       landMs: 50,
       backoffMs: 20,
+      readMs: 5,
       ...options.bot
     })
     bot.start()
     await until('connected', () => slack.sockets.size > 0)
   }
   await startBot()
+  // A stop before this would leave the bot as new as it was.
+  await until('noted', () => server.store.bot('bot-1')!.readTo !== null)
   t.after(() => bot.stop())
   /** The bot's next work, as Orca gets it. */
   const next = async (): Promise<Delivery> => {
