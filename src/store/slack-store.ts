@@ -372,11 +372,13 @@ export class SlackStore {
     )
   }
 
-  /** The Slack channel of one of a bot's conversations. */
+  /** The Slack channel of one of a bot's conversations that has a chat in Orca, or is just getting one. */
   channelOf(botId: string, externalId: string): string | null {
     return (
       this.store.get<{ channel: string | null }>(
-        'SELECT channel FROM conversations WHERE bot_id = ? AND external_id = ?',
+        `SELECT channel FROM conversations c WHERE bot_id = ? AND external_id = ? AND (has_chat = 1 OR EXISTS (
+           SELECT 1 FROM deliveries d WHERE d.external_id = c.external_id AND d.kind = 'start'
+             AND d.state IN ('leased', 'received')))`,
         botId,
         externalId
       )?.channel ?? null
@@ -405,8 +407,8 @@ export class SlackStore {
   ownPost(botId: string, channel: string, ts: string): { key: string; ts: string }[] {
     return this.store.all(
       `SELECT s.key, s.ts FROM slack_posts p JOIN slack_posts s ON s.external_id = p.external_id
-         AND (s.key = p.key OR substr(s.key, 1, length(p.key) + 1) = p.key || ':') AND s.ts <> ''
-       WHERE p.external_id = ? AND p.ts = ? ORDER BY s.key`,
+         AND (s.key = p.key OR s.part_of = p.key) AND s.ts <> ''
+       WHERE p.external_id = ? AND p.ts = ? ORDER BY s.part_of IS NOT NULL, s.ts`,
       `post:${botId}:${channel}`,
       ts
     )
@@ -610,17 +612,18 @@ export class SlackStore {
   }
 
   /** A post's record: undefined before the first try, ts null when a try may or may not have landed. */
-  post(key: string): { ts: string | null; started_at: number } | undefined {
-    return this.store.get('SELECT ts, started_at FROM slack_posts WHERE key = ?', key)
+  post(key: string): { ts: string | null; started_at: number; request: string | null } | undefined {
+    return this.store.get('SELECT ts, started_at, request FROM slack_posts WHERE key = ?', key)
   }
 
-  postStarted(key: string, externalId: string, now: number): void {
+  postStarted(key: string, externalId: string, now: number, request: string | null = null): void {
     this.store.run(
-      `INSERT INTO slack_posts (key, external_id, started_at) VALUES (?, ?, ?)
+      `INSERT INTO slack_posts (key, external_id, started_at, request) VALUES (?, ?, ?, ?)
        ON CONFLICT (key) DO UPDATE SET started_at = excluded.started_at`,
       key,
       externalId,
-      now
+      now,
+      request
     )
   }
 
@@ -630,11 +633,13 @@ export class SlackStore {
       this.store.run('UPDATE slack_posts SET ts = ? WHERE key = ?', ts, key)
       for (const other of others.filter((each) => each !== ts)) {
         this.store.run(
-          'INSERT INTO slack_posts (key, external_id, ts, started_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING',
+          `INSERT INTO slack_posts (key, external_id, ts, started_at, part_of) VALUES (?, ?, ?, ?, ?)
+           ON CONFLICT DO NOTHING`,
           `${key}:${other}`,
           externalId,
           other,
-          now
+          now,
+          key
         )
       }
     })

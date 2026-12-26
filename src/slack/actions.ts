@@ -1,5 +1,6 @@
 // What an agent does in Slack by itself: `orca slack` and `orca bot connectors`. It works only where people
 // may ask the bot, and changes only what it posted this way.
+import { createHash } from 'node:crypto'
 import {
   CONNECTOR_USER_CONTAINER,
   formatConnectorRef,
@@ -84,17 +85,7 @@ export async function act(bot: SlackBot, request: ConnectorActionRequest): Promi
     if (!app) {
       throw new Refusal('not_connected', 'This bot has no Slack app on the connector server.')
     }
-    const action = new Action(bot, app, request)
-    const { postId } = request.args
-    if (!postId) {
-      return { ok: true, result: await action.run() }
-    }
-    let posting = bot.posting.get(postId)
-    if (!posting) {
-      posting = action.run().finally(() => bot.posting.delete(postId))
-      bot.posting.set(postId, posting)
-    }
-    return { ok: true, result: await posting }
+    return { ok: true, result: await new Action(bot, app, request).run() }
   } catch (error) {
     if (error instanceof Refusal) {
       return { ok: false, refusal: error.code, message: error.message, ...error.more }
@@ -438,7 +429,9 @@ class Action {
       const { conversation, turnFor } = request
       const person = bot.slack.lastAsker(bot.id, channel)
       const here = conversation?.source === 'slack' && bot.slack.channelOf(bot.id, conversation.externalId) === channel
-      if (!person || !bot.slack.mayAsk(bot.id, person) || !(here || (turnFor === 'owner' && person === bot.askers().owner))) {
+      const may = person && bot.slack.mayAsk(bot.id, person) && (here || (turnFor === 'owner' && person === bot.askers().owner))
+      // Someone who left the workspace is still on the list, and their chat still there.
+      if (!may || !(await bot.person(this.app, person, 0)).member) {
         throw new Refusal('not_allowed', "Those are someone's direct messages with the bot. Only a chat with that person there can read them.")
       }
     }
@@ -571,23 +564,42 @@ class Action {
     }
   }
 
-  private async post({ channel, thread, ts }: Place): Promise<ConnectorActionResult> {
-    const { bot } = this
+  private post({ channel, thread, ts }: Place): Promise<ConnectorActionResult> {
+    const { posting, id } = this.bot
     const { postId } = this.request.args
     const words = this.words()
     if (!postId) {
       throw new Refusal('invalid_request', 'A post needs a postId.')
     }
     const root = thread ?? ts
-    const key = `post:${bot.id}:${postId}`
-    if (!bot.slack.post(key)) {
+    // Orca may choose any postId, and this key goes to Slack and the log.
+    const key = `post:${id}:${hash(postId)}`
+    const request = hash(JSON.stringify([channel, root ?? null, words]))
+    let now = posting.get(key)
+    if (!now) {
+      now = { request, result: this.publish(key, request, channel, root, words).finally(() => posting.delete(key)) }
+      posting.set(key, now)
+    }
+    if (now.request !== request) {
+      throw POST_ID_USED
+    }
+    return now.result
+  }
+
+  private async publish(key: string, request: string, channel: string, root: string | undefined, words: string) {
+    const { bot } = this
+    const before = bot.slack.post(key)
+    if (before && before.request !== request) {
+      throw POST_ID_USED
+    }
+    if (!before) {
       await this.admit(channel, 'speak')
       if (bot.slack.postedSince(bot.id, channel, bot.now() - LATELY_MS) >= MAX_POSTS_LATELY) {
         throw new Refusal('rate_limited', `The bot posted ${MAX_POSTS_LATELY} messages there in ten minutes. Nothing was posted. Try again later.`)
       }
     }
     const externalId = bot.slack.postsIn(bot.id, channel)
-    const posted = await bot.postOnce(key, { externalId, channel, threadTs: root ?? null }, words, true).catch((error: unknown) => {
+    const posted = await bot.postOnce(key, { externalId, channel, threadTs: root ?? null }, words, request).catch((error: unknown) => {
       if (error instanceof SlackError && BARRED[error.code]) {
         throw new Refusal('not_allowed', BARRED[error.code]!)
       }
@@ -672,6 +684,12 @@ class Action {
   }
 }
 
+const hash = (text: string): string => createHash('sha256').update(text).digest('hex')
+
+const POST_ID_USED = new Refusal(
+  'post_id_used',
+  'That postId belongs to another post, to another place or with other words. Nothing was posted.'
+)
 const UNCERTAIN = new Refusal(
   'post_uncertain',
   "Slack didn't say whether that was posted, so it wasn't posted again. Read the place before you post it once more."

@@ -210,6 +210,8 @@ The project name in `.env` applies in new terminals. Define the CLI wrapper agai
 Without Docker, stop `serve` and CLI writes, note `git rev-parse HEAD`, and back up the database,
 any WAL and SHM files, and `orca-connector.db.slack.json`. Then `git pull --ff-only` and rebuild.
 To roll back, check out the saved revision, restore into an empty data directory and rebuild.
+An earlier version run on the current database instead forgets what `orca slack post` sent after
+`--keep-days`, so `edit` and `delete` refuse those posts.
 
 ## Keep it away from the agents
 
