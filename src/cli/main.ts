@@ -3,7 +3,8 @@ import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
 import { createConnectorServer, type Log } from '../host/server.js'
-import { SlackBot } from '../slack/bot.js'
+import { SlackBot, type SlackTokens } from '../slack/bot.js'
+import { SlackConnect } from '../slack/connect.js'
 import { checkChannels, checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
 import { SlackStore } from '../store/slack-store.js'
 import { NewerDatabase } from '../store/database.js'
@@ -11,21 +12,30 @@ import { Refused, Store, type SlackApp } from '../store/store.js'
 
 const USAGE = `orca-connector: an unofficial connector server for Orca
 
+  serve [--host 127.0.0.1] [--port 8787] [--public-url <url>] [--keep-days 7] [--max-db-mb 500]
   token issue <computer>                 make a computer's token; it is shown once
   token revoke <computer>
-  bot add <bot id> --computer <computer> --owner <user id>
-  slack add <bot id> [--tokens <file>] [limits]
-                                         give a bot its Slack app, or new tokens; reads the xoxb- and
-                                         xapp- tokens from the file, or from standard input
   slack limit <bot id> [limits]          change who may ask and where, at once; prints the result
-    --only-owner                         only the bot's owner may ask; so it is unless you say:
+    --only-owner                         only the bot's owner may ask
     --allow-listed                       the people Orca lists for the bot may ask too
     --channel <channel id>|dm            only here, instead of where it was before; repeat for more
     --all-channels                       everywhere the bot is a member, and in direct messages
+
+Connect Slack in Orca does the rest: the owner and the people Orca lists may ask everywhere the bot is.
+Only its owner can connect a bot there again, and only the owners of a computer's bots can connect new ones.
+To let someone else do it:
+  bot add <bot id> --computer <computer> --owner <user id>
+
+To connect a bot by hand:
+  bot add                                as above
+  slack add <bot id> [--tokens <file>] [limits]
+                                         give a bot its Slack app, or new tokens; reads the xoxb- and
+                                         xapp- tokens from the file, or from standard input
+                                         only the owner may ask, unless the limits say otherwise
   slack remove <bot id>
-  serve [--host 127.0.0.1] [--port 8787] [--public-url <url>] [--keep-days 7] [--max-db-mb 500]
 
 To try a bot without Slack:
+  bot add <bot id> --computer <computer> --owner <user id> --test
   send <bot id> --as <user id> [--conversation <id>] <text>
   answer <conversation> --as <owner's id> --option=<id> [--prompt <id>]
   stop <conversation> --as <owner's id>
@@ -50,6 +60,7 @@ async function run(): Promise<void> {
       'public-url': { type: 'string' },
       computer: { type: 'string' },
       owner: { type: 'string' },
+      test: { type: 'boolean' },
       as: { type: 'string' },
       conversation: { type: 'string' },
       option: { type: 'string' },
@@ -143,7 +154,8 @@ async function run(): Promise<void> {
         store.addBot(
           need(args[0], 'a bot id'),
           need(values.computer, '--computer'),
-          user(values.owner, '--owner')
+          user(values.owner, '--owner'),
+          values.test
         )
         break
       case 'slack add': {
@@ -158,8 +170,10 @@ async function run(): Promise<void> {
         // Channels of another workspace say nothing about this one's.
         const limits = limitsOver(bot.slack?.teamId === app.teamId ? bot.slack : null)
         warn(await checkChannels(tokens.bot, limits.channels, SLACK_API))
-        slack.setApp(botId, { ...app, ...limits })
-        tokenFile.set(botId, tokens)
+        store.tx(() => {
+          slack.setApp(botId, { ...app, ...limits })
+          tokenFile.set(botId, tokens)
+        })
         print({ ...app, ...limits, notPermitted: missing })
         console.error('Restart the server, then finish Connect Slack for the bot in Orca.')
         break
@@ -183,8 +197,9 @@ async function run(): Promise<void> {
       }
       case 'slack remove': {
         const botId = need(args[0], 'a bot id')
+        // In this order, so that the server's next start finishes it if this dies in between.
         slack.removeApp(botId)
-        tokenFile.set(botId, undefined)
+        store.tx(() => tokenFile.set(botId, undefined))
         break
       }
       case 'send': {
@@ -231,12 +246,42 @@ type ServeOptions = {
 
 function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void {
   const { host, port, publicUrl, keepMs, maxBytes } = options
-  const url = publicUrl?.replace(/\/+$/, '') ?? `http://${host}:${port}`
+  if (publicUrl !== undefined && !/^https?:\/\/[^/]/.test(URL.parse(publicUrl)?.href ?? '')) {
+    throw new Refused('--public-url is an address such as https://connector.example.net')
+  }
+  const given = publicUrl && URL.parse(publicUrl)!.href.replace(/\/+$/, '')
+  const url = (): string =>
+    given || `http://${host.includes(':') ? `[${host}]` : host}:${(server.address() as AddressInfo).port}`
+  const bots = new Map<string, SlackBot>()
+  let ending = false
+  const startBot = (botId: string, tokens: SlackTokens): void => {
+    void bots.get(botId)?.stop()
+    const bot = new SlackBot({ store, botId, tokens, log, ...(SLACK_API ? { apiUrl: SLACK_API } : {}) })
+    bots.set(botId, bot)
+    // One connected while the server stops waits for its next start.
+    if (!ending) {
+      bot.start()
+    }
+  }
+  const connect = new SlackConnect({
+    store,
+    tokenFile,
+    log,
+    publicUrl: url,
+    startBot,
+    stopBot: async (botId) => {
+      const bot = bots.get(botId)
+      bots.delete(botId)
+      await bot?.stop()
+    },
+    ...(SLACK_API ? { apiUrl: SLACK_API } : {})
+  })
   const { server, stop } = createConnectorServer({
     store,
     log,
-    publicUrl: () => url,
-    slackBot: (botId) => bots.find(({ id }) => id === botId)
+    publicUrl: url,
+    slackBot: (botId) => bots.get(botId),
+    connect
   })
   const slack = new SlackStore(store)
   // Cleaning keeps to the limit; past this, writes fail, and Slack and Orca send again what wasn't kept.
@@ -255,9 +300,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
       log('error', { name, code })
     }
   }
-  const bots = Object.entries(tokenFile.read()).map(
-    ([botId, tokens]) => new SlackBot({ store, botId, tokens, log, ...(SLACK_API ? { apiUrl: SLACK_API } : {}) })
-  )
+  // A damaged file stops the server here.
+  tokenFile.read()
   let timer: NodeJS.Timeout | undefined
   server.on('error', (error: NodeJS.ErrnoException) => {
     console.error(`cannot listen on ${host}:${port}: ${error.code}`)
@@ -270,11 +314,13 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     store.askHellos()
     upkeep()
     timer = setInterval(upkeep, 60_000)
-    bots.forEach((bot) => bot.start())
+    connect.settle()
+    Object.entries(tokenFile.read()).forEach(([botId, tokens]) => startBot(botId, tokens))
   })
   const end = (): void => {
+    ending = true
     clearInterval(timer)
-    void Promise.all([stop(), ...bots.map((bot) => bot.stop())]).then(() => store.close())
+    void Promise.all([stop(), ...[...bots.values()].map((bot) => bot.stop())]).then(() => store.close())
   }
   process.once('SIGTERM', end)
   process.once('SIGINT', end)

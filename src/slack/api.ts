@@ -25,7 +25,9 @@ export class SlackError extends Error {
     /** Slack takes the method again after this. */
     readonly retryMs = 0,
     /** The permissions Slack says the app lacks. */
-    readonly needed?: string
+    readonly needed?: string,
+    /** What Slack finds wrong with a manifest, and where in it. It may quote it, so it isn't for the log. */
+    readonly problems: readonly string[] = []
   ) {
     super(`${method}: ${code}`)
   }
@@ -48,15 +50,22 @@ export type SlackCall = (
   args?: Record<string, string | number | boolean | undefined>
 ) => Promise<SlackAnswer>
 
+/** How a call says who makes it: a token, an app by its secret, or null for a method that asks no one. */
+export type Credentials = string | { clientId: string; clientSecret: string } | null
+
 /**
  * Calls with one token. A rate limit, which is per method, comes back as an error at once: whoever calls
  * must look again whether the call should still be made once it is over. Until then the method isn't tried.
  */
 export function slackApi(
-  token: string,
+  credentials: Credentials,
   options: { url: string; signal?: AbortSignal; onLimit?: (method: string, ms: number) => void }
 ): SlackCall {
   const { url, signal, onLimit } = options
+  const authorization =
+    credentials === null || typeof credentials === 'string'
+      ? credentials && `Bearer ${credentials}`
+      : `Basic ${Buffer.from(`${credentials.clientId}:${credentials.clientSecret}`).toString('base64')}`
   const limitedUntil = new Map<string, number>()
   return async (method, args = {}) => {
     const left = (limitedUntil.get(method) ?? 0) - performance.now()
@@ -75,7 +84,7 @@ export function slackApi(
     try {
       response = await fetch(new URL(method, url), {
         method: 'POST',
-        headers: { authorization: `Bearer ${token}` },
+        headers: authorization ? { authorization } : {},
         body,
         redirect: 'error',
         signal: signal ? AbortSignal.any([signal, timeout]) : timeout
@@ -104,7 +113,7 @@ export function slackApi(
     const code =
       typeof answer.error !== 'string' ? `http_${response.status}` : /^\w{1,64}$/.test(answer.error) ? answer.error : 'unknown_error'
     const unsure = response.status >= 500 || UNSURE.has(code) || !answer.error
-    throw new SlackError(method, code, unsure, 0, scopeNames(answer.needed))
+    throw new SlackError(method, code, unsure, 0, scopeNames(answer.needed), problemsIn(answer.errors))
   }
 }
 
@@ -112,4 +121,11 @@ export function slackApi(
 function scopeNames(needed: unknown): string | undefined {
   const names = String(needed ?? '').split(',')
   return names.filter((name) => /^[a-z_.]{1,40}:[a-z_.:]{1,40}$/.test(name)).slice(0, 10).join(',') || undefined
+}
+
+/** As `where: what`, such as `/oauth_config/redirect_urls/0: ...`. */
+function problemsIn(errors: unknown): string[] {
+  return (Array.isArray(errors) ? errors : []).slice(0, 5).flatMap((each: { message?: unknown; pointer?: unknown }) =>
+    typeof each?.message === 'string' ? `${typeof each.pointer === 'string' ? `${each.pointer}: ` : ''}${each.message}` : []
+  )
 }

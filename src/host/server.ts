@@ -14,6 +14,7 @@ import { SequenceSchema } from '../contract/wire-scalars.js'
 import { act, findMembers } from '../slack/actions.js'
 import { SlackError } from '../slack/api.js'
 import type { SlackBot } from '../slack/bot.js'
+import type { SlackConnect } from '../slack/connect.js'
 import { TEST_TEAM_ID, testAppId, testBotUserId, type Bot, type Store } from '../store/store.js'
 import { readEvents } from './events.js'
 
@@ -39,7 +40,7 @@ const MAX_EVENTS = 5_000
 const MAX_REPLY_BYTES = 128 * 1024
 const STOP_GRACE_MS = 3_000
 
-const HelloBot = ConnectorBotSchema.pick({ id: true, agent: true, members: true })
+const HelloBot = ConnectorBotSchema.pick({ id: true, agent: true, members: true }).extend({ name: z.string().catch('') })
 const Poll = z.object({ v: z.literal(1), helloRev: SequenceSchema })
 const Acks = Poll.extend({ acks: z.array(z.unknown()) })
 const Ack = ConnectorAcksRequestSchema.shape.acks.element
@@ -60,15 +61,17 @@ export type ConnectorServerOptions = {
   publicUrl: () => string
   /** The bots that run in Slack. */
   slackBot?: (botId: string) => SlackBot | undefined
+  /** Connect Slack in Orca, from the configuration token to the installed app. */
+  connect?: SlackConnect
   holdMs?: number
   tickMs?: number
   now?: () => number
 }
 
-type Answer = { status: number; body?: unknown }
-const NO_CONTENT: Answer = { status: 204 }
+export type Answer = { status: number; body?: unknown }
+export const NO_CONTENT: Answer = { status: 204 }
 const NO_SUCH_ROUTE: Answer = { status: 404 }
-const refusal = (status: number, error: string): Answer => ({ status, body: { error } })
+export const refusal = (status: number, error: string): Answer => ({ status, body: { error } })
 // Orca shows its owner a refusal only when it comes with words.
 const INVALID_TOKEN: Answer = {
   status: 401,
@@ -77,10 +80,13 @@ const INVALID_TOKEN: Answer = {
     message: 'This connector server does not accept this token. It may have been revoked.'
   }
 }
-const INVALID = refusal(400, 'invalid_request')
+export const INVALID = refusal(400, 'invalid_request')
 const TOO_LARGE = refusal(413, 'request_too_large')
 const HELLO_REQUIRED = refusal(409, 'hello_required')
-const UNKNOWN_BOT = refusal(404, 'unknown_bot')
+export const UNKNOWN_BOT = refusal(404, 'unknown_bot')
+
+/** Where Slack sends the owner back to. The one route that acts without a computer's token. */
+export const CALLBACK_PATH = '/slack/oauth/callback'
 
 const CONNECTED_PAGE = `<!doctype html><meta charset="utf-8"><title>Connected</title>
 <p>This bot is connected to your connector server. You can close this page and go back to Orca.</p>`
@@ -90,7 +96,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   /** Answers held polls and stops taking requests, dropping any still unfinished after 3 seconds. */
   stop: () => Promise<void>
 } {
-  const { store, log, publicUrl, slackBot, now = Date.now, tickMs = 250 } = options
+  const { store, log, publicUrl, slackBot, connect, now = Date.now, tickMs = 250 } = options
   const holdMs = options.holdMs ?? CONNECTOR_LIMITS.initialPollHoldMs
   let stopping = false
   // Orca holds one poll at a time, so a computer's newer poll means it gave the older one up.
@@ -105,6 +111,9 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     // An unreadable bot counts as not listed, so no one can wake it.
     const read = bots?.flatMap((bot) => HelloBot.safeParse(bot).data ?? [])
     const helloRev = store.hello(computer, read, now())
+    if (read) {
+      connect?.listed(computer, read)
+    }
     log('hello', { computer, helloRev, orcaVersion, bots: read?.length })
     return { status: 200, body: { helloRev, features: FEATURES } }
   }
@@ -309,8 +318,10 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     const url = new URL(request.url ?? '/', 'http://connector')
     const route = `${request.method} ${url.pathname}`
     const [, botPart, rest = ''] = /^\/v1\/connector\/bots\/([^/]+)\/(.+)$/.exec(url.pathname) ?? []
-    const bot = botPart === undefined ? undefined : store.botOf(computer, decoded(botPart))
-    if (bot === null) {
+    const botId = botPart === undefined ? undefined : decoded(botPart)
+    const bot = botId === undefined ? undefined : store.botOf(computer, botId)
+    // One that no computer has yet can still be connected.
+    if (bot === null && (!connect || store.bot(botId!))) {
       return UNKNOWN_BOT
     }
     // A picture may be larger than the body limit, and there is nowhere to show it.
@@ -324,6 +335,14 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     }
     if (body === OVERSIZED) {
       return TOO_LARGE
+    }
+    const asked = `${request.method} ${botId === undefined ? url.pathname : rest}`
+    const connecting = await connect?.answer(computer, botId, asked, url.searchParams, body)
+    if (connecting) {
+      return connecting
+    }
+    if (bot === null) {
+      return UNKNOWN_BOT
     }
     if (bot) {
       return botRoute(computer, bot, `${request.method} ${rest}`, url.searchParams, body)
@@ -353,6 +372,21 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     if (request.method === 'GET' && request.url === '/connected') {
       response.setHeader('content-type', 'text/html; charset=utf-8')
       response.end(CONNECTED_PAGE)
+      return
+    }
+    if (connect && request.method === 'GET' && request.url?.startsWith(`${CALLBACK_PATH}?`)) {
+      const { status, html } = await connect.finish(request.url.slice(CALLBACK_PATH.length))
+      response.writeHead(status, {
+        'content-type': 'text/html; charset=utf-8',
+        'content-security-policy': "default-src 'none'; frame-ancestors 'none'",
+        'cache-control': 'no-store',
+        // Its own address holds what Slack sent with the person.
+        'referrer-policy': 'no-referrer',
+        'x-content-type-options': 'nosniff',
+        // What else such a request may bring along isn't read.
+        connection: 'close'
+      })
+      response.end(html)
       return
     }
     let answer: Answer

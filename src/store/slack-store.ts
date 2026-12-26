@@ -106,6 +106,7 @@ export class SlackStore {
       }
       if (bot.slack?.appId !== app.appId || bot.slack.teamId !== app.teamId) {
         this.leaveSlack(botId)
+        this.store.run('UPDATE bots SET owner_team = ? WHERE id = ?', app.teamId, botId)
       }
       this.store.run('UPDATE bots SET slack = ? WHERE id = ?', JSON.stringify(app), botId)
       this.takeBackOutside(botId, app)
@@ -123,10 +124,20 @@ export class SlackStore {
     })
   }
 
-  removeApp(botId: string): void {
+  /** Gives a bot the app its owner installed from Orca. Nothing is left to do there, so it works at once. */
+  install(computerId: number, botId: string, owner: string, app: SlackApp): void {
+    this.store.tx(() => {
+      this.store.run('UPDATE bots SET owner = ? WHERE id = ? AND computer_id = ?', owner, botId, computerId)
+      this.setApp(botId, app)
+      this.store.setConnected(computerId, botId, true)
+    })
+  }
+
+  /** `noTest`: nor is it in the test workspace after that, so Orca can connect it anew. */
+  removeApp(botId: string, noTest = false): void {
     this.store.tx(() => {
       this.leaveSlack(botId)
-      this.store.run('UPDATE bots SET slack = NULL WHERE id = ?', botId)
+      this.store.run('UPDATE bots SET slack = NULL, no_test = no_test OR ? WHERE id = ?', Number(noTest), botId)
     })
   }
 

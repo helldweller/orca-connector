@@ -13,6 +13,7 @@
   },
   "files": [
     "dist/src",
+    "slack-manifest.yaml",
     "src/contract/LICENSE"
   ],
   "scripts": {

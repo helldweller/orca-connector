@@ -55,12 +55,59 @@ Keep the published port on loopback. Run an HTTPS proxy, for example
 
 ## Connect a bot to Slack
 
-1. Issue a token for the Orca computer and save it when printed. Create the bot in Orca and find its
-   ID with `orca-ide bot list --json` on Linux. In Slack, find your own ID under **Copy member ID** in
-   your profile. Substitute both IDs below.
+First connect the Orca computer that hosts the bot. Issue its token and save it when printed.
+
+```sh
+orca-connector token issue desk </dev/null
+```
+
+In Orca under **Settings → Bots → Your own connector server** for that computer, enable the server, enter
+its URL and the token, save and restart Orca.
+
+### From Orca
+
+1. Open the bot in Orca and choose **Connect Slack**. On [api.slack.com/apps](https://api.slack.com/apps),
+   under **Your App Configuration Tokens**, generate a token for your workspace. Paste its refresh token
+   (`xoxe-…`) in Orca and press **Create Slack app**. The server makes the bot's Slack app from
+   [slack-manifest.yaml](slack-manifest.yaml).
+2. Approve the app in Slack with the account whose token you pasted. That account owns the bot. The
+   browser comes back to the connector server, and the bot starts without a restart.
+3. Invite the bot to a channel (`/invite @Your bot`) or send it a direct message.
+
+**Whose bot it is.** A bot keeps its owner and workspace, also after it is removed from Slack. Only that
+person can connect it again, in that workspace. Once a computer has a bot with an owner, new bots there can
+be connected only by someone who already owns one of its bots. Anyone else is refused before an app is made.
+To allow another person or workspace, the server operator names the person's Slack member ID:
+
+```sh
+orca-connector bot add 'the-bot-id' --computer desk --owner 'U0OWNER'
+```
+
+You and the people under **Who can ask** can use the bot in every channel it was invited to and in direct
+messages. `orca-connector slack limit` narrows that at once.
+
+**The way back from Slack.** By default Slack returns the browser to
+`http://localhost:<port>/slack/oauth/callback`, with the port of the public URL. So the browser must run on
+the connector host or reach it through a tunnel, for example `ssh -L 8787:127.0.0.1:8787 connector-host`.
+With an `https://` public URL Slack returns to that address instead. Slack's
+[PKCE page](https://docs.slack.dev/authentication/using-pkce) allows `http://localhost` and its
+[install page](https://docs.slack.dev/authentication/installing-with-oauth) asks for HTTPS. If Orca or
+Slack's own page rejects the return address, set an HTTPS public URL, restart the server and connect again.
+
+**If it stops halfway.** Choose **Connect Slack** again. The server keeps the app it already made and gives
+a new link. A link works once, for 30 minutes. The configuration token is kept only in memory, for up to 12
+hours, so Orca may ask for a new one after a restart. If you deleted the app in Slack before installing it,
+remove the bot from Slack in Orca first.
+
+Removing the bot from Slack in Orca deletes its tokens and limits here and disconnects it at once, also for
+a bot connected by hand. The app stays in Slack until you delete it on api.slack.com/apps.
+
+### By hand
+
+1. Find the bot's ID with `orca-ide bot list --json` on Linux. In Slack, find your own ID under
+   **Copy member ID** in your profile. Substitute both below.
 
    ```sh
-   orca-connector token issue desk </dev/null
    bot_id='your-orca-bot-id'
    owner='U0OWNER'
    orca-connector bot add "$bot_id" --computer desk --owner "$owner"
@@ -88,9 +135,8 @@ Keep the published port on loopback. Run an HTTPS proxy, for example
    Restart with `docker compose restart connector` after `slack add` or `slack remove`.
    Without Docker, stop and relaunch `serve`.
 
-4. Under **Settings → Bots → Your own connector server** for the computer hosting the bot, enable
-   the server, enter its URL and the computer token, save and restart Orca. Open the bot, choose
-   **Connect Slack** and press **Update in Slack**. The browser confirms the connection.
+4. Open the bot in Orca, choose **Connect Slack** and press **Update in Slack**. The browser confirms the
+   connection.
 
 5. As the owner, mention the bot in the configured channel. Look for **Working on it…**, then its reply.
 
@@ -106,15 +152,15 @@ Keep the published port on loopback. Run an HTTPS proxy, for example
 
 ## Try a bot without Slack
 
-Use `U0OWNER` in step 1, skip steps 2 and 3, then do step 4 with the test workspace.
+Follow **By hand** with `U0OWNER` in step 1 and `--test` at the end of `bot add`, skip steps 2 and 3, then do step 4 with the test workspace.
 
 ```sh
 orca-connector send "$bot_id" --as U0OWNER "Reply with hello"
 orca-connector show "$bot_id"
 ```
 
-When switching to Slack, disconnect the test workspace in Orca and repeat `bot add` with your
-real Slack member ID as `--owner`, then create and connect the app. Only the server operator
+When switching to Slack, disconnect the test workspace in Orca and repeat `bot add` without `--test` and
+with your real Slack member ID as `--owner`. Then choose **Connect Slack**, or create and connect the app by hand. Only the server operator
 can use the local test commands, which trust the supplied `--as` ID.
 
 ## Operate the server
@@ -199,11 +245,14 @@ A timeout or an unavailable context proves little about what the agent can acces
 
 A stolen computer token from the Orca profile can read that computer's bot deliveries, impersonate
 it in replies and show a fake Slack approval card that gets the owner to approve a different
-command. With `--allow-listed`, it can also add its holder to the list of people who may ask. A fork
-build that binds the approval button to the command rejects the substituted approval. Until you use
-such a build, protect the token as a credential that can authorize command execution. The token
-grants no direct access to other computers' bots, Slack credentials or the admin CLI. If it leaks,
-run `token revoke`, issue a replacement and update Orca.
+command. A fork build that binds the approval button to the command rejects the substituted approval.
+Its holder can also add a full member of the bot's workspace to the people who may ask, unless
+`--only-owner` is set, and remove a bot from Slack. They can't become the owner of a bot that has one.
+**On a computer where no bot has an owner yet, the first person to connect one with the token becomes the
+owner.** To settle that beforehand, run `bot add` with the right owner before you hand the token out.
+Protect the token as a credential that can authorize command execution.
+The token grants no direct access to other computers' bots, Slack credentials or the admin CLI. If it
+leaks, run `token revoke`, issue a replacement and update Orca.
 
 ## In Slack
 
@@ -217,7 +266,8 @@ run `token revoke`, issue a replacement and update Orca.
 - After reconnecting, the server reads missed messages in the bot's channels, known DMs and threads
   from the last 7 days. Orca gets at most 24 hours of missed messages. Press missed buttons again.
   Look for `slack-caught-up` and `slack-catch-up-limited` in the log.
-- The owner can ask. Use `--allow-listed` to include people listed in Orca and `--only-owner` to revert.
+- The owner can ask. So can the people listed in Orca, unless the bot was added by hand: then use
+  `--allow-listed` to include them. `--only-owner` refuses everyone but the owner.
   Guests, bots, deactivated accounts and external users are refused. Shared external channels and group
   DMs are refused. `slack limit` changes these limits without a restart. `--channel` replaces the whole
   list, so name every place at once: `--channel C0123ABCD --channel dm` keeps the channel and DMs.
@@ -245,8 +295,9 @@ In a bot's chat, `orca bot connectors` lists the bot's workspace, its channels a
 - Files, search by words, cards, reply buttons, scheduled posts, pins, canvases and lists are not
   supported. Orca turns most of them down itself and calls this server "Orca Cloud" when it does.
 - **Who can ask** in Orca finds full members only, since the server refuses everyone else. In a large
-  workspace the first search may be incomplete. Search again to read further. The list has no effect until
-  `orca-connector slack limit "$bot_id" --allow-listed`, which needs no tokens and no restart.
+  workspace the first search may be incomplete. Search again to read further. For a bot added by hand the
+  list has no effect until `orca-connector slack limit "$bot_id" --allow-listed`, which needs no tokens and
+  no restart.
 
 ## Develop
 

@@ -3,8 +3,9 @@ import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TestContext } from 'node:test'
-import { createConnectorServer } from '../src/host/server.js'
+import { createConnectorServer, type Log } from '../src/host/server.js'
 import type { SlackBot } from '../src/slack/bot.js'
+import type { SlackConnect } from '../src/slack/connect.js'
 import { Store, TEST_TEAM_ID } from '../src/store/store.js'
 import { FakeOrca } from './fake-orca.js'
 
@@ -13,20 +14,27 @@ export const MEMBER = 'U0MEMBER'
 export const STRANGER = 'U0STRANGER'
 
 /** A server on a free port with one computer, "desk", that hosts bot-1, and a clock tests can move. */
-export async function startServer(t: TestContext, options: { holdMs?: number; slackBot?: (botId: string) => SlackBot | undefined } = {}) {
+export async function startServer(t: TestContext, options: {
+  holdMs?: number
+  slackBot?: (botId: string) => SlackBot | undefined
+  /** Made anew at every start, as the server's own is. */
+  connect?: (store: Store, path: string, now: () => number, log: Log) => SlackConnect
+} = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orca-connector-'))
   const path = join(dir, 'test.db')
   const clock = { ahead: 0 }
   const logs: string[] = []
   const now = (): number => Date.now() + clock.ahead
+  const log: Log = (event, facts) => logs.push(JSON.stringify({ event, ...facts }))
   const start = async () => {
     const store = new Store(path)
     const { server, stop } = createConnectorServer({
       store,
       now,
-      log: (event, facts) => logs.push(JSON.stringify({ event, ...facts })),
+      log,
       publicUrl: () => 'https://connector.example.net',
       ...(options.slackBot ? { slackBot: options.slackBot } : {}),
+      ...(options.connect ? { connect: options.connect(store, path, now, log) } : {}),
       holdMs: options.holdMs ?? 150,
       tickMs: 10
     })
@@ -38,6 +46,7 @@ export async function startServer(t: TestContext, options: { holdMs?: number; sl
   const token = running.store.issueToken('desk')
   running.store.addBot('bot-1', 'desk', OWNER)
   const context = {
+    path,
     clock,
     logs,
     now,

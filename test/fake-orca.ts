@@ -26,7 +26,7 @@ export class FakeOrca {
   constructor(
     public origin: string,
     private readonly token: string,
-    readonly bots: { id: string; members: string[] }[] = [{ id: 'bot-1', members: [] }]
+    readonly bots: { id: string; members: string[]; name?: string }[] = [{ id: 'bot-1', members: [] }]
   ) {}
 
   /** One call as Orca makes it; `schema` is what Orca expects back, undefined for a 204. */
@@ -36,7 +36,7 @@ export class FakeOrca {
       schema as never
     ) as Promise<
       | { ok: true; value: any }
-      | { ok: false; status: number | null; error: string | null }
+      | { ok: false; status: number | null; error: string | null; message?: string }
     >
   }
 
