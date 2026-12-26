@@ -148,16 +148,20 @@ CREATE TABLE slack_presses (
   PRIMARY KEY (bot_id, channel, message_ts, action_ts, user_id)
 ) STRICT;
 CREATE INDEX slack_presses_waiting ON slack_presses (bot_id, created_at) WHERE handled = 0;
-`,
-  `
--- Slack's time up to which nothing was missed; null: from the next connection on.
-ALTER TABLE bots ADD COLUMN slack_read_to TEXT;
-UPDATE bots SET slack_read_to = (SELECT max(ts) FROM slack_inbox WHERE bot_id = bots.id)
-  WHERE slack IS NOT NULL AND connected = 1;
 `
 ]
 
-// After the first two: an earlier version let others than the owner answer and stop, and didn't note which
+// Not one of them: the version before this one opens no file with a higher number, and this it never reads.
+const READ_TO = `
+-- Slack's time up to which nothing was missed; null: from the next connection on.
+ALTER TABLE bots ADD COLUMN slack_read_to TEXT;
+UPDATE bots SET slack_read_to = (SELECT max(ts) FROM (
+    SELECT ts FROM slack_inbox WHERE bot_id = bots.id
+    UNION ALL SELECT last_ts FROM conversations WHERE bot_id = bots.id AND channel IS NOT NULL))
+  WHERE slack IS NOT NULL AND connected = 1;
+`
+
+// After any of them: an earlier version let others than the owner answer and stop, and didn't note which
 // question an answer was for.
 const TAKE_BACK = `UPDATE deliveries SET state = 'blocked', ended = 'blocked'
   WHERE kind IN ('answer', 'cancel') AND state IN ('queued', 'leased');`
@@ -182,17 +186,16 @@ export class Database {
       }
       this.db.exec(FIRST_SCHEMA)
       // The version before this one puts its own number back on a file this one has brought up to date.
-      const has = (table: string, column: string): boolean =>
-        this.get('SELECT 1 FROM pragma_table_info(?) WHERE name = ?', table, column) !== undefined
-      const done = Math.max(version, has('bots', 'slack_read_to') ? 3 : has('prompts', 'pane_key') ? 2 : 0)
+      const second = this.get(`SELECT 1 FROM pragma_table_info('prompts') WHERE name = 'pane_key'`)
+      const done = Math.max(version, second ? 2 : 0)
       for (const migration of MIGRATIONS.slice(done)) {
         this.db.exec(migration)
       }
-      if (version < 2) {
-        this.db.exec(TAKE_BACK)
+      if (!this.get(`SELECT 1 FROM pragma_table_info('bots') WHERE name = 'slack_read_to'`)) {
+        this.db.exec(READ_TO)
       }
       if (version < MIGRATIONS.length) {
-        this.db.exec(`PRAGMA user_version = ${MIGRATIONS.length}`)
+        this.db.exec(`${TAKE_BACK} PRAGMA user_version = ${MIGRATIONS.length}`)
       }
     })
   }

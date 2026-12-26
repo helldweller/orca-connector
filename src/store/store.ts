@@ -368,6 +368,8 @@ export class Store extends Database {
         ...(slack ? slackLinks(bot.slack!.teamId, slack) : {})
       }
       const bare = slack?.bare ? { bareMention: true } : {}
+      // When it was written: it may have been missed for hours, and a day is all it may wait.
+      const askedAt = slack ? Math.min(now, Math.floor(Number(slack.ts) * 1000)) : now
       const deliveryId = this.enqueue(
         externalId,
         userId,
@@ -376,7 +378,7 @@ export class Store extends Database {
               kind: 'send',
               text,
               asker,
-              askedAt: now,
+              askedAt,
               ...bare,
               ...(slack?.mentioned ? { mentioned: true } : {})
             }
@@ -385,10 +387,10 @@ export class Store extends Database {
               prompt: text,
               mentioned: slack?.mentioned ?? true,
               asker,
-              askedAt: now,
+              askedAt,
               ...bare
             },
-        now + CONNECTOR_LIMITS.requestWaitMs,
+        askedAt + CONNECTOR_LIMITS.requestWaitMs,
         { now, slackTs: slack?.ts }
       )
       this.run(

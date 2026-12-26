@@ -90,8 +90,8 @@ on Interactivity & Shortcuts in its settings; it needs no address and no new tok
 | `im:history` | Direct messages |
 | `im:read` (not in the manifest) | Optional: finding [what was missed](#after-a-stop) from someone who had never written to the bot directly |
 
-Slack sends an app every message of the channels it is in. This server drops those that aren't for the bot
-without storing or logging them.
+Slack sends an app every message of the channels it is in. Of those that aren't for the bot this
+server keeps only the channel and the time, for 7 days, so that it doesn't take them for missed ones later.
 
 If the bot stays silent, look in the server's log for `slack-error`. With the code `missing_scope`, `needed`
 names the permission to add. Install the app again after adding it.
@@ -134,8 +134,10 @@ the same places, and a thread keeps its order.
 
 - It reads the channels the bot is in, the direct messages it was asked in before, and its threads of the last
   7 days. A first mention inside a thread that is older than the stop isn't found; mention the bot again.
-- Nothing older than 24 hours is asked. The log says how much of it there was: `tooOld` of `slack-caught-up`.
-- An edited message counts as it reads now, a deleted one not at all.
+- Nothing older than 24 hours reaches the agent, waiting for its computer included. The log says how much of it there was: `tooOld` of `slack-caught-up`.
+- An edited message counts as it reads now, a deleted one not at all. One the bot was silent to when it came
+  stays that way, also if it is edited or its author may ask by now. So does one from before the bot was in
+  the channel, or by someone who has left it.
 - Buttons pressed meanwhile are lost. Press again.
 - A bot new in Slack, or connected again in Orca, starts from that moment.
 - If the app lacks a permission for this, the log names it once, in `slack-catch-up-limited`. The rest works.

@@ -42,7 +42,9 @@ export class FakeSlack {
   /** Channels the bot was put out of. */
   readonly left = new Set<string>()
   /** The most messages in one answer. */
-  pageSize = 200
+  pageSize = 1_000
+  /** The clock of Slack; null when its answers don't tell the time. */
+  now: () => number | null = Date.now
   messages: Message[] = []
   readonly ephemeral: { channel: string; user: string; text: string; thread_ts?: string }[] = []
   readonly reactions = new Map<string, string[]>()
@@ -229,6 +231,11 @@ export class FakeSlack {
       response.setHeader('retry-after', String(failure.retryAfter))
     }
     response.setHeader('x-oauth-scopes', this.scopes)
+    const now = this.now()
+    response.sendDate = false
+    if (now !== null) {
+      response.setHeader('date', new Date(now).toUTCString())
+    }
     response.end(JSON.stringify(answer))
   }
 
@@ -280,7 +287,9 @@ export class FakeSlack {
           found.reverse()
         }
         const end = Number(cursor) + Math.min(Number(limit), this.pageSize)
-        const messages = found.slice(Number(cursor), end).map(({ metadata, channel_type: _, ...message }) => {
+        // With `oldest`, a cursor of the real one leaves out the first reply of each later page.
+        const start = Number(cursor) + Number(thread !== undefined && cursor !== '0' && oldest !== '0')
+        const messages = found.slice(start, end).map(({ metadata, channel_type: _, ...message }) => {
           const replies = here.filter((each) => each.thread_ts === message.ts)
           return {
             team: TEAM,

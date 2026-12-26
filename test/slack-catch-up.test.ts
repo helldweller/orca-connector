@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test, type TestContext } from 'node:test'
+import { slackApi, type SlackError } from '../src/slack/api.js'
 import { SlackBot } from '../src/slack/bot.js'
 import { SlackStore } from '../src/store/slack-store.js'
 import { Store } from '../src/store/store.js'
@@ -274,7 +275,8 @@ test('a bot new in Slack, or connected again in Orca, reads nothing from before'
   assert.deepEqual([requests(rig), slack.callsTo('conversations.history')], [[], []])
   // From here on nothing is lost.
   await caughtUp(rig, () => {
-    slack.write('U0OWNER', `${AT} after`, { ts: soon(rig) })
+    // Slack's header tells the time in whole seconds, and the one that had begun counts as before.
+    slack.write('U0OWNER', `${AT} after`, { ts: soon(rig, 1_000) })
     drop(rig)
   })
   await until('asked', () => requests(rig).length === 1)
@@ -385,8 +387,10 @@ test('a rate limit in the middle: Slack is left alone for as long as it says, an
   await until('all asked', () => requests(rig).length === 7)
   assert.ok(early.length > 5 && early.every((count) => count === calls))
   // It went on with the page it was at.
-  assert.equal(slack.callsTo('conversations.history').filter(({ args }) => args.channel === CHANNEL && !args.cursor).length, 1)
-  assert.equal(logged(rig, 'slack-error').length, 1)
+  assert.equal(slack.callsTo('conversations.history').filter(({ args }) => args.channel === CHANNEL && !args.latest).length, 1)
+  assert.equal(logged(rig, 'slack-limited').length, 1)
+  // Not one for each conversation that waits. Two when the clock ran a little ahead of Slack's limit.
+  assert.ok(logged(rig, 'slack-error').length <= 2)
 })
 
 test('a thread Slack fails to give holds up what comes live in it for an hour, not for ever', async (t) => {
@@ -541,31 +545,29 @@ test('a database made by the build of 82756e0 is brought up to date, and read on
   const path = join(dir, 'old.db')
   const old = new DatabaseSync(path)
   old.exec(readFileSync(new URL('../../test/made-by-82756e0.sql', import.meta.url), 'utf8'))
-  assert.equal(old.prepare('PRAGMA user_version').get()!.user_version, 2)
   old.close()
   new Store(path).close()
-  // The first version put its own number back on a newer file.
-  const back = new DatabaseSync(path)
-  back.exec('PRAGMA user_version = 2')
-  back.close()
   const store = new Store(path)
-  assert.equal(store.get<{ user_version: number }>('PRAGMA user_version')!.user_version, 3)
+  // That build opens no file with a higher number, and must still open this one.
+  assert.equal(store.get<{ user_version: number }>('PRAGMA user_version')!.user_version, 2)
   assert.equal(store.bot('bot-1')!.readTo, '1800000001.000100')
   // The owner's answer on its way isn't taken back: that build already let no one else answer.
   assert.deepEqual(store.all('SELECT state FROM deliveries ORDER BY seq').map(({ state }) => state), ['done', 'queued'])
 
   const slack = await new FakeSlack().start()
+  const start = Date.now()
+  const now = () => 1_800_000_100_000 + Date.now() - start
+  slack.now = now
   const inThread = { thread_ts: '1800000000.000100' }
   slack.write('U0OWNER', `${AT} may you deploy?`, { ts: '1800000000.000100' })
   slack.write('U0OWNER', 'and tell me', { ts: '1800000001.000100', ...inThread })
   slack.write('U0OWNER', 'while it was brought up to date', { ts: '1800000060.000100', ...inThread })
-  const start = Date.now()
   const bot = new SlackBot({
     store,
     botId: 'bot-1',
     tokens: TOKENS,
     log: () => {},
-    now: () => 1_800_000_100_000 + Date.now() - start,
+    now,
     apiUrl: slack.url,
     tickMs: 5,
     readMs: 5,
@@ -583,4 +585,229 @@ test('a database made by the build of 82756e0 is brought up to date, and read on
     store.all(`SELECT body ->> 'text' AS text FROM deliveries WHERE kind = 'send' ORDER BY seq`).map(({ text }) => text)
   await until('asked', () => sent().length === 2)
   assert.deepEqual(sent(), ['and tell me', 'while it was brought up to date'])
+})
+
+test('a bot quiet for longer than its messages are kept is read on from the last of its talks', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'orca-connector-quiet-'))
+  t.after(() => rmSync(dir, { recursive: true }))
+  const path = join(dir, 'old.db')
+  const old = new DatabaseSync(path)
+  old.exec(readFileSync(new URL('../../test/made-by-82756e0.sql', import.meta.url), 'utf8'))
+  old.exec('DELETE FROM slack_inbox')
+  old.close()
+  const store = new Store(path)
+  assert.equal(store.bot('bot-1')!.readTo, '1800000000.000100')
+  store.close()
+})
+
+test('what the bot was silent to when it came does not wake it later: changed, or under other rights', async (t) => {
+  const rig = await startSlack(t, { app: { channels: [CHANNEL] } })
+  const { slack, server, orca, limits, stopBot, startBot, settle } = rig
+  const root = await thread(rig)
+  slack.write('U0OWNER', `${AT} before the bot was here`)
+  await slack.say(BOT, 'joined', { subtype: 'channel_join' })
+  const edited = await slack.say('U0OWNER', 'secret deploy')
+  await slack.say('U0MEMBER', 'secret talk', { thread_ts: root.ts })
+  await slack.say('U0OWNER', `${AT} secret elsewhere`, { channel: 'C0OTHER' })
+  assert.doesNotMatch(JSON.stringify(server.store.all('SELECT * FROM slack_inbox')), /secret|U0MEMBER/)
+  // Before the server stops, or while it is off.
+  Object.assign(edited, { text: `${AT} deploy`, edited: { user: 'U0OWNER', ts: slack.nextTs() } })
+  await slack.deliver(slack.event(edited, 'app_mention'))
+  orca.bots[0]!.members = ['U0MEMBER']
+  await orca.hello()
+  limits({ onlyOwner: false, channels: [] })
+  await caughtUp(rig, () => drop(rig))
+  await stopBot()
+  await caughtUp(rig, startBot)
+  await settle()
+  assert.deepEqual(requests(rig), ['root'])
+})
+
+test('what was missed, and read as not for the bot, does not wake it at the next connection either', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, orca, settle } = rig
+  const root = await thread(rig)
+  const edited = slack.write('U0OWNER', 'deploy')
+  slack.write('U0MEMBER', 'talk', { thread_ts: root.ts })
+  await caughtUp(rig, () => drop(rig))
+  Object.assign(edited, { text: `${AT} deploy`, edited: { user: 'U0OWNER', ts: slack.nextTs() } })
+  orca.bots[0]!.members = ['U0MEMBER']
+  await orca.hello()
+  await caughtUp(rig, () => drop(rig))
+  await settle()
+  assert.deepEqual(requests(rig), ['root'])
+})
+
+test('a missed message that is changed before it is read is asked; talk live meanwhile is not, later', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, settle } = rig
+  const others = slack.write('U0OWNER', 'a thread of others', { ts: soon(rig, -HOUR) })
+  const missed = slack.write('U0OWNER', `${AT} missed`)
+  const held = Promise.withResolvers<void>()
+  let talk: Message
+  await caughtUp(rig, async () => {
+    slack.meanwhile('auth.test', () => held.promise)
+    const reads = slack.callsTo('auth.test').length
+    drop(rig)
+    await until('reading', () => slack.callsTo('auth.test').length > reads)
+    Object.assign(missed, { text: `${AT} missed, changed`, edited: { user: 'U0OWNER', ts: slack.nextTs() } })
+    await slack.deliver(slack.event(missed, 'app_mention'))
+    talk = await slack.say('U0OWNER', 'talk', { thread_ts: others.ts })
+    held.resolve()
+  })
+  await until('asked', () => requests(rig).length === 1)
+  Object.assign(talk!, { text: `${AT} talk`, edited: { user: 'U0OWNER', ts: slack.nextTs() } })
+  await slack.say('U0OWNER', `${AT} now you`, { thread_ts: others.ts })
+  await caughtUp(rig, () => drop(rig))
+  await settle()
+  assert.deepEqual(requests(rig), ['missed, changed', 'now you'])
+})
+
+test('a day is a day until the agent has it, and the agent is told how old it is', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, server, orca, next } = rig
+  const ts = soon(rig, 1_000)
+  slack.write('U0OWNER', `${AT} deploy`, { ts })
+  const other = slack.write('U0OWNER', `${AT} and this`, { ts: soon(rig, 3 * HOUR) })
+  server.clock.ahead += 23.5 * HOUR
+  await caughtUp(rig, () => drop(rig))
+  await until('asked', () => requests(rig).length === 2)
+  server.clock.ahead += HOUR
+  const start = await next()
+  assert.deepEqual([start.prompt, start.askedAt], ['and this', Math.floor(Number(other.ts) * 1000)])
+  await orca.accept(start)
+  assert.deepEqual(await orca.deliveries(), [])
+})
+
+test('someone gone from the channel by the time it is read is not heard, nor one kept before a stop', async (t) => {
+  const rig = await startSlack(t, { members: ['U0MEMBER'] })
+  const { slack, server, stopBot, startBot, settle } = rig
+  await stopBot()
+  slack.write('U0OWNER', `${AT} from the owner`)
+  slack.write('U0MEMBER', `${AT} missed`)
+  const kept = slack.write('U0MEMBER', `${AT} kept`)
+  const read = { ...kept, threadTs: null, userId: 'U0MEMBER', mentioned: true, kind: 'private_channel' as const }
+  new SlackStore(server.store).receive('bot-1', read, server.now())
+  slack.members = ['U0OWNER']
+  // Slack not saying who is there is no answer.
+  slack.failNext('conversations.members', { error: 'team_added_to_org' }, { error: 'team_added_to_org' })
+  await caughtUp(rig, startBot)
+  await until('asked', () => requests(rig).length > 0)
+  await until('all handled', () => !server.store.get('SELECT 1 FROM slack_inbox WHERE handled = 0'))
+  await settle()
+  assert.deepEqual(requests(rig), ['from the owner'])
+})
+
+test('neither a crowd in one conversation nor strangers in many hold up a live message', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, server, settle } = rig
+  const talk = (i: number) =>
+    i < 210
+      ? { user_id: 'U0OWNER', channel: DM.channel, thread: null, text: `dm ${i}` }
+      : { user_id: 'U0STRANGER', channel: CHANNEL, thread: `1700000${i}.000100`, text: null }
+  const held = Promise.withResolvers<void>()
+  t.after(() => held.resolve())
+  slack.meanwhile('auth.test', () => held.promise)
+  slack.meanwhile('conversations.history', () => held.promise)
+  drop(rig)
+  await until('reading', () => slack.callsTo('auth.test').length > 1)
+  server.store.tx(() => {
+    for (let i = 0; i < 420; i++) {
+      const { user_id: userId, channel, thread, text } = talk(i)
+      const message = { channel, ts: slack.nextTs(), threadTs: thread, userId, text, mentioned: true, kind: 'channel' as const }
+      new SlackStore(server.store).receive('bot-1', message, server.now())
+    }
+  })
+  await slack.say('U0OWNER', `${AT} live`)
+  await until('asked', () => requests(rig).includes('live'))
+  await until('strangers handled', () => !server.store.get('SELECT 1 FROM slack_inbox WHERE handled = 0 AND text IS NULL'))
+  await settle()
+  assert.deepEqual(requests(rig), ['live'])
+})
+
+test('a refusal that may pass is no end: it is tried again, and nothing counts as read before', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, server } = rig
+  const root = await thread(rig)
+  const before = server.store.bot('bot-1')!.readTo
+  slack.write('U0OWNER', `${AT} missed`)
+  slack.write('U0OWNER', 'missed in the thread', { thread_ts: root.ts })
+  slack.failNext('conversations.history', { error: 'team_added_to_org' }, { error: 'some_new_error' })
+  slack.failNext('conversations.replies', { error: 'team_added_to_org' })
+  slack.failNext('users.conversations', { error: 'team_added_to_org' })
+  drop(rig)
+  await until('failed', () => logged(rig, 'slack-error').some(({ code }) => code === 'some_new_error'))
+  assert.equal(server.store.bot('bot-1')!.readTo, before)
+  await caughtUp(rig, () => {})
+  await until('asked', () => requests(rig).length === 3)
+  assert.deepEqual(requests(rig).slice(1).sort(), ['missed', 'missed in the thread'])
+})
+
+test('a rate limit that does not end holds up a thread for an hour too', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, server, settle } = rig
+  const root = await thread(rig)
+  slack.failNext('conversations.replies', ...Array.from({ length: 20 }, () => ({ status: 429, error: 'ratelimited', retryAfter: 1 })))
+  drop(rig)
+  await until('limited', () => logged(rig, 'slack-limited').length === 1)
+  await slack.say('U0OWNER', 'live', { thread_ts: root.ts })
+  await settle()
+  server.clock.ahead += 40 * 60_000
+  await until('limited again', () => logged(rig, 'slack-limited').length === 2)
+  assert.deepEqual(requests(rig), ['root'])
+  server.clock.ahead += 21 * 60_000
+  // What it was told in the thread before is as limited, and given up sooner.
+  await until('asked', () => requests(rig).length === 2)
+})
+
+test('only the clock of Slack says how far it was read', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, server, stopBot, startBot, settle } = rig
+  const readTo = () => server.store.bot('bot-1')!.readTo!
+  for (const [skew, text] of [[5 * 60_000, 'ahead'], [-30 * 60_000, 'behind']] as const) {
+    slack.now = Date.now
+    server.clock.ahead = skew
+    await caughtUp(rig, () => drop(rig))
+    assert.ok(Math.abs(Number(readTo()) * 1000 - Date.now()) < 3 * 60_000, text)
+    await stopBot()
+    slack.write('U0OWNER', `${AT} ${text}`, { ts: ((Date.now() + 1_000) / 1000).toFixed(6) })
+    await caughtUp(rig, startBot)
+    await until('asked', () => requests(rig).includes(text))
+  }
+  slack.now = Date.now
+  server.clock.ahead = 5 * 60_000
+  server.store.run('UPDATE bots SET slack_read_to = NULL')
+  drop(rig)
+  await until('noted', () => server.store.bot('bot-1')!.readTo !== null)
+  assert.ok(Math.abs(Number(readTo()) * 1000 - Date.now()) < 5_000)
+  // Without it the point stays.
+  const before = readTo()
+  slack.now = () => null
+  await caughtUp(rig, () => drop(rig))
+  assert.equal(readTo(), before)
+  server.store.run('UPDATE bots SET slack_read_to = NULL')
+  drop(rig)
+  await settle()
+  assert.equal(server.store.bot('bot-1')!.readTo, null)
+})
+
+test('a thread longer than a page loses nothing where the pages meet', async (t) => {
+  const rig = await startSlack(t)
+  const { slack } = rig
+  const root = await thread(rig)
+  const texts = Array.from({ length: 12 }, (_, i) => `reply ${i}`)
+  texts.forEach((text) => slack.write('U0OWNER', text, { thread_ts: root.ts }))
+  slack.pageSize = 5
+  await caughtUp(rig, () => drop(rig))
+  await until('asked', () => requests(rig).length === 13)
+  assert.deepEqual(requests(rig), ['root', ...texts])
+  assert.equal(slack.callsTo('conversations.replies')[0]!.args.limit, '1000')
+})
+
+test('Slack is left alone for as long as it says, however long', async (t) => {
+  const slack = await new FakeSlack().start()
+  t.after(() => slack.stop())
+  slack.failNext('conversations.history', { status: 429, error: 'ratelimited', retryAfter: 600 })
+  const call = slackApi(TOKENS.bot, { url: slack.url })
+  await assert.rejects(call('conversations.history'), ({ retryMs }: SlackError) => retryMs === 600_000)
 })

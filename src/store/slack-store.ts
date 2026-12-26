@@ -224,11 +224,27 @@ export class SlackStore {
     )
   }
 
-  /** In the order they were written: one that was missed may be read after a later one came. */
+  /** Remembers a message that isn't for the bot, by its time alone. */
+  dismiss(botId: string, channel: string, ts: string, now: number): void {
+    this.store.run(
+      `INSERT INTO slack_inbox (bot_id, channel, ts, user_id, mentioned, kind, handled, created_at)
+       VALUES (?, ?, ?, '', 0, '', 1, ?) ON CONFLICT DO NOTHING`,
+      botId,
+      channel,
+      ts,
+      now
+    )
+  }
+
+  /** The first of each conversation, so that none keeps the others out. By when they were written: one that
+   *  was missed may be read after a later one came. */
   waitingMessages(botId: string): InboxMessage[] {
     return this.store
       .all(
-        'SELECT * FROM slack_inbox WHERE bot_id = ? AND handled = 0 ORDER BY ts LIMIT 200',
+        `SELECT * FROM (SELECT *, row_number() OVER (
+             PARTITION BY channel, coalesce(thread_ts, iif(channel LIKE 'D%', '', ts)) ORDER BY ts) AS place
+           FROM slack_inbox WHERE bot_id = ? AND handled = 0)
+         WHERE place = 1 ORDER BY ts LIMIT 200`,
         botId
       )
       .map((row) => ({

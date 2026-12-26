@@ -1,7 +1,8 @@
 // Slack's Web API, as far as a bot needs it. Errors carry only Slack's code, never what was sent.
 
 const TIMEOUT_MS = 15_000
-const MAX_RETRY_AFTER_MS = 5 * 60_000
+// No timer runs much longer.
+const MAX_RETRY_AFTER_MS = 24 * 60 * 60_000
 
 // Slack says of these that part of the call may have gone through.
 const UNSURE = new Set(['internal_error', 'fatal_error', 'service_unavailable', 'request_timeout'])
@@ -40,6 +41,7 @@ export class SlackError extends Error {
   }
 }
 
+/** With what the response's headers say: `scopes`, and `slackNow`, the time by Slack's clock. */
 export type SlackAnswer = Record<string, any>
 export type SlackCall = (
   method: string,
@@ -91,7 +93,12 @@ export function slackApi(
     }
     if (answer.ok === true) {
       const scopes = response.headers.get('x-oauth-scopes')
-      return scopes === null ? answer : { ...answer, scopes: scopes.split(/\s*,\s*/) }
+      const slackNow = Date.parse(response.headers.get('date') ?? '')
+      return {
+        ...answer,
+        ...(scopes === null ? {} : { scopes: scopes.split(/\s*,\s*/) }),
+        ...(slackNow ? { slackNow } : {})
+      }
     }
     const code = typeof answer.error === 'string' ? answer.error : `http_${response.status}`
     const unsure = response.status >= 500 || UNSURE.has(code) || !answer.error
