@@ -2,7 +2,7 @@
 # Copies the connector protocol out of Orca at one release tag:
 #   src/contract/               the schemas the server uses, as they are but for one import path
 #   test/orca-client.generated.mjs  how Orca's own client reads answers and sends batches, bundled
-# Usage: scripts/update-contract.sh v1.4.322
+# Usage: scripts/update-contract.sh v1.4.323
 set -euo pipefail
 tag=${1:?usage: scripts/update-contract.sh <orca release tag>}
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -17,8 +17,8 @@ git sparse-checkout set --no-cone /LICENSE /src/shared/ /src/main/connector-clou
 commit=$(git rev-parse HEAD)
 
 # The schemas: these entry files and every file they import.
-out="$root/src/contract"
-rm -f "$out"/*
+out="$work/contract"
+mkdir "$out"
 contract=cloud/packages/connector-contract/src
 queue=(hello-messages delivery-messages event-messages slack-bot-messages bot-askers)
 while ((${#queue[@]})); do
@@ -59,4 +59,8 @@ EOF
   sed 's#^#// #; s# *$##' LICENSE
   npx --yes esbuild@0.28.2 entry.ts --bundle --format=esm --platform=node --packages=external \
     --log-level=warning
-} > "$root/test/orca-client.generated.mjs"
+} > "$work/orca-client.generated.mjs"
+
+mv "$root/src/contract" "$work/previous-contract"
+mv "$out" "$root/src/contract"
+mv "$work/orca-client.generated.mjs" "$root/test/orca-client.generated.mjs"
