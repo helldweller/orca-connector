@@ -2,7 +2,7 @@
 // the wrong person, one press by the owner acts once.
 import assert from 'node:assert/strict'
 import { test, type TestContext } from 'node:test'
-import { plainly } from '../src/slack/cards.js'
+import { plainly, promptCard } from '../src/slack/cards.js'
 import { SlackStore } from '../src/store/slack-store.js'
 import { done, received } from './fake-orca.js'
 import { BOT, CHANNEL, type Message } from './fake-slack.js'
@@ -265,6 +265,42 @@ test('without the whole command there is nothing to press, whatever the agent sa
     await until('shown', () => all().length === index + 2)
     assert.deepEqual(slack.buttons(all().at(-1)), [])
   }
+})
+
+test('a command is told once, and whatever else comes with it stays', () => {
+  const command = 'cat ../notes.txt'
+  // As a build of Orca passes on what Claude asks: why, then the command over its other arguments.
+  const own = (below: string, before = 'Why: Outside the folder.') => {
+    const summary = `${before}\n\n\`\`\`\n${below}\n\`\`\``
+    const prompt = approval('p1', command, { summary }) as Parameters<typeof promptCard>[0]
+    const card = JSON.stringify(promptCard(prompt, { at: 'open', last: 'none', away: false, stop: false }))
+    return JSON.parse(/"rich_text_quote","elements":\[\{"type":"text","text":("(?:[^"\\]|\\.)*")/.exec(card)?.[1] ?? 'null')
+  }
+  const why = 'Why: Outside the folder.'
+  assert.equal(own(command), why)
+  assert.equal(own(`${command}\n{"description":"Read the \\"notes\\""}`), `${why}\n\nRead the "notes"`)
+  for (const more of ['{"dangerouslyDisableSandbox":true,"description":"Read"}', '{"description":7}', '{"description":"a","description":"b"}']) {
+    assert.equal(own(`${command}\n${more}`), `${why}\n\n${more}`)
+  }
+  // Where the words tell of another command, they stay whole.
+  for (const other of [`${command} | sh`, `${command}\n{"description":"Read"} | sh`, `${command}\nrm -rf /`, `${command}\n9`,
+    'cat notes.txt\n{"description":"Read"}', `sudo ${command}\n{"description":"Read"}`]) {
+    assert.equal(own(other), `${why}\n\n\`\`\`\n${other}\n\`\`\``)
+  }
+  assert.match(own(`${command}\n{"description":"Read"}`, `I run ${command} twice.`), /^I run cat \.\.\/notes\.txt twice\.\n\nRead$/)
+})
+
+test('a permission whose words are too long to show whole is for Orca to answer', async (t) => {
+  const { slack, orca, ask, live, pane } = await running(t)
+  const saying = (description: string) => `Why: Outside.\n\n\`\`\`\ncat notes.txt\n${JSON.stringify({ description })}\n\`\`\``
+  // Few characters as they come, and too many once those without a shape are written out.
+  const summary = saying(`Read ${'\b'.repeat(600)} /etc/shadow`)
+  const card = await ask(approval('p1', 'cat notes.txt', { summary }))
+  assert.deepEqual(slack.buttons(card), [])
+  assert.match(slack.read(card), /permission: Bash.*It is too long to show here\. Read and answer it in Orca\.$/s)
+  await orca.events({ ...pane, kind: 'prompt', prompt: approval('p2', 'cat notes.txt', { summary: saying(`Read ${'\b'.repeat(300)} /etc/shadow`) }) })
+  await until('shown', () => live() !== undefined)
+  assert.match(slack.read(live()!), /⟨U\+0008⟩ \/etc\/shadow/)
 })
 
 test('the command stands apart from what the agent says of it', async (t) => {
@@ -1126,4 +1162,121 @@ test('a question answered in Orca while this server was away is closed for certa
     }
     await until('closed', () => /This question is closed\.$/.test(slack.read(card)))
   }
+})
+
+test('a question of a deleted chat is closed, also when what the thread asked for was given up before', async (t) => {
+  const { slack, orca, pane, ask, find, server } = await running(t)
+  const card = await ask()
+  await orca.hello()
+  await orca.events({ kind: 'snapshot', conversations: [{ ...pane, agent: 'claude', working: false, prompt: null }] })
+  await until('unknown', () => /may still wait/.test(slack.read(card)))
+  new SlackStore(server.store).endLost(server.now() + 16 * 60_000)
+  await until('given up', () => find(/Working/) === undefined)
+  await orca.events({ ...pane, kind: 'unlinked' })
+  await until('closed', () => /This question is closed\.$/.test(slack.read(card)))
+})
+
+// Orca leaves out chats that rested for a week, also one whose question it didn't read in time.
+test('a chat missing from a snapshot keeps its buttons, and its answer goes out', async (t) => {
+  const { slack, orca, next, ask, ended, sent, settle } = await running(t)
+  const card = await ask(aside())
+  await ended('quiet')
+  await orca.hello()
+  await settle()
+  assert.equal(slack.buttons(card).length, 2)
+  await slack.click(card, 'Test')
+  await until('queued', () => sent().length === 1)
+  await orca.hello()
+  await settle()
+  assert.match(slack.read(card), /Passing it on/)
+  assert.equal((await next()).optionId, '1')
+})
+
+// Its thread has no chat in Orca any more; the chat is gone but not yet its thread; or Orca finds no question.
+for (const reason of ['external_conversation_not_found', 'chat_gone', 'prompt_not_pending']) {
+  test(`a button left of a chat deleted while this server was away closes its question: ${reason}`, async (t) => {
+    const { slack, orca, next, asked, ask, ended, find, settle } = await running(t)
+    const atRest = reason !== 'external_conversation_not_found'
+    const card = await ask(atRest ? aside() : approval())
+    if (atRest) {
+      await ended('quiet')
+    }
+    await orca.hello()
+    await slack.click(card, atRest ? 'Test' : 'Allow once')
+    const answer = await next()
+    await orca.ack(received(answer), done(answer, { outcome: 'refused', reason }))
+    await until('closed', () => /This question is closed\.$/.test(slack.read(card)))
+    await until('over', () => find(/Working/) === undefined)
+    await settle()
+    assert.deepEqual([slack.buttons(card), find(/Working/)], [[], undefined])
+    await slack.say('U0OWNER', 'again', { thread_ts: asked.ts })
+    assert.equal((await next()).kind, reason === 'prompt_not_pending' ? 'send' : 'start')
+  })
+}
+
+test('a refusal of an answer for the chat before leaves the next one alone', async (t) => {
+  const { slack, orca, next, pane, ask, find, live, server } = await running(t)
+  await slack.click(await ask(), 'Allow once')
+  const answer = await next()
+  await orca.ack(received(answer))
+  const other = { ...pane, paneKey: 'chat:2' }
+  await orca.events({ ...other, kind: 'turn-started', at: TURN + 50 }, { ...other, kind: 'prompt', prompt: approval('p2') })
+  await orca.ack(done(answer, { outcome: 'refused', reason: 'external_conversation_not_found' }))
+  await until('asked', () => live() !== undefined)
+  assert.equal(server.store.get('SELECT has_chat FROM conversations')?.has_chat, 1)
+  assert.equal(slack.buttons(find(/Working/)).length, 1)
+})
+
+test('an answer whose chat is deleted before Orca says it was taken leaves no "Working on it"', async (t) => {
+  for (const next of [[], [{ kind: 'linked', agent: 'claude' }]]) {
+    const { slack, orca, pane, ask, ended, find, next: delivery, settle } = await running(t)
+    const card = await ask(aside())
+    await ended('quiet')
+    await until('at rest', () => find(/Working/) === undefined)
+    await slack.click(card, 'Test')
+    const answer = await delivery()
+    await orca.ack(received(answer))
+    await orca.events({ ...pane, kind: 'unlinked' }, ...next.map((event) => ({ ...pane, paneKey: 'chat:2', ...event })))
+    await orca.ack(done(answer))
+    await until('answered', () => /Test, chosen by <@U0OWNER>\.$/.test(slack.read(card)))
+    await settle()
+    assert.deepEqual([find(/Working/), slack.reactionsOn(card)], [undefined, []])
+  }
+})
+
+test('a message whose chat is deleted before Orca says it was taken leaves no "Working on it"', async (t) => {
+  const { slack, orca, pane, asked, ended, find, next, settle } = await running(t)
+  await ended('quiet')
+  await slack.say('U0OWNER', 'more', { thread_ts: asked.ts })
+  const send = await next()
+  await orca.ack(received(send))
+  await orca.events({ ...pane, kind: 'unlinked' })
+  await orca.ack(done(send))
+  await until('over', () => find(/Working/) === undefined)
+  await settle()
+  assert.equal(find(/Working/), undefined)
+})
+
+test('a message that was answered stays so when its chat is deleted before Orca says it was taken', async (t) => {
+  const { slack, orca, pane, asked, ended, next, settle } = await running(t)
+  await ended('quiet')
+  const more = await slack.say('U0OWNER', 'more', { thread_ts: asked.ts })
+  const send = await next()
+  await orca.ack(received(send))
+  await orca.events(
+    {
+      kind: 'reply',
+      conversation: send.conversation,
+      deliveryIds: [send.deliveryId],
+      answerDeliveryId: send.deliveryId,
+      outcome: 'answered',
+      prose: 'here',
+      turnId: TURN + 50
+    },
+    { ...pane, kind: 'unlinked' }
+  )
+  await until('done', () => slack.reactionsOn(more).includes('white_check_mark'))
+  await orca.ack(done(send))
+  await settle()
+  assert.deepEqual(slack.reactionsOn(more), ['white_check_mark'])
 })

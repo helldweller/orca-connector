@@ -743,20 +743,29 @@ export class Store extends Database {
         row.id
       )
     }
+    // Orca says so when it deleted the chat while this server was away, or as it finds it deleted.
+    const chatGone = reason === CHAT_GONE_REFUSAL || reason === 'external_conversation_not_found'
     if (delivery.kind !== 'start' && delivery.kind !== 'send') {
+      // Unless another chat has the thread by now.
+      if (chatGone && this.get(
+        `SELECT 1 FROM prompts p JOIN conversations c ON c.external_id = p.external_id AND c.pane_key = p.pane_key
+         WHERE p.id = ?`,
+        row.prompt
+      )) {
+        this.unlinked(externalId)
+      }
       return
     }
     if (accepted) {
-      if (result.muted) {
-        this.run(`UPDATE deliveries SET ended = 'quiet' WHERE id = ?`, row.id)
+      // The chat that took it can be deleted by now, and its answer can have come before.
+      const ended = result.muted ? 'quiet' : this.conversation(externalId).has_chat ? null : 'gone'
+      if (ended) {
+        this.run(`UPDATE deliveries SET ended = ? WHERE id = ? AND coalesce(ended, 'lost') = 'lost'`, ended, row.id)
       }
       return
     }
     // The chat was deleted in Orca: the same words start a new one, in the same place in the order.
-    if (
-      delivery.kind === 'send' &&
-      (reason === CHAT_GONE_REFUSAL || reason === 'external_conversation_not_found')
-    ) {
+    if (delivery.kind === 'send' && chatGone) {
       this.unlinked(externalId)
       const bot = this.bot(this.botIdOf(externalId))
       if (row.state === 'blocked' || !bot?.agent || !mayAsk(bot, row.author)) {
@@ -794,8 +803,11 @@ export class Store extends Database {
       externalId
     )
     this.closePrompts(externalId)
+    // Also what was given up as lost: until this its question's card says that the agent may still wait. A
+    // message still on its way stays, since it may start the next chat.
     this.run(
-      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND state = 'done' AND ended IS NULL`,
+      `UPDATE deliveries SET ended = 'gone' WHERE external_id = ? AND coalesce(ended, 'lost') = 'lost'
+         AND (state = 'done' OR (state = 'received' AND kind = 'answer'))`,
       externalId
     )
   }

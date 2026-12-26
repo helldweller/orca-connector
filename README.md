@@ -119,7 +119,8 @@ names the permission to add. Install the app again after adding it.
   characters that would hide part of it are written out.
 - Only "once" and "no" can be chosen from Slack. A lasting permission covers more than the card shows, so it
   is given in Orca.
-- A question whose choices look the same, or are too long to show, is answered in Orca too.
+- A question whose choices look the same, or that is too long to show whole, with what the agent says of it, is
+  answered in Orca too.
 - An answer or a stop that Orca doesn't take within five minutes of the press does nothing. If nobody can
   tell whether an answer arrived, the card says so.
 - A bot's words never notify a whole channel or a user group.
