@@ -87,13 +87,14 @@ export type SlackSource = {
 
 export type Bot = {
   id: string
+  /** Empty until someone first connects a bot that only Orca knows. */
   owner: string
   members: string[]
   agent: string | null
   connected: boolean
   slack: SlackApp | null
   /** Without a Slack app it is in no workspace at all, rather than in the test one. */
-  byOrca: boolean
+  noTest: boolean
   /** Slack's time up to which nothing was missed there; null before the first connection. */
   readTo: string | null
 }
@@ -159,9 +160,10 @@ export class Store extends Database {
     }
   }
 
-  /** Adds a bot, or changes its owner or computer. A change takes back what is still waiting: it was
+  /** Adds a bot, or changes its owner or computer. Its owner may then connect it to any
+   *  workspace; `test`: Orca offers the test workspace instead. A change takes back what is still waiting: it was
    *  asked with the old owner's say, and the old computer may already be running it. */
-  addBot(botId: string, computer: string, owner: string): void {
+  addBot(botId: string, computer: string, owner: string, test = false): void {
     this.tx(() => {
       const row = this.get<{ id: number }>('SELECT id FROM computers WHERE name = ?', computer)
       if (!row) {
@@ -177,32 +179,51 @@ export class Store extends Database {
       )
       // On another computer the bot waits for that one's hello and Connect Slack.
       this.run(
-        `INSERT INTO bots (id, computer_id, owner) VALUES (?, ?, ?)
+        `INSERT INTO bots (id, computer_id, owner, no_test) VALUES (?, ?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, computer_id = excluded.computer_id,
-           connected = connected AND computer_id = excluded.computer_id, by_orca = 0,
+           connected = connected AND computer_id = excluded.computer_id, owner_team = NULL,
+           no_test = excluded.no_test,
            agent = iif(computer_id = excluded.computer_id, agent, NULL),
            members = iif(computer_id = excluded.computer_id, members, '[]')`,
         botId,
         row.id,
-        owner
+        owner,
+        Number(!test)
       )
     })
   }
 
-  /** Takes in a bot its computer listed, for Connect Slack in Orca. False when it is another computer's. */
-  takeIn(computerId: number, bot: Pick<ConnectorBot, 'id' | 'agent' | 'members'>, owner: string): boolean {
+  /** Takes in a bot its computer listed, for Connect Slack in Orca. It is no one's until it is connected.
+   *  False when it is another computer's. */
+  takeIn(computerId: number, bot: Pick<ConnectorBot, 'id' | 'agent' | 'members'>): boolean {
     return this.tx(() => {
       this.run(
-        `INSERT INTO bots (id, computer_id, owner, agent, members, by_orca) VALUES (?, ?, ?, ?, ?, 1)
+        `INSERT INTO bots (id, computer_id, owner, agent, members, no_test) VALUES (?, ?, '', ?, ?, 1)
          ON CONFLICT DO NOTHING`,
         bot.id,
         computerId,
-        owner,
         bot.agent,
         JSON.stringify(bot.members)
       )
       return this.botOf(computerId, bot.id) !== null
     })
+  }
+
+  /**
+   * Whether this person of this workspace may connect the bot from Orca. A bot keeps its owner, also out of
+   * Slack. One without an owner is for whoever owns another bot of its computer, and for anyone if none is
+   * owned. With the computer's token alone no one gets past that; `addBot` lets them.
+   */
+  mayConnect(botId: string, teamId: string, userId: string): boolean {
+    const owned = this.all(
+      `SELECT o.owner = ?2 AND ifnull(o.owner_team, ?3) = ?3 AS same FROM bots b
+         JOIN bots o ON iif(b.owner <> '', o.id = b.id, o.computer_id = b.computer_id)
+       WHERE b.id = ?1 AND o.owner <> ''`,
+      botId,
+      userId,
+      teamId
+    )
+    return !owned.length || owned.some(({ same }) => same === 1)
   }
 
   // --- Access ---
@@ -228,7 +249,7 @@ export class Store extends Database {
           agent: row.agent as string | null,
           connected: row.connected === 1,
           slack: row.slack ? (JSON.parse(String(row.slack)) as SlackApp) : null,
-          byOrca: row.by_orca === 1,
+          noTest: row.no_test === 1,
           readTo: row.slack_read_to as string | null
         }
       : null

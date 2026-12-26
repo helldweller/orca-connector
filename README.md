@@ -74,6 +74,15 @@ its URL and the token, save and restart Orca.
    browser comes back to the connector server, and the bot starts without a restart.
 3. Invite the bot to a channel (`/invite @Your bot`) or send it a direct message.
 
+**Whose bot it is.** A bot keeps its owner and workspace, also after it is removed from Slack. Only that
+person can connect it again, in that workspace. Once a computer has a bot with an owner, new bots there can
+be connected only by someone who already owns one of its bots. Anyone else is refused before an app is made.
+To allow another person or workspace, the server operator names the person's Slack member ID:
+
+```sh
+orca-connector bot add 'the-bot-id' --computer desk --owner 'U0OWNER'
+```
+
 You and the people under **Who can ask** can use the bot in every channel it was invited to and in direct
 messages. `orca-connector slack limit` narrows that at once.
 
@@ -143,16 +152,15 @@ a bot connected by hand. The app stays in Slack until you delete it on api.slack
 
 ## Try a bot without Slack
 
-Follow **By hand** with `U0OWNER` in step 1, skip steps 2 and 3, then do step 4 with the test workspace.
+Follow **By hand** with `U0OWNER` in step 1 and `--test` at the end of `bot add`, skip steps 2 and 3, then do step 4 with the test workspace.
 
 ```sh
 orca-connector send "$bot_id" --as U0OWNER "Reply with hello"
 orca-connector show "$bot_id"
 ```
 
-When switching to Slack, disconnect the test workspace in Orca and choose **Connect Slack**. To do it by
-hand instead, repeat `bot add` with your real Slack member ID as `--owner`, then create and connect the
-app. Only the server operator
+When switching to Slack, disconnect the test workspace in Orca and repeat `bot add` without `--test` and
+with your real Slack member ID as `--owner`. Then choose **Connect Slack**, or create and connect the app by hand. Only the server operator
 can use the local test commands, which trust the supplied `--as` ID.
 
 ## Operate the server
@@ -235,10 +243,12 @@ A timeout or an unavailable context proves little about what the agent can acces
 
 A stolen computer token from the Orca profile can read that computer's bot deliveries, impersonate
 it in replies and show a fake Slack approval card that gets the owner to approve a different
-command. Its holder can also remove a bot from Slack and connect it to a Slack app of their own, which
-makes them its owner, or add themselves to the people who may ask. Either lets them give the agent work
-on that computer. A fork build that binds the approval button to the command rejects the substituted
-approval, but not a new owner's. Protect the token as a credential that can authorize command execution.
+command. A fork build that binds the approval button to the command rejects the substituted approval.
+Its holder can also add a full member of the bot's workspace to the people who may ask, unless
+`--only-owner` is set, and remove a bot from Slack. They can't become the owner of a bot that has one.
+**On a computer where no bot has an owner yet, the first person to connect one with the token becomes the
+owner.** To settle that beforehand, run `bot add` with the right owner before you hand the token out.
+Protect the token as a credential that can authorize command execution.
 The token grants no direct access to other computers' bots, Slack credentials or the admin CLI. If it
 leaks, run `token revoke`, issue a replacement and update Orca.
 

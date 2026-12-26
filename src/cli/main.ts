@@ -22,9 +22,12 @@ const USAGE = `orca-connector: an unofficial connector server for Orca
     --all-channels                       everywhere the bot is a member, and in direct messages
 
 Connect Slack in Orca does the rest: the owner and the people Orca lists may ask everywhere the bot is.
+Only its owner can connect a bot there again, and only the owners of a computer's bots can connect new ones.
+To let someone else do it:
+  bot add <bot id> --computer <computer> --owner <user id>
 
 To connect a bot by hand:
-  bot add <bot id> --computer <computer> --owner <user id>
+  bot add                                as above
   slack add <bot id> [--tokens <file>] [limits]
                                          give a bot its Slack app, or new tokens; reads the xoxb- and
                                          xapp- tokens from the file, or from standard input
@@ -32,6 +35,7 @@ To connect a bot by hand:
   slack remove <bot id>
 
 To try a bot without Slack:
+  bot add <bot id> --computer <computer> --owner <user id> --test
   send <bot id> --as <user id> [--conversation <id>] <text>
   answer <conversation> --as <owner's id> --option=<id> [--prompt <id>]
   stop <conversation> --as <owner's id>
@@ -56,6 +60,7 @@ async function run(): Promise<void> {
       'public-url': { type: 'string' },
       computer: { type: 'string' },
       owner: { type: 'string' },
+      test: { type: 'boolean' },
       as: { type: 'string' },
       conversation: { type: 'string' },
       option: { type: 'string' },
@@ -149,7 +154,8 @@ async function run(): Promise<void> {
         store.addBot(
           need(args[0], 'a bot id'),
           need(values.computer, '--computer'),
-          user(values.owner, '--owner')
+          user(values.owner, '--owner'),
+          values.test
         )
         break
       case 'slack add': {

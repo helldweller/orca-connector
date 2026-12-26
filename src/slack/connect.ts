@@ -6,7 +6,7 @@ import type { ConnectorBot } from '../contract/hello-messages.js'
 import { ConnectorBotSlackAppRequestSchema } from '../contract/slack-bot-messages.js'
 import { CALLBACK_PATH, INVALID, NO_CONTENT, refusal, UNKNOWN_BOT, type Answer, type Log } from '../host/server.js'
 import { SlackStore } from '../store/slack-store.js'
-import { Refused, TEST_TEAM_ID, type Store } from '../store/store.js'
+import { Refused, TEST_TEAM_ID, type Bot, type Store } from '../store/store.js'
 import { slackApi, SlackError } from './api.js'
 import { SLACK_API, type SlackTokens } from './bot.js'
 import { readManifest, shortName } from './manifest.js'
@@ -152,7 +152,7 @@ export class SlackConnect {
   private state(computer: number, botId: string, team: string | null): Answer | undefined {
     const bot = this.options.store.botOf(computer, botId)
     const pending = this.pendingOf(computer, botId)
-    if (bot?.slack || (bot && !bot.byOrca && !pending)) {
+    if (bot?.slack || (bot && inTest(bot) && !pending)) {
       return undefined
     }
     const answer = (body: object): Answer => ({ status: 200, body })
@@ -170,9 +170,13 @@ export class SlackConnect {
   private async setUp(computer: number, botId: string, teamId: string): Promise<Answer | undefined> {
     const { store, log } = this.options
     const bot = store.bot(botId)
-    const pending = this.pendingOf(computer, botId)
-    if (bot?.slack || (bot && !bot.byOrca && !pending)) {
+    let pending = this.pendingOf(computer, botId)
+    if (bot?.slack || (bot && inTest(bot) && !pending) || teamId === TEST_TEAM_ID) {
       return undefined
+    }
+    if (pending && !store.mayConnect(botId, pending.teamId, pending.userId)) {
+      // Whoever had it made can't install it any more. It is of no use to the one who can.
+      pending = undefined
     }
     if (pending && pending.teamId !== teamId) {
       return refusal(409, 'wrong_workspace')
@@ -188,6 +192,16 @@ export class SlackConnect {
     const grant = this.grants.get(`${computer}:${teamId}`)
     if (!grant || grant.until <= this.now()) {
       return refusal(409, 'grant_expired')
+    }
+    // Also one that is refused: once `bot add` allows it, Orca goes straight to the token.
+    if (!store.takeIn(computer, listed)) {
+      return UNKNOWN_BOT
+    }
+    if (!store.mayConnect(botId, teamId, grant.userId)) {
+      // So that Orca asks for a token the next time, which may be the right person's.
+      this.grants.delete(`${computer}:${teamId}`)
+      log('slack-owner-refused', { computer, bot: botId, team: teamId, user: grant.userId })
+      return { status: 409, body: { error: 'slack_refused', message: notTheirs(botId, grant.userId) } }
     }
     const call = slackApi(grant.token, { url: this.apiUrl })
     const manifest = this.manifest.of(listed.name, redirectUri)
@@ -232,19 +246,10 @@ export class SlackConnect {
     before: PendingApp | undefined,
     create: () => Promise<unknown>
   ): Promise<Answer> {
-    const { store, log } = this.options
+    const { log } = this.options
     // Kept before Slack is asked: whatever happens from here on, the owner is told there may be an app already.
     const pending: PendingApp = { ...by, computer, name: shortName(bot.name, 80), app: null }
-    const taken = store.tx(() => {
-      const ours = store.takeIn(computer, bot, by.userId)
-      if (ours) {
-        this.keep(bot.id, pending)
-      }
-      return ours
-    })
-    if (!taken) {
-      return UNKNOWN_BOT
-    }
+    this.keep(bot.id, pending)
     this.making.add(bot.id)
     try {
       const made = MadeApp.safeParse(await create())
@@ -386,10 +391,18 @@ export class SlackConnect {
         : failed('no_connection', 'Slack let the bot in, but its connection for messages did not open.')
     }
     // As in Orca Cloud: wherever the bot was invited, for its owner and the people Orca lists.
-    store.tx(() => {
-      this.slack.install(computer, botId, userId, { ...app, onlyOwner: false, channels: [] })
-      tokenFile.set(botId, tokens)
+    const theirs = store.tx(() => {
+      // Asked again: since the app was made, someone else may have become the owner of this bot or computer.
+      const may = store.mayConnect(botId, teamId, userId)
+      if (may) {
+        this.slack.install(computer, botId, userId, { ...app, onlyOwner: false, channels: [] })
+        tokenFile.set(botId, tokens)
+      }
+      return may
     })
+    if (!theirs) {
+      return failed('not_owner', `${name} or its computer belongs to another Slack account. Ask whoever runs the connector server to allow yours.`)
+    }
     this.options.startBot(botId, tokens)
     log('connected', { computer, bot: botId, app: app.appId, team: teamId })
     return page(200, `${name} is connected to Slack. You can close this page and go back to Orca.`)
@@ -439,10 +452,20 @@ export class SlackConnect {
   }
 }
 
+/** Whether a bot without a Slack app is in the test workspace, or waits to be. */
+const inTest = ({ noTest, connected }: Bot): boolean => connected || !noTest
+
 const hashOf = (state: string): string => createHash('sha256').update(state).digest('hex')
 
 const USE_HTTPS =
   'Give the connector server an HTTPS address (--public-url, or ORCA_CONNECTOR_PUBLIC_URL with Docker) and restart it.'
+
+/** Orca shows it after "Slack refused to set up the app:". */
+const notTheirs = (botId: string, userId: string): string =>
+  'nothing was made there, because this bot or the other bots of this computer belong to another Slack account or ' +
+  'workspace. Whoever runs the connector server can allow yours: orca-connector bot add ' +
+  // To be pasted in a shell, and the computer chose it.
+  `${/^\w[\w-]*$/.test(botId) ? botId : '<bot id>'} --computer <computer> --owner ${userId}`
 
 /** Orca drops words that are too long, so what Slack says is cut before what to do about it. */
 function refusedManifest({ code, problems }: SlackError, redirectUri: string): string {

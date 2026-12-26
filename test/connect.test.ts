@@ -196,13 +196,12 @@ test('taken away in Orca, the bot stops at once, its tokens are gone, and it can
   await until('disconnected', () => slack.sockets.size === 0)
   assert.deepEqual(await window.state(), { state: 'not_created' })
 
-  // With the token of a while ago, and a new owner.
-  slack.refreshTokens.set(REFRESH, 'U0MEMBER')
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
   await window.grant()
   const { appId, authorizeUrl } = await window.link()
   assert.notEqual(appId, APP)
-  assert.equal((await land(slack.approve(authorizeUrl, 'U0MEMBER'))).status, 200)
-  assert.equal((await window.state()).installerUserId, 'U0MEMBER')
+  assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+  assert.equal((await window.state()).installerUserId, 'U0OWNER')
   await until('connected again', () => slack.sockets.size === 1)
 })
 
@@ -481,7 +480,7 @@ test('a bot given to another computer meanwhile is not installed with what this 
   const other = new FakeOrca(server.origin, server.store.issueToken('laptop'), [{ id: 'new-bot', members: [] }])
   server.store.addBot('new-bot', 'laptop', 'U0MEMBER')
   await other.hello()
-  assert.equal((await windowOf(other, 'new-bot').state()).teamId, 'T0TEST')
+  assert.equal((await windowOf(other, 'new-bot').state()).state, 'not_created')
   assert.equal((await land(slack.approve(authorizeUrl))).status, 400)
   assert.deepEqual([slack.callsTo('oauth.v2.access'), server.store.bot('new-bot')!.owner], [[], 'U0MEMBER'])
 })
@@ -514,7 +513,11 @@ test('a bot added by hand stays as it was, and once taken away in Orca is connec
   const { slack, server, orca, land, kept, bots } = await start(t)
   const window = windowOf(orca, 'bot-1')
   const app = { teamId: TEAM, teamName: 'Home', appId: 'A0HAND', botUserId: BOT, onlyOwner: true, channels: [CHANNEL] }
+  assert.equal((await window.state()).state, 'not_created')
+  server.store.addBot('bot-1', 'desk', 'U0OWNER', true)
   assert.deepEqual([(await window.state()).teamId, (await window.state()).updateNeeded], ['T0TEST', true])
+  assert.ok((await window.setUp('T0TEST')).ok)
+  assert.deepEqual([(await window.state()).teamId, (await window.state()).updateNeeded], ['T0TEST', undefined])
   new SlackStore(server.store).setApp('bot-1', app)
   new TokenFile(`${server.path}.slack.json`).set('bot-1', TOKENS)
   assert.equal((await window.state()).updateNeeded, true)
@@ -529,11 +532,129 @@ test('a bot added by hand stays as it was, and once taken away in Orca is connec
   assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
   assert.equal(bots.size, 1)
   assert.deepEqual([(await window.state()).appId, server.store.bot('bot-1')!.slack!.onlyOwner], [APP, false])
-  // The command line can move it on, or back to the test workspace.
   new SlackStore(server.store).removeApp('bot-1')
   assert.equal((await window.state()).state, 'not_created')
-  server.store.addBot('bot-1', 'desk', 'U0OWNER')
-  assert.equal((await window.state()).teamId, 'T0TEST')
+})
+
+/** Asks for the app with someone's configuration token. Gives its link, or the words Orca shows. */
+async function tryAs(rig: { slack: FakeSlack }, window: ReturnType<typeof windowOf>, whose: string) {
+  const token = `xoxe-1-secret-${whose.replace('@', '-')}`
+  rig.slack.refreshTokens.set(token, whose)
+  const { teamId } = await window.grant(token)
+  const answer = await window.setUp(teamId)
+  if (answer.ok) {
+    return { link: answer.value.authorizeUrl as string }
+  }
+  assert.equal(answer.error, 'slack_refused')
+  // Orca drops longer ones.
+  assert.ok(answer.message!.length <= 500)
+  return { refused: answer.message! }
+}
+
+test('a bot taken out of Slack goes back only with the same person and workspace, unless the command line says so', async (t) => {
+  const rig = await start(t)
+  const { slack, server, window, land, restart } = rig
+  const connect = async (whose: string) => {
+    const { link } = await tryAs(rig, window, whose)
+    const [user, id = TEAM] = whose.split('@')
+    assert.equal((await land(slack.approve(link!, user, { team: { id } }))).status, 200)
+  }
+  await connect('U0OWNER')
+  // Someone else's token does nothing to a connected bot.
+  await window.grant('xoxe-1-secret-member')
+  assert.match((await window.link()).authorizeUrl, /\/connected$/)
+  assert.equal(server.store.bot('new-bot')!.owner, 'U0OWNER')
+
+  await window.remove()
+  const made = slack.made.length
+  const refused = async () => {
+    for (const whose of ['U0MEMBER', 'U0OWNER@T0OTHER', 'U0THIEF@T0OTHER']) {
+      const { refused } = await tryAs(rig, window, whose)
+      assert.match(refused!, new RegExp(`orca-connector bot add new-bot --computer <computer> --owner ${whose.split('@')[0]}$`))
+    }
+    assert.deepEqual([slack.made.length, await window.state()], [made, { state: 'not_created' }])
+  }
+  await refused()
+  await restart()
+  await refused()
+  const again = await window.setUp()
+  assert.ok(!again.ok && again.error === 'grant_expired', 'Orca asks for a token, which may be the right one')
+  await connect('U0OWNER')
+
+  // Said while it is connected, it still holds once it isn't.
+  server.store.addBot('new-bot', 'desk', 'U0MEMBER')
+  await window.remove()
+  assert.ok((await tryAs(rig, window, 'U0OWNER')).refused)
+  assert.deepEqual(await window.state(), { state: 'not_created' }, 'no test workspace in the way')
+  await connect('U0MEMBER')
+  await window.remove()
+  assert.ok((await tryAs(rig, window, 'U0MEMBER@T0OTHER')).refused)
+  server.store.addBot('new-bot', 'desk', 'U0MEMBER')
+  assert.ok((await tryAs(rig, window, 'U0MEMBER@T0OTHER')).link)
+})
+
+test('a new bot is for whoever owns another bot of its computer, however that one came there', async (t) => {
+  const rig = await start(t)
+  const { slack, server, window, land, restart } = rig
+  // bot-1 was added by hand, by a version that kept no owner's workspace.
+  const app = { teamId: TEAM, teamName: 'Home', appId: 'A0HAND', botUserId: BOT, onlyOwner: true, channels: [] }
+  new SlackStore(server.store).setApp('bot-1', app)
+  server.store.run('ALTER TABLE bots DROP COLUMN owner_team')
+  server.store.run('ALTER TABLE bots DROP COLUMN no_test')
+  await restart()
+  for (const whose of ['U0MEMBER', 'U0OWNER@T0OTHER']) {
+    assert.ok((await tryAs(rig, window, whose)).refused)
+  }
+  assert.deepEqual([slack.made.length, server.store.bot('new-bot')!.owner], [0, ''])
+  // Allowed by its id, the refused bot is asked for a token at once.
+  server.store.addBot('new-bot', 'desk', 'U0MEMBER')
+  assert.deepEqual(await window.state(), { state: 'not_created' })
+  assert.ok((await tryAs(rig, window, 'U0OWNER')).refused)
+  const { link } = await tryAs(rig, window, 'U0MEMBER')
+  // Taken back before the approval.
+  server.store.addBot('new-bot', 'desk', 'U0OWNER')
+  const late = await land(slack.approve(link!, 'U0MEMBER'))
+  assert.equal(late.status, 400)
+  assert.match(late.page, /belongs to another Slack account/)
+  assert.deepEqual([server.store.bot('new-bot')!.slack, rig.bots.size], [null, 0])
+  // The app that was made for someone else doesn't stand in the owner's way.
+  const own = await tryAs(rig, window, 'U0OWNER')
+  assert.equal((await land(slack.approve(own.link!))).status, 200)
+})
+
+test('of two people first on a new computer one becomes its owner; other computers are not concerned', async (t) => {
+  const rig = await start(t)
+  const { slack, server, window, land, restart } = rig
+  const computer = async (name: string, ...ids: string[]) => {
+    const orca = new FakeOrca(server.origin, server.store.issueToken(name), ids.map((id) => ({ id, members: [] })))
+    await orca.hello()
+    return { orca, windows: ids.map((id) => windowOf(orca, id)) }
+  }
+  const { orca, windows: [one, two, three] } = await computer('laptop', 'one', 'two', 'three')
+  // Asking alone makes no one its owner.
+  const first = await tryAs(rig, one!, 'U0OWNER')
+  const second = await tryAs(rig, two!, 'U0MEMBER')
+  // Each app has its own check of its tokens, which here is the last one's.
+  const landed = []
+  slack.meanwhile('users.info', async () => {
+    landed.push((await land(slack.approve(second.link!, 'U0MEMBER'))).status)
+  })
+  landed.push((await land(slack.approve(first.link!))).status)
+  assert.deepEqual(landed, [200, 400])
+  assert.deepEqual(['one', 'two'].map((id) => server.store.bot(id)!.owner), ['', 'U0MEMBER'])
+
+  await restart()
+  orca.origin = server.origin
+  await orca.hello()
+  assert.ok((await tryAs(rig, three!, 'U0OWNER')).refused)
+  assert.ok((await tryAs(rig, one!, 'U0OWNER')).refused)
+  assert.ok((await tryAs(rig, three!, 'U0MEMBER')).link)
+
+  // Its owner is no one on the next computer, nor on the first.
+  const next = await computer('tower', 'four')
+  assert.ok((await tryAs(rig, next.windows[0]!, 'U0STRANGER@T0OTHER')).link)
+  assert.ok((await tryAs(rig, window, 'U0MEMBER')).refused)
+  assert.ok((await tryAs(rig, window, 'U0OWNER')).link)
 })
 
 test('the manifest is the file, with a name that fits, whatever the bot is called', async (t) => {

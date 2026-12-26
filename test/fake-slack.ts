@@ -63,7 +63,7 @@ export class FakeSlack {
   app = APP
   /** Apps made from a manifest, oldest first. */
   readonly made: { id: string; clientId: string; secret: string; manifest: any }[] = []
-  /** Configuration refresh tokens it takes, each once, and whose they are. */
+  /** Configuration refresh tokens it takes, each once, and whose they are: `user` or `user@workspace`. */
   readonly refreshTokens = new Map([['xoxe-1-secret-refresh', 'U0OWNER']])
   private readonly configTokens = new Map<string, string>()
   private readonly codes = new Map<string, { redirectUri: string; given: object }>()
@@ -292,7 +292,8 @@ export class FakeSlack {
         this.refreshTokens.delete(args.refresh_token!)
         const token = `xoxe.xoxp-secret-config-${this.configTokens.size}`
         this.configTokens.set(`Bearer ${token}`, whose)
-        return { ok: true, token, refresh_token: 'xoxe-1-secret-next', team_id: TEAM, user_id: whose }
+        const [user_id, team_id = TEAM] = whose.split('@')
+        return { ok: true, token, refresh_token: 'xoxe-1-secret-next', team_id, user_id }
       }
       case 'apps.manifest.create': {
         if (!this.configTokens.has(authorization)) {
