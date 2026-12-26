@@ -20,3 +20,39 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npm test
+  docker:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Check health, non-root CLI and persistent data
+        run: |
+          docker compose up --build --wait --wait-timeout 60
+          uid=$(docker compose exec -T connector id -u)
+          test "$uid" -gt 0
+          token=$(docker compose exec -T connector orca-connector token issue ci)
+
+          container=$(docker compose ps -q connector)
+          docker compose stop
+          test "$(docker inspect --format '{{.State.ExitCode}}' "$container")" -eq 0
+          docker compose up --no-build --force-recreate --wait --wait-timeout 60
+          printf '%s' "$token" | node --input-type=module -e '
+            import { readFileSync } from "node:fs"
+            const response = await fetch("http://127.0.0.1:8787/v1/connector/hello", {
+              method: "PUT",
+              headers: { authorization: `Bearer ${readFileSync(0, "utf8")}` },
+              body: JSON.stringify({ v: 1, orcaVersion: "1.4.323" })
+            })
+            if (response.status !== 200 || !(await response.json()).helloRev) {
+              throw new Error("The recreated container did not accept the saved token")
+            }
+          '
+      - if: failure()
+        run: docker compose logs
+      - if: always()
+        run: docker compose down --volumes
