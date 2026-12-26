@@ -775,7 +775,8 @@ test('with `serve` killed after every step, and nothing but Orca to connect with
   await window.grant()
   const landed = await land(slack.approve((await window.link()).authorizeUrl))
   assert.deepEqual([landed.status, slack.made.length], [200, 1])
-  await until('connected', () => slack.sockets.size === 1)
+  // Its word for it, not only the socket: the next start is told from this one by it.
+  await until('connected', () => log.includes('"slack-connected"') && slack.sockets.size === 1)
 
   await restart()
   await until('connected again', () => slack.sockets.size === 1 && log.split('"slack-connected"').length > 2)
