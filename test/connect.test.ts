@@ -1,0 +1,679 @@
+// Connect Slack in Orca, from the configuration token to the bot that answers.
+import assert from 'node:assert/strict'
+import { type ChildProcess, spawn } from 'node:child_process'
+import { once } from 'node:events'
+import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { createInterface } from 'node:readline'
+import { test, type TestContext } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import * as z from 'zod'
+import { SlackBot } from '../src/slack/bot.js'
+import { SlackConnect } from '../src/slack/connect.js'
+import { readManifest, shortName } from '../src/slack/manifest.js'
+import { TokenFile } from '../src/slack/setup.js'
+import { SlackStore } from '../src/store/slack-store.js'
+import { FakeOrca } from './fake-orca.js'
+import { APP, BOT, CHANNEL, FakeSlack, TEAM } from './fake-slack.js'
+import { startServer } from './harness.js'
+import { ConnectorBotSlackStateResponse, ConnectorBotSlackViaOrcaResponse } from './orca-client.generated.mjs'
+import { TOKENS, until } from './slack-harness.js'
+
+const REFRESH = 'xoxe-1-secret-refresh'
+const SECRETS = /xox[a-z]|xapp|secret/
+const Grant = z.object({ teamId: z.string() })
+
+/** A bot as Orca's window sees it. */
+function windowOf(orca: FakeOrca, botId: string) {
+  const slack = `/v1/connector/bots/${botId}/slack`
+  const refusal = (answer: Awaited<ReturnType<FakeOrca['call']>>) => (answer.ok ? answer.value : answer.error)
+  const setUp = (teamId = TEAM, more: object = { viaOrca: true, adminRequest: 'offer' }) =>
+    orca.call('POST', `${slack}/apps`, { v: 1, teamId, ...more }, ConnectorBotSlackViaOrcaResponse)
+  return {
+    grant: async (refreshToken = REFRESH) =>
+      refusal(await orca.call('POST', '/v1/connector/slack/grants', { v: 1, refreshToken }, Grant)),
+    setUp,
+    link: async (teamId?: string): Promise<{ appId: string; authorizeUrl: string; expiresAt: number }> => {
+      const answer = await setUp(teamId)
+      assert.ok(answer.ok, JSON.stringify(answer))
+      return answer.value
+    },
+    state: async (team = '') =>
+      refusal(await orca.call('GET', slack + (team && `?team=${team}`), undefined, ConnectorBotSlackStateResponse)),
+    remove: (team = '') => orca.call('DELETE', slack + (team && `?team=${team}`))
+  }
+}
+
+/** A server like the one `serve` runs, in this process, with new-bot in Orca and nowhere else. */
+async function start(t: TestContext, options: { name?: string } = {}) {
+  const slack = await new FakeSlack().start()
+  slack.refreshTokens.set('xoxe-1-secret-member', 'U0MEMBER')
+  t.after(() => slack.stop())
+  const bots = new Map<string, SlackBot>()
+  const address = { url: 'http://127.0.0.1:8787' }
+  let file = ''
+  const server = await startServer(t, {
+    slackBot: (botId) => bots.get(botId),
+    connect: (store, path, now, log) => {
+      file = `${path}.slack.json`
+      return new SlackConnect({
+        store,
+        tokenFile: new TokenFile(file),
+        log,
+        now,
+        publicUrl: () => address.url,
+        apiUrl: slack.url,
+        startBot: (botId, tokens) => {
+          const pace = { tickMs: 5, paceMs: 0, landMs: 50, backoffMs: 20, readMs: 5 }
+          const bot = new SlackBot({ store, botId, tokens, log, now, apiUrl: slack.url, ...pace })
+          bots.set(botId, bot)
+          bot.start()
+        },
+        stopBot: async (botId) => {
+          await bots.get(botId)?.stop()
+          bots.delete(botId)
+        }
+      })
+    }
+  })
+  slack.now = server.now
+  t.after(() => Promise.all([...bots.values()].map((bot) => bot.stop())))
+  const orca = new FakeOrca(server.origin, server.token, [
+    { id: 'bot-1', members: [] },
+    { id: 'new-bot', members: ['U0MEMBER'], ...options }
+  ])
+  await orca.hello()
+  /** Follows the address Slack sent someone back to. */
+  const land = async (address: string) => {
+    const { pathname, search } = new URL(address)
+    const answer = await fetch(server.origin + pathname + search)
+    return { status: answer.status, page: await answer.text(), headers: answer.headers }
+  }
+  return {
+    slack,
+    server,
+    orca,
+    land,
+    address,
+    bots,
+    window: windowOf(orca, 'new-bot'),
+    kept: () => (existsSync(file) ? JSON.parse(readFileSync(file, 'utf8')) : {}),
+    restart: async () => {
+      await Promise.all([...bots.values()].map((bot) => bot.stop()))
+      bots.clear()
+      await server.crash()
+      orca.origin = server.origin
+      await orca.hello()
+    }
+  }
+}
+
+test('connects a bot nobody added: the token, the app, the approval, and it answers', async (t) => {
+  const { slack, server, orca, land, window, bots, kept } = await start(t)
+  assert.deepEqual(await window.state(), { state: 'not_created' })
+  assert.deepEqual(await window.grant(), { teamId: TEAM })
+  assert.deepEqual(await window.state(), { state: 'not_created' })
+
+  const { appId, authorizeUrl, expiresAt } = await window.link()
+  assert.equal(appId, APP)
+  assert.ok(Math.abs(expiresAt - Date.now() - 30 * 60_000) < 5_000)
+  const link = new URL(authorizeUrl)
+  assert.equal(link.origin + link.pathname, 'https://slack.com/oauth/v2/authorize')
+  const manifest = slack.made[0]!.manifest
+  assert.equal(link.searchParams.get('scope'), manifest.oauth_config.scopes.bot.join(','))
+  assert.equal(link.searchParams.get('team'), TEAM)
+  assert.equal(link.searchParams.get('redirect_uri'), 'http://localhost:8787/slack/oauth/callback')
+  assert.equal(manifest.oauth_config.pkce_enabled, undefined)
+  assert.deepEqual(await window.state(), { state: 'created', teamId: TEAM, appId: APP })
+  assert.equal(slack.sockets.size, 0)
+
+  const landed = await land(slack.approve(authorizeUrl))
+  assert.equal(landed.status, 200)
+  assert.match(landed.page, /Reviewer is connected to Slack/)
+  assert.doesNotMatch(landed.page, SECRETS)
+  assert.equal(landed.headers.get('referrer-policy'), 'no-referrer')
+  assert.equal(landed.headers.get('cache-control'), 'no-store')
+  assert.deepEqual(await window.state(), {
+    state: 'installed',
+    teamId: TEAM,
+    teamName: 'Home',
+    appId: APP,
+    botUserId: BOT,
+    installerUserId: 'U0OWNER'
+  })
+  assert.deepEqual(kept(), { 'new-bot': TOKENS }, "the app's secret has done its work")
+
+  // At once, everywhere it was invited, for the owner and the people Orca lists.
+  await until('connected', () => slack.sockets.size === 1)
+  await until('noted', () => server.store.bot('new-bot')!.readTo !== null)
+  const ask = async (user: string) => {
+    const asked = await slack.say(user, `<@${BOT}> hello`)
+    await until('asked', () => slack.reactionsOn(asked).length > 0 || slack.ephemeral.length > 0)
+    return asked
+  }
+  for (const user of ['U0OWNER', 'U0MEMBER']) {
+    const asked = await ask(user)
+    const [delivery] = await orca.deliveries()
+    assert.equal(delivery?.prompt, 'hello')
+    await orca.accept(delivery)
+    await orca.answer(delivery, `for ${user}`)
+    await until('answered', () => slack.posts(asked.ts).includes(`for ${user}`))
+  }
+  await ask('U0STRANGER')
+  assert.match(slack.ephemeral[0]!.text, /can't ask this bot/)
+  await slack.deliver(slack.event({ channel_type: 'im', ...slack.write('U0OWNER', 'in private', { channel: 'D0OWNER' }) }))
+  assert.equal((await orca.deliveries())[0]?.prompt, 'in private')
+  for (const shared of [{ is_ext_shared: true }, { is_mpim: true }]) {
+    slack.channels.set('C0SHARED', shared)
+    const asked = await slack.say('U0OWNER', `<@${BOT}> here?`, { channel: 'C0SHARED' })
+    await until('refused', () => server.store.get('SELECT 1 FROM slack_inbox WHERE ts = ? AND handled = 1', asked.ts) !== undefined)
+    assert.deepEqual(await orca.deliveries(), [])
+    bots.get('new-bot')!['places'].clear()
+  }
+
+  const everything = [server.logs.join('\n'), readFileSync(server.path, 'latin1'), readFileSync(`${server.path}-wal`, 'latin1')]
+  const state = link.searchParams.get('state')!
+  for (const text of everything) {
+    assert.doesNotMatch(text, SECRETS)
+    assert.ok(!text.includes(state))
+  }
+  assert.equal(statSync(`${server.path}.slack.json`).mode & 0o777, 0o600)
+})
+
+test('taken away in Orca, the bot stops at once, its tokens are gone, and it can be connected again', async (t) => {
+  const { slack, server, window, land, kept, bots } = await start(t)
+  await window.grant()
+  await land(slack.approve((await window.link()).authorizeUrl))
+  await until('connected', () => slack.sockets.size === 1)
+  // Another workspace's app isn't this one.
+  assert.ok((await window.remove('T0OTHER')).ok)
+  assert.equal((await window.state()).state, 'installed')
+  assert.equal((await window.state('T0OTHER')).state, 'not_created')
+
+  assert.ok((await window.remove(TEAM)).ok)
+  assert.deepEqual([kept(), bots.size, server.store.bot('new-bot')!.connected], [{}, 0, false])
+  await until('disconnected', () => slack.sockets.size === 0)
+  assert.deepEqual(await window.state(), { state: 'not_created' })
+
+  // With the token of a while ago, and a new owner.
+  slack.refreshTokens.set(REFRESH, 'U0MEMBER')
+  await window.grant()
+  const { appId, authorizeUrl } = await window.link()
+  assert.notEqual(appId, APP)
+  assert.equal((await land(slack.approve(authorizeUrl, 'U0MEMBER'))).status, 200)
+  assert.equal((await window.state()).installerUserId, 'U0MEMBER')
+  await until('connected again', () => slack.sockets.size === 1)
+})
+
+test('a removal before the install forgets the app and its link', async (t) => {
+  const { slack, window, land, kept } = await start(t)
+  await window.grant()
+  const back = slack.approve((await window.link()).authorizeUrl)
+  assert.ok((await window.remove()).ok)
+  assert.deepEqual([kept(), await window.state()], [{}, { state: 'not_created' }])
+  assert.equal((await land(back)).status, 400)
+  assert.deepEqual(slack.callsTo('oauth.v2.access'), [])
+  assert.equal((await window.state()).state, 'not_created')
+})
+
+test('asked again, it makes no second app: a new link, and the one before stops working', async (t) => {
+  const { slack, window, land } = await start(t)
+  await window.grant()
+  const [one, two] = await Promise.all([window.link(), window.link()])
+  const three = await window.link()
+  assert.deepEqual([one.appId, two.appId, three.appId, slack.made.length], [APP, APP, APP, 1])
+  for (const old of [one, two]) {
+    assert.equal((await land(slack.approve(old.authorizeUrl))).status, 400)
+  }
+  assert.deepEqual(slack.callsTo('oauth.v2.access'), [])
+  assert.equal((await land(slack.approve(three.authorizeUrl))).status, 200)
+})
+
+test('a configuration token Slack no longer takes, and limits and outages of Slack, by their names', async (t) => {
+  const { slack, server, window } = await start(t)
+  const setUp = async (teamId?: string) => {
+    const answer = await window.setUp(teamId)
+    return answer.ok ? answer.value : answer.error
+  }
+  assert.equal(await window.grant('xoxe.xoxp-1-secret'), 'invalid_request')
+  assert.equal(await window.grant(`xoxe-${'1'.repeat(3_000)}`), 'invalid_request')
+  assert.deepEqual(slack.calls, [])
+  assert.equal(await window.grant('xoxe-1-secret-used'), 'grant_expired')
+  assert.equal(await setUp(), 'grant_expired')
+  slack.failNext('tooling.tokens.rotate', { status: 429, retryAfter: 30 }, { hang: true }, { error: 'access_denied' })
+  assert.equal(await window.grant(), 'rate_limited')
+  assert.equal(await window.grant(), 'slack_unavailable')
+  assert.equal(await window.grant(), 'slack_refused')
+
+  await window.grant()
+  slack.failNext('apps.manifest.create', { status: 429, retryAfter: 60 }, { error: 'restricted_action' }, { error: 'token_revoked' })
+  assert.equal(await setUp(), 'rate_limited')
+  assert.equal(await setUp(), 'slack_refused')
+  assert.deepEqual(await window.state(), { state: 'not_created' }, 'Slack made none')
+  assert.equal(await setUp(), 'grant_expired')
+  assert.equal(await setUp(), 'grant_expired', 'and that token is not tried again')
+  assert.equal(slack.callsTo('apps.manifest.create').length, 3)
+
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  await window.grant()
+  assert.equal(await setUp('T0OTHER'), 'grant_expired', 'a token is for its own workspace')
+  server.clock.ahead = 13 * 60 * 60_000
+  assert.equal(await setUp(), 'grant_expired')
+  server.clock.ahead = 0
+  await window.link()
+  assert.equal(await setUp('T0OTHER'), 'wrong_workspace')
+  assert.doesNotMatch(server.logs.join('\n'), SECRETS)
+})
+
+test('Orca can have the configuration token forgotten', async (t) => {
+  const { orca, window } = await start(t)
+  await window.grant()
+  assert.ok((await orca.call('DELETE', `/v1/connector/slack/grants/${TEAM}`)).ok)
+  const answer = await window.setUp()
+  assert.ok(!answer.ok && answer.error === 'grant_expired')
+})
+
+for (const [how, failure] of [
+  ['its answer is lost', { after: true, hang: true }],
+  ['it fails with the app half made', { error: 'failed_generating_app_token' }]
+] as const) {
+  test(`Slack is asked for an app and ${how}: the owner is told to look, and no second one is made in silence`, async (t) => {
+    const { slack, window, restart } = await start(t)
+    await window.grant()
+    slack.failNext('apps.manifest.create', failure)
+    const lost = await window.setUp()
+    assert.ok(!lost.ok && lost.error === 'slack_unavailable')
+    assert.deepEqual(await window.state(), { state: 'uncertain', teamId: TEAM })
+    // A plain no to the next try says nothing of the first.
+    slack.failNext('apps.manifest.create', { error: 'restricted_action' })
+    assert.ok(!(await window.setUp()).ok)
+    assert.equal((await window.state()).state, 'uncertain')
+    await restart()
+    assert.deepEqual(await window.state(), { state: 'uncertain', teamId: TEAM }, 'also when a new token is needed')
+    slack.refreshTokens.set(REFRESH, 'U0OWNER')
+    await window.grant()
+    await window.link()
+    assert.equal((await window.state()).state, 'created')
+  })
+}
+
+test('an app without its Socket Mode token is of no use, and the owner is told what to do', async (t) => {
+  const { slack, window } = await start(t)
+  await window.grant()
+  slack.meanwhile('apps.manifest.create', () => (slack.calls.at(-1)!.args.generate_app_token = 'false'))
+  const answer = await window.setUp()
+  assert.ok(!answer.ok)
+  assert.equal(answer.error, 'slack_refused')
+  assert.match(answer.message!, /Delete the app at api\.slack\.com/)
+  assert.equal((await window.state()).state, 'uncertain')
+})
+
+test('Slack refuses the return address: Orca says so with what to do, and an HTTPS one goes on from there', async (t) => {
+  const { slack, window, address, land, restart } = await start(t)
+  await window.grant()
+  const errors = [{ message: 'Must be a valid HTTPS URL', pointer: '/oauth_config/redirect_urls/0' }]
+  slack.failNext('apps.manifest.create', { error: 'invalid_manifest', errors })
+  const refused = await window.setUp()
+  assert.ok(!refused.ok)
+  assert.equal(refused.error, 'slack_refused')
+  assert.match(refused.message!, /http:\/\/localhost:8787\/slack\/oauth\/callback.*valid HTTPS URL.*--public-url/)
+  assert.deepEqual(await window.state(), { state: 'not_created' })
+  slack.failNext('apps.manifest.create', {
+    error: 'invalid_manifest',
+    errors: [{ message: 'x'.repeat(5_000), pointer: '/oauth_config/redirect_urls/0' }]
+  })
+  const long = await window.setUp()
+  assert.match((!long.ok && long.message) || '', /--public-url/, 'Orca drops words past 500')
+  slack.failNext('apps.manifest.create', { error: 'invalid_manifest', errors: [{ message: 'Name is taken', pointer: '/x' }] })
+  const other = await window.setUp()
+  assert.equal(!other.ok && other.message, '/x: Name is taken')
+
+  // Or it says so only once the owner is there; the app that exists gets the new address.
+  await window.link()
+  address.url = 'https://connector.example.net'
+  await restart()
+  assert.equal((await window.state()).state, 'created')
+  const asked = await window.setUp()
+  assert.ok(!asked.ok && asked.error === 'grant_expired')
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  await window.grant()
+  const { appId, authorizeUrl } = await window.link()
+  assert.deepEqual([appId, slack.made.length], [APP, 1])
+  assert.equal(new URL(authorizeUrl).searchParams.get('redirect_uri'), 'https://connector.example.net/slack/oauth/callback')
+  assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+})
+
+test('an app deleted in Slack is made again when its address changes', async (t) => {
+  const { slack, window, address } = await start(t)
+  await window.grant()
+  await window.link()
+  slack.failNext('apps.manifest.update', { error: 'app_not_found' })
+  address.url = 'https://connector.example.net'
+  assert.notEqual((await window.link()).appId, APP)
+})
+
+test('someone else approves: they get no bot, Orca says so, and the owner still can', async (t) => {
+  const { slack, window, land, kept } = await start(t)
+  await window.grant()
+  const landed = await land(slack.approve((await window.link()).authorizeUrl, 'U0MEMBER'))
+  assert.equal(landed.status, 400)
+  assert.match(landed.page, /a different Slack account/)
+  assert.deepEqual(await window.state(), { state: 'created', teamId: TEAM, appId: APP, oauthFailure: 'other_user' })
+  assert.doesNotMatch(JSON.stringify(kept()), /xoxb/)
+  const { authorizeUrl } = await window.link()
+  assert.deepEqual(await window.state(), { state: 'created', teamId: TEAM, appId: APP })
+  assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+})
+
+test('whatever else goes wrong on the way back leaves an app that can still be installed', async (t) => {
+  const { slack, server, window, land, kept } = await start(t)
+  await window.grant()
+  const fails = async (why: RegExp, more: object = {}, method?: string, failure: object = {}) => {
+    const address = slack.approve((await window.link()).authorizeUrl, 'U0OWNER', more)
+    if (method) {
+      slack.failNext(method, failure)
+    }
+    const { status, page } = await land(address)
+    assert.equal(status, 400)
+    assert.match(page, why)
+    assert.match(page, /Go back to Orca/)
+    assert.doesNotMatch(page, SECRETS)
+    assert.equal((await land(address)).status, 400, 'a link is tried once')
+    assert.deepEqual(await window.state(), { state: 'created', teamId: TEAM, appId: APP })
+    assert.deepEqual([server.store.bot('new-bot')!.connected, slack.sockets.size], [false, 0])
+    assert.doesNotMatch(JSON.stringify(kept()), /xoxb/)
+  }
+  await fails(/a different workspace/, { team: { id: 'T0OTHER' } })
+  await fails(/a different workspace/, { app_id: 'A0OTHER' })
+  await fails(/in one workspace/, { team: null, is_enterprise_install: true })
+  await fails(/in one workspace/, { access_token: 'xoxe.xoxb-1-secret' })
+  await fails(/did not finish it \(code_expired\)/, {}, 'oauth.v2.access', { error: 'code_expired' })
+  await fails(/did not finish it \(unreachable\)/, {}, 'oauth.v2.access', { hang: true })
+  await fails(/return address http:\/\/localhost.*--public-url/, {}, 'oauth.v2.access', { error: 'bad_redirect_uri' })
+  await fails(/can&#39;t work yet/, {}, 'apps.connections.open', { error: 'invalid_auth' })
+  slack.users.get('U0OWNER')!.is_restricted = true
+  await fails(/not a full member/)
+  slack.users.get('U0OWNER')!.is_restricted = false
+  assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
+  assert.doesNotMatch(server.logs.join('\n'), SECRETS)
+})
+
+test('the return address does nothing and says nothing without the right state', async (t) => {
+  const { slack, server, window, land, kept } = await start(t)
+  await window.grant()
+  const { authorizeUrl } = await window.link()
+  const before = JSON.stringify(kept())
+  const address = 'http://localhost/slack/oauth/callback'
+  const right = slack.approve(authorizeUrl)
+  const state = new URL(right).searchParams.get('state')!
+  const pages = new Set<string>()
+  for (const query of ['?code=1', '?state=&code=1', `?state=${'A'.repeat(43)}&code=1`, `?state=${state}x&code=1`, `?state=${state.toLowerCase()}&code=1`, '?state=new-bot&code=1', '?error=access_denied']) {
+    const { status, page } = await land(address + query)
+    assert.equal(status, 400)
+    pages.add(page)
+  }
+  assert.equal(pages.size, 1)
+  const plain = await fetch(`${server.origin}/slack/oauth/callback`)
+  assert.equal(plain.status, 401)
+  assert.equal((await fetch(server.origin + new URL(right).pathname + new URL(right).search, { method: 'POST' })).status, 401)
+  assert.equal(JSON.stringify(kept()), before)
+  assert.deepEqual(slack.callsTo('oauth.v2.access'), [])
+
+  // Turned down in Slack, nothing was used up.
+  const no = await land(`${address}?state=${state}&error=access_denied`)
+  assert.match(no.page, /did not let Reviewer into Slack/)
+  const odd = await land(`${address}?state=${state}&error=${encodeURIComponent('<script>')}`)
+  assert.doesNotMatch(odd.page, /script/)
+
+  // Too many wrong ones are turned away, and still don't lock the owner out.
+  for (let left = 30; left > 0; left--) {
+    await land(`${address}?state=wrong`)
+  }
+  assert.equal((await land(`${address}?state=wrong`)).status, 429)
+  const both = await Promise.all([land(right), land(right)])
+  assert.deepEqual(both.map(({ status }) => status).sort(), [200, 429])
+  assert.equal(slack.callsTo('oauth.v2.access').length, 1)
+  server.clock.ahead += 61_000
+  assert.equal((await land(right)).status, 400)
+})
+
+test('a link is good for 30 minutes', async (t) => {
+  const { slack, server, window, land } = await start(t)
+  await window.grant()
+  const right = slack.approve((await window.link()).authorizeUrl)
+  server.clock.ahead = 30 * 60_000 + 1_000
+  assert.equal((await land(right)).status, 400)
+  assert.equal((await window.state()).state, 'created')
+  assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
+})
+
+test("a computer reaches neither another one's bots nor its configuration token", async (t) => {
+  const { slack, server, window, land } = await start(t)
+  const other = new FakeOrca(server.origin, server.store.issueToken('laptop'), [{ id: 'new-bot', members: ['U0STRANGER'] }])
+  await other.hello()
+  const theirs = windowOf(other, 'new-bot')
+  await window.grant()
+  const setUp = async () => {
+    const answer = await theirs.setUp()
+    return answer.ok ? answer.value : answer.error
+  }
+  assert.equal(await setUp(), 'grant_expired')
+  assert.equal(server.store.bot('new-bot'), null)
+  const { authorizeUrl } = await window.link()
+
+  await theirs.grant('xoxe-1-secret-member')
+  const closed = async () => {
+    assert.deepEqual([await theirs.state(), await setUp()], ['unknown_bot', 'unknown_bot'])
+    assert.equal(!(await theirs.remove()).ok, true)
+  }
+  await closed()
+  assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+  await closed()
+  assert.deepEqual([(await window.state()).installerUserId, slack.made.length], ['U0OWNER', 1])
+  assert.deepEqual(server.store.bot('new-bot')!.members, ['U0MEMBER'])
+})
+
+test('a bot given to another computer meanwhile is not installed with what this one began', async (t) => {
+  const { slack, server, window, land } = await start(t)
+  await window.grant()
+  const { authorizeUrl } = await window.link()
+  const other = new FakeOrca(server.origin, server.store.issueToken('laptop'), [{ id: 'new-bot', members: [] }])
+  server.store.addBot('new-bot', 'laptop', 'U0MEMBER')
+  await other.hello()
+  assert.equal((await windowOf(other, 'new-bot').state()).teamId, 'T0TEST')
+  assert.equal((await land(slack.approve(authorizeUrl))).status, 400)
+  assert.deepEqual([slack.callsTo('oauth.v2.access'), server.store.bot('new-bot')!.owner], [[], 'U0MEMBER'])
+})
+
+test('a bot its computer did not list is not taken in', async (t) => {
+  const { slack, orca } = await start(t)
+  const window = windowOf(orca, 'made-up')
+  await window.grant()
+  assert.deepEqual(await window.state(), { state: 'not_created' })
+  const answer = await window.setUp()
+  assert.ok(!answer.ok && answer.error === 'unknown_bot')
+  assert.ok((await window.remove()).ok)
+  assert.deepEqual(slack.made, [])
+})
+
+test('a connected bot keeps its owner and workspace until it is taken away', async (t) => {
+  const { slack, server, window, land } = await start(t)
+  await window.grant()
+  await land(slack.approve((await window.link()).authorizeUrl))
+  await window.grant('xoxe-1-secret-member')
+  const elsewhere = await window.setUp('T0OTHER')
+  assert.ok(!elsewhere.ok && elsewhere.error === 'wrong_workspace')
+  const again = await window.link()
+  assert.equal(again.appId, APP)
+  assert.ok(!again.authorizeUrl.includes('state='))
+  assert.deepEqual([slack.made.length, server.store.bot('new-bot')!.owner], [1, 'U0OWNER'])
+})
+
+test('a bot added by hand stays as it was, and once taken away in Orca is connected from there', async (t) => {
+  const { slack, server, orca, land, kept, bots } = await start(t)
+  const window = windowOf(orca, 'bot-1')
+  const app = { teamId: TEAM, teamName: 'Home', appId: 'A0HAND', botUserId: BOT, onlyOwner: true, channels: [CHANNEL] }
+  assert.deepEqual([(await window.state()).teamId, (await window.state()).updateNeeded], ['T0TEST', true])
+  new SlackStore(server.store).setApp('bot-1', app)
+  new TokenFile(`${server.path}.slack.json`).set('bot-1', TOKENS)
+  assert.equal((await window.state()).updateNeeded, true)
+  assert.match((await window.link()).authorizeUrl, /\/connected$/)
+  const { state, updateNeeded, appId } = await window.state()
+  assert.deepEqual([state, updateNeeded, appId], ['installed', undefined, 'A0HAND'])
+  assert.deepEqual(server.store.bot('bot-1')!.slack, app)
+
+  assert.ok((await window.remove()).ok)
+  assert.deepEqual([kept(), await window.state()], [{}, { state: 'not_created' }])
+  await window.grant()
+  assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
+  assert.equal(bots.size, 1)
+  assert.deepEqual([(await window.state()).appId, server.store.bot('bot-1')!.slack!.onlyOwner], [APP, false])
+  // The command line can move it on, or back to the test workspace.
+  new SlackStore(server.store).removeApp('bot-1')
+  assert.equal((await window.state()).state, 'not_created')
+  server.store.addBot('bot-1', 'desk', 'U0OWNER')
+  assert.equal((await window.state()).teamId, 'T0TEST')
+})
+
+test('the manifest is the file, with a name that fits, whatever the bot is called', async (t) => {
+  const file = readManifest()
+  const manifest = JSON.parse(file.of('Reviewer', 'https://x.example/slack/oauth/callback'))
+  assert.deepEqual(manifest, {
+    _metadata: { major_version: 2 },
+    display_information: { name: 'Reviewer' },
+    features: {
+      app_home: { home_tab_enabled: false, messages_tab_enabled: true, messages_tab_read_only_enabled: false },
+      bot_user: { display_name: 'Reviewer', always_online: false }
+    },
+    oauth_config: {
+      redirect_urls: ['https://x.example/slack/oauth/callback'],
+      scopes: { bot: file.scopes }
+    },
+    settings: {
+      event_subscriptions: { bot_events: ['app_mention', 'message.groups', 'message.im', 'message.channels'] },
+      interactivity: { is_enabled: true },
+      org_deploy_enabled: false,
+      socket_mode_enabled: true,
+      token_rotation_enabled: false
+    }
+  })
+  assert.deepEqual(file.scopes.slice(0, 5), ['app_mentions:read', 'chat:write', 'reactions:write', 'users:read', 'groups:history'])
+  assert.equal(file.scopes.length, 9)
+  assert.throws(() => readManifest('a: |\n  text\n'), /can't read: text/)
+  assert.equal(shortName('  Two\n lines\u202e\u0000 ', 35), 'Two lines')
+  assert.equal(shortName('\u200b', 35), 'Orca bot')
+  assert.equal(shortName('🐋'.repeat(40), 35), '🐋'.repeat(17))
+
+  const name = `</p><script>alert(1)</script>", "x": "${'y'.repeat(60)}`
+  const { slack, window, land } = await start(t, { name })
+  await window.grant()
+  const { authorizeUrl } = await window.link()
+  const { display_information: display, features } = slack.made[0]!.manifest
+  assert.deepEqual([display.name, features.bot_user.display_name], [name.slice(0, 35), name.slice(0, 80)])
+  const { page } = await land(slack.approve(authorizeUrl))
+  assert.doesNotMatch(page, /<script/)
+  assert.match(page, /&#60;script/)
+})
+
+const MAIN = fileURLToPath(new URL('../src/cli/main.js', import.meta.url))
+
+test('with `serve` killed after every step, and nothing but Orca to connect with', { timeout: 60_000 }, async (t) => {
+  const slack = await new FakeSlack().start()
+  const dir = mkdtempSync(join(tmpdir(), 'orca-connector-connect-'))
+  const db = join(dir, 'connector.db')
+  let server: ChildProcess | undefined
+  let log = ''
+  t.after(() => {
+    server?.kill('SIGKILL')
+    slack.stop()
+    rmSync(dir, { recursive: true })
+  })
+  const env = { ...process.env, ORCA_CONNECTOR_SLACK_API: slack.url, NODE_NO_WARNINGS: '1' }
+  const cli = async (...args: string[]): Promise<string> => {
+    const child = spawn(process.execPath, [MAIN, ...args, '--db', db], { env, stdio: ['ignore', 'pipe', 'inherit'] })
+    let out = ''
+    child.stdout.on('data', (data) => (out += data))
+    const [code] = await once(child, 'close')
+    assert.equal(code, 0)
+    return out.trim()
+  }
+  const orca = new FakeOrca('', await cli('token', 'issue', 'desk'), [{ id: 'new-bot', members: [] }])
+  const window = windowOf(orca, 'new-bot')
+  const restart = async () => {
+    if (server) {
+      server.kill('SIGKILL')
+      await once(server, 'exit')
+    }
+    server = spawn(process.execPath, [MAIN, 'serve', '--port', '0', '--db', db], { env, stdio: ['ignore', 'pipe', 'inherit'] })
+    const lines = createInterface({ input: server.stdout! })
+    lines.on('line', (line) => (log += `${line}\n`))
+    const [listening] = await once(lines, 'line')
+    orca.origin = `http://127.0.0.1:${JSON.parse(listening).port}`
+    await orca.hello()
+  }
+  const setUp = async () => {
+    const answer = await window.setUp()
+    return answer.ok ? answer.value : answer.error
+  }
+  await restart()
+  await window.grant()
+  await restart()
+  assert.equal(await setUp(), 'grant_expired')
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  await window.grant()
+
+  // While Slack makes the app.
+  let restarted: Promise<void> | undefined
+  slack.meanwhile('apps.manifest.create', async () => {
+    assert.deepEqual(await window.state(), { state: 'not_created' })
+    await (restarted = restart())
+  })
+  assert.ok(!(await window.setUp()).ok)
+  await restarted
+  assert.deepEqual(await window.state(), { state: 'uncertain', teamId: TEAM })
+  slack.made.length = 0
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  await window.grant()
+  const { authorizeUrl } = await window.link()
+  assert.equal(new URL(authorizeUrl).searchParams.get('redirect_uri'), `http://localhost:${new URL(orca.origin).port}/slack/oauth/callback`)
+
+  // While the code is exchanged: the link is used up, and the app still there.
+  await restart()
+  const land = (address: string) => fetch(orca.origin + new URL(address).pathname + new URL(address).search)
+  const back = slack.approve(authorizeUrl)
+  slack.meanwhile('oauth.v2.access', () => (restarted = restart()))
+  await assert.rejects(land(back))
+  await restarted
+  assert.equal((await land(back)).status, 400)
+  assert.equal((await window.state()).state, 'created')
+
+  // Another port is another address, which takes the token once more.
+  assert.equal(await setUp(), 'grant_expired')
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  await window.grant()
+  const landed = await land(slack.approve((await window.link()).authorizeUrl))
+  assert.deepEqual([landed.status, slack.made.length], [200, 1])
+  await until('connected', () => slack.sockets.size === 1)
+
+  await restart()
+  await until('connected again', () => slack.sockets.size === 1 && log.split('"slack-connected"').length > 2)
+  assert.equal((await window.state()).state, 'installed')
+  const asked = await slack.say('U0OWNER', `<@${BOT}> go`)
+  const [delivery] = await orca.deliveries()
+  assert.equal(delivery?.prompt, 'go')
+  await orca.accept(delivery)
+  await orca.answer(delivery, 'the answer')
+  await until('answered', () => slack.posts(asked.ts).includes('the answer'))
+  // Narrowed from the command line, at once.
+  assert.deepEqual(JSON.parse(await cli('slack', 'limit', 'new-bot', '--only-owner', '--channel', 'dm')), { onlyOwner: true, channels: ['dm'] })
+
+  assert.ok((await window.remove()).ok)
+  await until('disconnected', () => slack.sockets.size === 0)
+  await restart()
+  assert.deepEqual([await window.state(), JSON.parse(readFileSync(`${db}.slack.json`, 'utf8'))], [{ state: 'not_created' }, {}])
+  assert.doesNotMatch(log, SECRETS)
+  for (const file of [db, `${db}-wal`]) {
+    assert.doesNotMatch(readFileSync(file, 'latin1'), SECRETS)
+  }
+})

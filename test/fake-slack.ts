@@ -10,7 +10,7 @@ export const BOT = 'U0BOT'
 export const CHANNEL = 'C0ROOM'
 
 export type Message = { channel: string; ts: string; user: string; text: string; thread_ts?: string; [more: string]: unknown }
-type Failure = { status?: number; error?: string; needed?: string; retryAfter?: number; after?: boolean; hang?: boolean }
+type Failure = { status?: number; error?: string; needed?: string; errors?: object[]; retryAfter?: number; after?: boolean; hang?: boolean }
 
 const member = (id: string, more: object = {}) => ({
   id,
@@ -59,6 +59,14 @@ export class FakeSlack {
   readonly sockets = new Set<WebSocket>()
   readonly acked = new Set<string>()
   socketApp = APP
+  /** The app whose bot it is. */
+  app = APP
+  /** Apps made from a manifest, oldest first. */
+  readonly made: { id: string; clientId: string; secret: string; manifest: any }[] = []
+  /** Configuration refresh tokens it takes, each once, and whose they are. */
+  readonly refreshTokens = new Map([['xoxe-1-secret-refresh', 'U0OWNER']])
+  private readonly configTokens = new Map<string, string>()
+  private readonly codes = new Map<string, { redirectUri: string; given: object }>()
   scopes =
     'app_mentions:read,chat:write,groups:history,groups:read,im:history,reactions:write,users:read'
   // Ahead of the bot's first connection, so that what is written in a test is written after it.
@@ -103,6 +111,30 @@ export class FakeSlack {
     this.during.set(method, happens)
   }
 
+  /** Someone approves an install link: the address Slack sends them back to. `more` changes what it gives. */
+  approve(link: string, user = 'U0OWNER', more: object = {}): string {
+    const asked = new URL(link).searchParams
+    const app = this.made.find(({ clientId }) => clientId === asked.get('client_id'))
+    const redirectUri = asked.get('redirect_uri')!
+    if (!app?.manifest.oauth_config.redirect_urls.includes(redirectUri)) {
+      throw new Error('bad_redirect_uri')
+    }
+    const code = `secret-code-${this.codes.size}`
+    const given = {
+      ok: true,
+      access_token: 'xoxb-secret-bot',
+      token_type: 'bot',
+      app_id: app.id,
+      team: { id: TEAM, name: 'Home' },
+      enterprise: null,
+      is_enterprise_install: false,
+      authed_user: { id: user },
+      ...more
+    }
+    this.codes.set(code, { redirectUri, given })
+    return `${redirectUri}?${new URLSearchParams({ code, state: asked.get('state')! }).toString()}`
+  }
+
   /** What the bot has posted, in order. */
   posts(thread?: string): string[] {
     return this.messages
@@ -128,7 +160,7 @@ export class FakeSlack {
   event(message: object, type = 'message', outer: object = {}) {
     return {
       type: 'event_callback',
-      api_app_id: APP,
+      api_app_id: this.app,
       team_id: TEAM,
       authorizations: [{ team_id: TEAM, user_id: BOT, is_bot: true }],
       event: { type, team: TEAM, ...message },
@@ -190,7 +222,7 @@ export class FakeSlack {
     }
     return {
       type: 'block_actions',
-      api_app_id: APP,
+      api_app_id: this.app,
       team: { id: TEAM },
       user: { id: user, team_id: TEAM },
       container: {
@@ -217,19 +249,20 @@ export class FakeSlack {
     }
     const method = request.url!.replace('/api/', '')
     const args = Object.fromEntries(new URLSearchParams(body))
-    this.calls.push({ method, args, token: request.headers.authorization?.slice(7) ?? '' })
+    const authorization = request.headers.authorization ?? ''
+    this.calls.push({ method, args, token: authorization.replace(/^Bearer /, '') })
     const happens = this.during.get(method)
     this.during.delete(method)
     await happens?.()
     const failure = this.failures.get(method)?.shift()
     if (failure?.after) {
-      this.handle(method, args)
+      this.handle(method, args, authorization)
     }
     if (failure?.hang) {
       request.socket.destroy()
       return
     }
-    const answer = failure ? { ok: false, error: failure.error, needed: failure.needed } : this.handle(method, args)
+    const answer = failure ? { ok: false, error: failure.error, needed: failure.needed, errors: failure.errors } : this.handle(method, args, authorization)
     response.statusCode = failure?.status ?? 200
     if (failure?.retryAfter) {
       response.setHeader('retry-after', String(failure.retryAfter))
@@ -247,14 +280,57 @@ export class FakeSlack {
     return (this.channels.get(channel) as { is_private?: boolean } | undefined)?.is_private === false
   }
 
-  private handle(method: string, args: Record<string, string>): object {
+  private handle(method: string, args: Record<string, string>, authorization: string): object {
     const { channel = '', ts = '', user = '', name = '', timestamp = '' } = args
     const no = (error: string) => ({ ok: false, error })
     switch (method) {
+      case 'tooling.tokens.rotate': {
+        const whose = this.refreshTokens.get(args.refresh_token!)
+        if (!whose || authorization) {
+          return no('invalid_refresh_token')
+        }
+        this.refreshTokens.delete(args.refresh_token!)
+        const token = `xoxe.xoxp-secret-config-${this.configTokens.size}`
+        this.configTokens.set(`Bearer ${token}`, whose)
+        return { ok: true, token, refresh_token: 'xoxe-1-secret-next', team_id: TEAM, user_id: whose }
+      }
+      case 'apps.manifest.create': {
+        if (!this.configTokens.has(authorization)) {
+          return no('invalid_auth')
+        }
+        const id = this.made.length ? `${APP}${this.made.length}` : APP
+        const app = { id, clientId: `1.${id}`, secret: `secret-client-${id}`, manifest: JSON.parse(args.manifest!) }
+        this.made.push(app)
+        const credentials = { client_id: app.clientId, client_secret: app.secret, signing_secret: 'secret-signing' }
+        return { ok: true, app_id: id, credentials, ...(args.generate_app_token === 'true' ? { app_token: 'xapp-secret-app' } : {}) }
+      }
+      case 'apps.manifest.update': {
+        const app = this.made.find(({ id }) => id === args.app_id)
+        if (!app || !this.configTokens.has(authorization)) {
+          return no(app ? 'invalid_auth' : 'app_not_found')
+        }
+        app.manifest = JSON.parse(args.manifest!)
+        return { ok: true, app_id: app.id }
+      }
+      case 'oauth.v2.access': {
+        const { redirectUri, given } = this.codes.get(args.code!) ?? {}
+        const app = this.made.find(
+          ({ clientId, secret }) => authorization === `Basic ${Buffer.from(`${clientId}:${secret}`).toString('base64')}`
+        )
+        this.codes.delete(args.code!)
+        if (!given || !app) {
+          return no(app ? 'invalid_code' : 'bad_client_secret')
+        }
+        if (redirectUri !== args.redirect_uri) {
+          return no('bad_redirect_uri')
+        }
+        this.app = this.socketApp = app.id
+        return given
+      }
       case 'auth.test':
         return { ok: true, team: 'Home', team_id: TEAM, user_id: BOT, bot_id: 'B0BOT' }
       case 'bots.info':
-        return { ok: true, bot: { id: 'B0BOT', app_id: APP, user_id: BOT } }
+        return { ok: true, bot: { id: 'B0BOT', app_id: this.app, user_id: BOT } }
       case 'apps.connections.open':
         return { ok: true, url: this.url.replace('http', 'ws') }
       case 'users.info':

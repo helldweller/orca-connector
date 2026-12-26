@@ -13,7 +13,7 @@ COPY --from=build /app/package.json ./
 COPY --from=build /app/node_modules ./node_modules
 COPY --from=build /app/dist/src ./dist/src
 COPY --from=build /app/src/contract/LICENSE ./LICENSE.orca
-COPY LICENSE ./LICENSE
+COPY LICENSE slack-manifest.yaml ./
 RUN install -d -o 10001 -g 10001 -m 0700 /data \
     && chmod 0755 dist/src/cli/main.js \
     && ln -s /app/dist/src/cli/main.js /usr/local/bin/orca-connector

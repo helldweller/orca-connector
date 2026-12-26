@@ -92,6 +92,8 @@ export type Bot = {
   agent: string | null
   connected: boolean
   slack: SlackApp | null
+  /** Without a Slack app it is in no workspace at all, rather than in the test one. */
+  byOrca: boolean
   /** Slack's time up to which nothing was missed there; null before the first connection. */
   readTo: string | null
 }
@@ -177,13 +179,29 @@ export class Store extends Database {
       this.run(
         `INSERT INTO bots (id, computer_id, owner) VALUES (?, ?, ?)
          ON CONFLICT (id) DO UPDATE SET owner = excluded.owner, computer_id = excluded.computer_id,
-           connected = connected AND computer_id = excluded.computer_id,
+           connected = connected AND computer_id = excluded.computer_id, by_orca = 0,
            agent = iif(computer_id = excluded.computer_id, agent, NULL),
            members = iif(computer_id = excluded.computer_id, members, '[]')`,
         botId,
         row.id,
         owner
       )
+    })
+  }
+
+  /** Takes in a bot its computer listed, for Connect Slack in Orca. False when it is another computer's. */
+  takeIn(computerId: number, bot: Pick<ConnectorBot, 'id' | 'agent' | 'members'>, owner: string): boolean {
+    return this.tx(() => {
+      this.run(
+        `INSERT INTO bots (id, computer_id, owner, agent, members, by_orca) VALUES (?, ?, ?, ?, ?, 1)
+         ON CONFLICT DO NOTHING`,
+        bot.id,
+        computerId,
+        owner,
+        bot.agent,
+        JSON.stringify(bot.members)
+      )
+      return this.botOf(computerId, bot.id) !== null
     })
   }
 
@@ -210,6 +228,7 @@ export class Store extends Database {
           agent: row.agent as string | null,
           connected: row.connected === 1,
           slack: row.slack ? (JSON.parse(String(row.slack)) as SlackApp) : null,
+          byOrca: row.by_orca === 1,
           readTo: row.slack_read_to as string | null
         }
       : null

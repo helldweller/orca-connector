@@ -138,25 +138,59 @@ async function explained<T>(check: () => Promise<T>): Promise<T> {
   }
 }
 
-/** The tokens, by bot id, in a file only its owner may read. */
+/** A bot's Slack app that Orca had made, until its owner installs it. */
+export type PendingApp = {
+  computer: number
+  teamId: string
+  /** Whose configuration token makes the app. Only they may install it, and the bot is theirs. */
+  userId: string
+  /** The bot's, for the page they land on. */
+  name: string
+  /** The return address the app was made with. */
+  redirectUri: string
+  /** Null from before Slack is asked to make it until its answer is kept: there may be one or not. */
+  app: { id: string; clientId: string; clientSecret: string; token: string } | null
+  /** The one install link that works now: the hash of its `state`, and until when. */
+  link?: { hash: string; until: number }
+  /** Someone else approved the last link. */
+  otherUser?: true
+}
+type Kept = SlackTokens | { pending: PendingApp }
+
+/**
+ * Each bot's tokens, or the app that waits to be installed, in a file only its owner may read. The server and
+ * the command line both write it: do so inside a transaction of the database, which keeps the other out.
+ */
 export class TokenFile {
   constructor(private readonly path: string) {}
 
   read(): Record<string, SlackTokens> {
+    return Object.fromEntries(
+      Object.entries(this.all()).flatMap(([botId, kept]) => ('pending' in kept ? [] : [[botId, kept]]))
+    )
+  }
+
+  pending(): Record<string, PendingApp> {
+    return Object.fromEntries(
+      Object.entries(this.all()).flatMap(([botId, kept]) => ('pending' in kept ? [[botId, kept.pending]] : []))
+    )
+  }
+
+  private all(): Record<string, Kept> {
     if (!existsSync(this.path)) {
       return {}
     }
     chmodSync(this.path, 0o600)
     try {
-      return JSON.parse(readFileSync(this.path, 'utf8')) as Record<string, SlackTokens>
+      return JSON.parse(readFileSync(this.path, 'utf8')) as Record<string, Kept>
     } catch {
       // The parser's own words would quote the file.
       throw new Refused(`${this.path} is damaged; delete it and add the bots' Slack apps again`)
     }
   }
 
-  set(botId: string, tokens: SlackTokens | undefined): void {
-    const all = { ...this.read(), [botId]: tokens }
+  set(botId: string, kept: Kept | undefined): void {
+    const all = { ...this.all(), [botId]: kept }
     const next = `${this.path}.new`
     writeFileSync(next, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 })
     chmodSync(next, 0o600)

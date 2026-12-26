@@ -123,10 +123,20 @@ export class SlackStore {
     })
   }
 
-  removeApp(botId: string): void {
+  /** Gives a bot the app its owner installed from Orca. Nothing is left to do there, so it works at once. */
+  install(computerId: number, botId: string, owner: string, app: SlackApp): void {
+    this.store.tx(() => {
+      this.store.run('UPDATE bots SET owner = ? WHERE id = ? AND computer_id = ?', owner, botId, computerId)
+      this.setApp(botId, app)
+      this.store.setConnected(computerId, botId, true)
+    })
+  }
+
+  /** `byOrca`: Orca took it away, and may connect the bot anew. */
+  removeApp(botId: string, byOrca = false): void {
     this.store.tx(() => {
       this.leaveSlack(botId)
-      this.store.run('UPDATE bots SET slack = NULL WHERE id = ?', botId)
+      this.store.run('UPDATE bots SET slack = NULL, by_orca = by_orca OR ? WHERE id = ?', Number(byOrca), botId)
     })
   }
 

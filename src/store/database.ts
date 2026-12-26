@@ -186,6 +186,11 @@ export class Database {
         // the version before this one opens no file with a higher number. It never reads this.
         this.db.exec('ALTER TABLE bots ADD COLUMN slack_read_to TEXT')
       }
+      if (!this.get(`SELECT 1 FROM pragma_table_info('bots') WHERE name = 'by_orca'`)) {
+        // Only Connect Slack in Orca gives it Slack, so without that it has no test workspace either. No
+        // migration, as above.
+        this.db.exec('ALTER TABLE bots ADD COLUMN by_orca INTEGER NOT NULL DEFAULT 0')
+      }
       if (!this.get(`SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'person'`)) {
         // Whose direct messages it is in, known for longer than what they asked. No migration, as above.
         this.db.exec('ALTER TABLE conversations ADD COLUMN person TEXT')

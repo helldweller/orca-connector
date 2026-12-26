@@ -3,5 +3,6 @@
 !package.json
 !package-lock.json
 !tsconfig.json
+!slack-manifest.yaml
 !src/**/*.ts
 !src/contract/LICENSE
