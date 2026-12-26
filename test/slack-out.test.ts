@@ -69,6 +69,7 @@ test('an ending without words gets some, silence stays silent', async (t) => {
   assert.match(await run('interrupted'), /stopped before it answered/)
   assert.match(await run('cancelled'), /Stopped/)
   assert.match(await run('failed', { failure: { category: 'usage_limit' } }), /usage limit/)
+  assert.match(await run('failed', { failure: { category: 'model_unavailable' } }), /Choose a different model in Orca/)
   assert.match(await run('no_answer', { toolsRan: true }), /may have run/)
   assert.equal(await run('unattributed'), '')
   assert.equal(await run('quiet'), '')

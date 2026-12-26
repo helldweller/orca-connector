@@ -70,6 +70,8 @@ function failure(category: string | null): string {
       return 'The agent has reached its usage limit. Try again later.'
     case 'signed_out':
       return "The agent isn't signed in on its computer."
+    case 'model_unavailable':
+      return 'The model for this conversation is unavailable. Choose a different model in Orca, then send your message again.'
     case 'not_set_up':
     case 'folder_missing':
       return "The agent can't run on its computer. Check its setup in Orca."

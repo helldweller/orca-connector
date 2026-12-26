@@ -1,0 +1,27 @@
+services:
+  connector:
+    build: .
+    command:
+      - serve
+      - --host
+      - 0.0.0.0
+      - --public-url
+      - ${ORCA_CONNECTOR_PUBLIC_URL:-http://127.0.0.1:${ORCA_CONNECTOR_PORT:-8787}}
+    ports:
+      - "127.0.0.1:${ORCA_CONNECTOR_PORT:-8787}:8787"
+    volumes:
+      - data:/data
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 256m
+    pids_limit: 64
+    restart: unless-stopped
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  data:
