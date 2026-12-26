@@ -151,16 +151,6 @@ CREATE INDEX slack_presses_waiting ON slack_presses (bot_id, created_at) WHERE h
 `
 ]
 
-// Not one of them: the version before this one opens no file with a higher number, and this it never reads.
-const READ_TO = `
--- Slack's time up to which nothing was missed; null: from the next connection on.
-ALTER TABLE bots ADD COLUMN slack_read_to TEXT;
-UPDATE bots SET slack_read_to = (SELECT max(ts) FROM (
-    SELECT ts FROM slack_inbox WHERE bot_id = bots.id
-    UNION ALL SELECT last_ts FROM conversations WHERE bot_id = bots.id AND channel IS NOT NULL))
-  WHERE slack IS NOT NULL AND connected = 1;
-`
-
 // After any of them: an earlier version let others than the owner answer and stop, and didn't note which
 // question an answer was for.
 const TAKE_BACK = `UPDATE deliveries SET state = 'blocked', ended = 'blocked'
@@ -192,7 +182,9 @@ export class Database {
         this.db.exec(migration)
       }
       if (!this.get(`SELECT 1 FROM pragma_table_info('bots') WHERE name = 'slack_read_to'`)) {
-        this.db.exec(READ_TO)
+        // Slack's time up to which nothing was missed; null: from the next connection on. No migration, since
+        // the version before this one opens no file with a higher number. It never reads this.
+        this.db.exec('ALTER TABLE bots ADD COLUMN slack_read_to TEXT')
       }
       if (version < MIGRATIONS.length) {
         this.db.exec(`${TAKE_BACK} PRAGMA user_version = ${MIGRATIONS.length}`)

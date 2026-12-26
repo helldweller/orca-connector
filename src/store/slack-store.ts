@@ -166,7 +166,7 @@ export class SlackStore {
         `SELECT 1 FROM conversations WHERE external_id = ?1 AND bot_id = ?2 AND ?5 > ifnull(
            (SELECT min(slack_ts) FROM deliveries WHERE external_id = ?1), '')
          UNION ALL
-         SELECT 1 FROM slack_inbox WHERE bot_id = ?2 AND handled = 0 AND text IS NOT NULL
+         SELECT 1 FROM slack_inbox INDEXED BY slack_inbox_waiting WHERE bot_id = ?2 AND handled = 0 AND text IS NOT NULL
            AND channel = ?3 AND coalesce(thread_ts, ts) = ?4 AND ts < ?5`,
         conversationId(app, channel, thread),
         botId,
@@ -195,14 +195,18 @@ export class SlackStore {
     )
   }
 
-  /** Keeps a message for handling; false when Slack sent it before, as itself or as a mention. */
-  receive(botId: string, message: Omit<InboxMessage, 'receivedAt'>, now: number): boolean {
+  /** Keeps a message for handling; false when Slack sent it before, as itself or as a mention. `called`: the
+   *  bot was in its thread by then, so that one dismissed before that was known is kept after all. */
+  receive(botId: string, message: Omit<InboxMessage, 'receivedAt'>, now: number, called = false): boolean {
     const { channel, ts, threadTs, userId, text, mentioned, kind } = message
     return (
       this.store.run(
         `INSERT INTO slack_inbox
            (bot_id, channel, ts, thread_ts, user_id, text, mentioned, kind, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT DO NOTHING`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT DO UPDATE SET user_id = excluded.user_id, text = excluded.text, handled = 0,
+           mentioned = excluded.mentioned, kind = excluded.kind, created_at = excluded.created_at
+           WHERE ? AND slack_inbox.kind = '' AND slack_inbox.thread_ts IS NOT NULL`,
         botId,
         channel,
         ts,
@@ -211,7 +215,8 @@ export class SlackStore {
         text,
         Number(mentioned),
         kind,
-        now
+        now,
+        Number(called)
       ) > 0
     )
   }
@@ -224,14 +229,16 @@ export class SlackStore {
     )
   }
 
-  /** Remembers a message that isn't for the bot, by its time alone. */
-  dismiss(botId: string, channel: string, ts: string, now: number): void {
+  /** Remembers a message that isn't for the bot, by its time alone. `thread`: the one it would be for the bot
+   *  in, had the bot been called there before. */
+  dismiss(botId: string, channel: string, ts: string, thread: string | null, now: number): void {
     this.store.run(
-      `INSERT INTO slack_inbox (bot_id, channel, ts, user_id, mentioned, kind, handled, created_at)
-       VALUES (?, ?, ?, '', 0, '', 1, ?) ON CONFLICT DO NOTHING`,
+      `INSERT INTO slack_inbox (bot_id, channel, ts, thread_ts, user_id, mentioned, kind, handled, created_at)
+       VALUES (?, ?, ?, ?, '', 0, '', 1, ?) ON CONFLICT DO NOTHING`,
       botId,
       channel,
       ts,
+      thread,
       now
     )
   }
@@ -243,7 +250,7 @@ export class SlackStore {
       .all(
         `SELECT * FROM (SELECT *, row_number() OVER (
              PARTITION BY channel, coalesce(thread_ts, iif(channel LIKE 'D%', '', ts)) ORDER BY ts) AS place
-           FROM slack_inbox WHERE bot_id = ? AND handled = 0)
+           FROM slack_inbox INDEXED BY slack_inbox_waiting WHERE bot_id = ? AND handled = 0)
          WHERE place = 1 ORDER BY ts LIMIT 200`,
         botId
       )

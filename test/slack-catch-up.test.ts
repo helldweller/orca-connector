@@ -540,7 +540,7 @@ test('with im:read, someone who writes to the bot for the first time is heard to
   assert.deepEqual(logged(rig, 'slack-catch-up-limited'), [])
 })
 
-test('a database made by the build of 82756e0 is brought up to date, and read on from its last message', async (t) => {
+test('a database made by the build of 82756e0 is brought up to date, and what was missed counts from then on', async (t) => {
   const dir = mkdtempSync(join(tmpdir(), 'orca-connector-v2-'))
   const path = join(dir, 'old.db')
   const old = new DatabaseSync(path)
@@ -550,7 +550,8 @@ test('a database made by the build of 82756e0 is brought up to date, and read on
   const store = new Store(path)
   // That build opens no file with a higher number, and must still open this one.
   assert.equal(store.get<{ user_version: number }>('PRAGMA user_version')!.user_version, 2)
-  assert.equal(store.bot('bot-1')!.readTo, '1800000001.000100')
+  // That build didn't note what the bot was silent to, so nothing from its time is read.
+  assert.equal(store.bot('bot-1')!.readTo, null)
   // The owner's answer on its way isn't taken back: that build already let no one else answer.
   assert.deepEqual(store.all('SELECT state FROM deliveries ORDER BY seq').map(({ state }) => state), ['done', 'queued'])
 
@@ -583,21 +584,12 @@ test('a database made by the build of 82756e0 is brought up to date, and read on
   })
   const sent = () =>
     store.all(`SELECT body ->> 'text' AS text FROM deliveries WHERE kind = 'send' ORDER BY seq`).map(({ text }) => text)
+  await until('asked', () => sent().length === 1)
+  await until('noted', () => store.bot('bot-1')!.readTo !== null)
+  slack.write('U0OWNER', 'missed after that', { ts: '1800000200.000100', ...inThread })
+  slack.sockets.forEach((socket) => socket.terminate())
   await until('asked', () => sent().length === 2)
-  assert.deepEqual(sent(), ['and tell me', 'while it was brought up to date'])
-})
-
-test('a bot quiet for longer than its messages are kept is read on from the last of its talks', (t) => {
-  const dir = mkdtempSync(join(tmpdir(), 'orca-connector-quiet-'))
-  t.after(() => rmSync(dir, { recursive: true }))
-  const path = join(dir, 'old.db')
-  const old = new DatabaseSync(path)
-  old.exec(readFileSync(new URL('../../test/made-by-82756e0.sql', import.meta.url), 'utf8'))
-  old.exec('DELETE FROM slack_inbox')
-  old.close()
-  const store = new Store(path)
-  assert.equal(store.bot('bot-1')!.readTo, '1800000000.000100')
-  store.close()
+  assert.deepEqual(sent(), ['and tell me', 'missed after that'])
 })
 
 test('what the bot was silent to when it came does not wake it later: changed, or under other rights', async (t) => {
@@ -810,4 +802,112 @@ test('Slack is left alone for as long as it says, however long', async (t) => {
   slack.failNext('conversations.history', { status: 429, error: 'ratelimited', retryAfter: 600 })
   const call = slackApi(TOKENS.bot, { url: slack.url })
   await assert.rejects(call('conversations.history'), ({ retryMs }: SlackError) => retryMs === 600_000)
+})
+
+test('an answer in a thread that comes before the call it follows is read later; an edit changes nothing', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, settle } = rig
+  const root = slack.write('U0OWNER', `${AT} root`)
+  await slack.say('U0OWNER', 'and one more thing', { thread_ts: root.ts })
+  await slack.deliver(slack.event({ channel_type: 'group', ...root }))
+  await until('asked', () => requests(rig).length === 1)
+  // Of a thread the bot is called into only later.
+  const others = slack.write('U0OWNER', 'a thread of others', { ts: soon(rig, -HOUR) })
+  const talk = await slack.say('U0OWNER', 'talk', { thread_ts: others.ts })
+  Object.assign(talk, { text: `${AT} talk`, edited: { user: 'U0OWNER', ts: slack.nextTs() } })
+  await slack.deliver(slack.event(talk, 'app_mention'))
+  await slack.say('U0OWNER', `${AT} now you`, { thread_ts: others.ts })
+  await caughtUp(rig, () => drop(rig))
+  await until('asked', () => requests(rig).length === 3)
+  await caughtUp(rig, () => drop(rig))
+  await settle()
+  assert.deepEqual(requests(rig), ['root', 'now you', 'and one more thing'])
+})
+
+test('what the bot was silent to while it read is remembered at once, whenever the server stops', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, stopBot, startBot, settle } = rig
+  const others = slack.write('U0OWNER', 'a thread of others')
+  slack.failNext('auth.test', ...Array.from({ length: 200 }, () => ({ status: 500, error: 'internal_error' })))
+  const reads = slack.callsTo('auth.test').length
+  drop(rig)
+  await until('reading', () => slack.callsTo('auth.test').length > reads)
+  const talk = await slack.say('U0OWNER', 'talk', { thread_ts: others.ts })
+  await stopBot()
+  slack.failures.clear()
+  Object.assign(talk, { text: `${AT} talk`, edited: { user: 'U0OWNER', ts: slack.nextTs() } })
+  await caughtUp(rig, startBot)
+  await settle()
+  assert.deepEqual(requests(rig), [])
+})
+
+test('what waits is found without a look at all that is remembered', async (t) => {
+  const { server } = await startSlack(t)
+  const store = new SlackStore(server.store)
+  const app = server.store.bot('bot-1')!.slack!
+  const plans: string[] = []
+  const { get, all } = server.store
+  const explain = (sql: string, args: never[]): void => {
+    if (sql.includes('FROM slack_inbox')) {
+      const plan = all.call(server.store, `EXPLAIN QUERY PLAN ${sql}`, ...args) as { detail: string }[]
+      plans.push(plan.find(({ detail }) => detail.includes('slack_inbox'))!.detail)
+    }
+  }
+  const watch = (run: Function) =>
+    function (sql: string, ...args: never[]) {
+      explain(sql, args)
+      return run.call(server.store, sql, ...args)
+    }
+  Object.assign(server.store, { get: watch(get), all: watch(all) })
+  store.waitingMessages('bot-1')
+  store.takesPart('bot-1', app, CHANNEL, '1.1', '1.2')
+  assert.ok(plans.length >= 2)
+  assert.deepEqual(plans.filter((plan) => !plan.includes('slack_inbox_waiting')), [])
+})
+
+test('a page of a channel that leads nowhere is tried again, less and less often', async (t) => {
+  const rig = await startSlack(t)
+  const { slack } = rig
+  const texts = ['one', 'two', 'three']
+  texts.forEach((text) => slack.write('U0OWNER', `${AT} ${text}`))
+  slack.pageSize = 1
+  slack.repeatsEdge = true
+  await caughtUp(rig, async () => {
+    drop(rig)
+    await until('failed', () => logged(rig, 'slack-error').length > 0)
+    await new Promise((resolve) => setTimeout(resolve, 300))
+    assert.ok(slack.callsTo('conversations.history').length < 10)
+    slack.repeatsEdge = false
+  })
+  await until('asked', () => requests(rig).length === 3)
+  assert.deepEqual(requests(rig).sort(), texts.sort())
+})
+
+test('what was said in a thread of the bot while it was out of the channel is not for it', async (t) => {
+  const rig = await startSlack(t)
+  const { slack, stopBot, startBot, settle } = rig
+  const root = await thread(rig)
+  await stopBot()
+  slack.write('U0OWNER', 'without the bot', { thread_ts: root.ts })
+  slack.write(BOT, 'joined', { subtype: 'channel_join' })
+  slack.write('U0OWNER', 'with it again', { thread_ts: root.ts })
+  // Also when the channel can't be read at once.
+  slack.failNext('conversations.history', { status: 500, error: 'internal_error' })
+  await caughtUp(rig, startBot)
+  await until('asked', () => requests(rig).length === 2)
+  await caughtUp(rig, () => drop(rig))
+  await settle()
+  assert.deepEqual(requests(rig), ['root', 'with it again'])
+})
+
+test('what comes live in a thread does not wait for the rest of its channel', async (t) => {
+  const rig = await startSlack(t)
+  const { slack } = rig
+  const root = await thread(rig)
+  slack.failNext('conversations.history', ...Array.from({ length: 200 }, () => ({ status: 500, error: 'internal_error' })))
+  drop(rig)
+  await until('failed', () => logged(rig, 'slack-error').length > 0)
+  await slack.say('U0OWNER', 'live', { thread_ts: root.ts })
+  await until('asked', () => requests(rig).length === 2)
+  assert.deepEqual(logged(rig, 'slack-caught-up'), [])
 })

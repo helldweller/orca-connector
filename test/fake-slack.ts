@@ -43,6 +43,8 @@ export class FakeSlack {
   readonly left = new Set<string>()
   /** The most messages in one answer. */
   pageSize = 1_000
+  /** Whether a page of a channel has the message it should end before, once more. */
+  repeatsEdge = false
   /** The clock of Slack; null when its answers don't tell the time. */
   now: () => number | null = Date.now
   messages: Message[] = []
@@ -281,7 +283,9 @@ export class FakeSlack {
         const found = here.filter((each) =>
           thread
             ? each.ts === thread || (each.thread_ts === thread && each.ts > oldest && each.ts < latest)
-            : (!each.thread_ts || each.subtype === 'thread_broadcast') && each.ts > oldest && each.ts < latest
+            : (!each.thread_ts || each.subtype === 'thread_broadcast') &&
+              each.ts > oldest &&
+              (each.ts < latest || (this.repeatsEdge && each.ts === latest))
         )
         if (!thread) {
           found.reverse()

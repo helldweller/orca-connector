@@ -134,12 +134,14 @@ the same places, and a thread keeps its order.
 
 - It reads the channels the bot is in, the direct messages it was asked in before, and its threads of the last
   7 days. A first mention inside a thread that is older than the stop isn't found; mention the bot again.
-- Nothing older than 24 hours reaches the agent, waiting for its computer included. The log says how much of it there was: `tooOld` of `slack-caught-up`.
+- Nothing older than 24 hours reaches the agent, waiting for its computer included. The log says how much of
+  it there was: `tooOld` of `slack-caught-up`.
 - An edited message counts as it reads now, a deleted one not at all. One the bot was silent to when it came
-  stays that way, also if it is edited or its author may ask by now. So does one from before the bot was in
-  the channel, or by someone who has left it.
+  stays that way, also if it is edited or its author may ask by now. So does one by someone
+  who has left the channel, and one from before the bot came there, if Slack's history shows it joining.
 - Buttons pressed meanwhile are lost. Press again.
-- A bot new in Slack, or connected again in Orca, starts from that moment.
+- A bot new in Slack, or connected again in Orca, starts from that moment. So does every bot when this server
+  is brought up to date from a version that didn't read what it missed.
 - If the app lacks a permission for this, the log names it once, in `slack-catch-up-limited`. The rest works.
 
 ## Who can wake a bot
