@@ -133,7 +133,8 @@ archive="../orca-connector-data-$stamp.tar.gz" &&
 docker compose stop &&
 (umask 077; set -C; docker compose run --rm --no-deps -T --entrypoint tar connector -czf - -C /data . > "$archive") &&
 tar -tzf "$archive" >/dev/null &&
-docker image tag "$(docker compose config --images)" "orca-connector:rollback-$stamp" &&
+image=$(docker compose config --images) &&
+docker image tag "$image" "orca-connector:rollback-$stamp" &&
 git pull --ff-only &&
 docker compose up --build --wait
 ```
@@ -148,9 +149,10 @@ the new image so files are extracted as its runtime user.
 ```sh
 stamp='20261227T120000Z' &&
 archive="../orca-connector-data-$stamp.tar.gz" &&
-project="orca-connector-rollback-$(date -u +%Y%m%dT%H%M%SZ)" &&
+project="orca-connector-rollback-$(date -u +%Y%m%dt%H%M%Sz)" &&
 docker compose stop &&
-docker image tag "orca-connector:rollback-$stamp" "$(docker compose -p "$project" config --images)" &&
+image=$(docker compose -p "$project" config --images) &&
+docker image tag "orca-connector:rollback-$stamp" "$image" &&
 docker compose -p "$project" run --rm --no-deps -T --entrypoint tar connector -xzf - -C /data < "$archive" &&
 printf '\nCOMPOSE_PROJECT_NAME=%s\n' "$project" >> .env &&
 unset COMPOSE_PROJECT_NAME &&
