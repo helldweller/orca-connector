@@ -2,6 +2,7 @@
 // says is read from there, so either side of this can stop at any point and pick up where it was.
 import { setTimeout as sleep } from 'node:timers/promises'
 import { ZodError } from 'zod'
+import type { ConnectorActionResult } from '../contract/action-messages.js'
 import { BARE_MENTION_TEXT, type ConnectorContextItem } from '../contract/delivery-messages.js'
 import type { Prompt } from '../host/events.js'
 import type { Log } from '../host/server.js'
@@ -14,7 +15,7 @@ import {
   type WaitingPress,
   type WaitingReply
 } from '../store/slack-store.js'
-import { Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
+import { othersOf, Refused, type RefusalCode, type SlackApp, type Store } from '../store/store.js'
 import { slackApi, SlackError, type SlackAnswer, type SlackCall } from './api.js'
 import { buttonsOf, buttonValue, looksOf, promptCard, statusCard, takesWords, type Card, type PromptState } from './cards.js'
 import { asEvent, hears, plainText, readSlackEvent, readSlackPress, timeOf } from './events.js'
@@ -41,6 +42,7 @@ const NOTES: Record<RefusalCode, string> = {
 const NOTE_AGAIN_MS = 10 * 60_000
 const PERSON_KNOWN_MS = 5 * 60_000
 const RECHECK_MS = 60_000
+const DIRECTORY_KNOWN_MS = 10 * 60_000
 // How old what Slack said of a channel may be, for hearing in it and for reactions.
 const PLACE_KNOWN_MS = 5_000
 // A thread Slack fails to give for this long goes unread; a message that fails for an hour is dropped.
@@ -71,8 +73,8 @@ const READING = {
 // What the agent may post by itself in one turn, and all it may post in a thread in ten minutes. The
 // answer to a request always fits: at 32 KB it is three or four posts, and requests have a limit too.
 const MAX_POSTS_IN_TURN = 10
-const MAX_POSTS_LATELY = 40
-const LATELY_MS = 10 * 60_000
+export const MAX_POSTS_LATELY = 40
+export const LATELY_MS = 10 * 60_000
 const POST_EVENT = 'orca_connector_post'
 const MAX_CONTEXT = 20
 const MAX_CONTEXT_CHARS = 4_000
@@ -96,7 +98,9 @@ export type SlackBotOptions = {
   silentForMs?: number
 }
 
-type Person = { name: string | undefined; member: boolean; at: number }
+export type Person = { name: string | undefined; member: boolean; at: number }
+/** A full member of the workspace, as a search shows them. */
+export type Member = { id: string; name: string; names: string[]; avatarUrl?: string }
 
 /** Where messages may have been missed: a channel, direct messages, or a thread in either. */
 type Place = {
@@ -142,15 +146,18 @@ const isRefusal = (error: unknown): error is SlackError =>
 const isGone = (error: unknown): error is SlackError => error instanceof SlackError && GONE.has(error.code)
 
 export class SlackBot {
-  private readonly slack: SlackStore
-  private readonly call: SlackCall
+  readonly slack: SlackStore
+  readonly call: SlackCall
   private readonly stopping = new AbortController()
   private readonly people = new Map<string, Person>()
   private readonly noted = new Map<string, number>()
-  private readonly places = new Map<string, { open: boolean; at: number }>()
+  private readonly places = new Map<string, { open: boolean; name: string; at: number }>()
+  /** Who is in the workspace, as far as it was read; `cursor`: where the rest starts. */
+  private directory = { members: new Map<string, Member>(), cursor: '' as string | undefined, at: 0 }
+  private reading: Promise<void> | undefined
   /** What failed and waits for its next try, so that nothing else waits with it. */
   private readonly held = new Map<string, { until: number; tries: number }>()
-  private readonly now: () => number
+  readonly now: () => number
   /** Null once nothing is missed; until then the database's `readTo` stays where it is. */
   private round: Round | null = new Round(false)
   /** Conversations in which something new waits for what was missed, and since when. */
@@ -158,6 +165,8 @@ export class SlackBot {
   /** Messages that came live: their authors were in the channel a moment ago. */
   private readonly live = new Set<string>()
   private lacking = ''
+  /** Posts an agent waits for: Orca asks again for one that takes longer than it waits. */
+  readonly posting = new Map<string, Promise<ConnectorActionResult>>()
   private running: Promise<unknown> = Promise.resolve()
 
   constructor(private readonly options: SlackBotOptions) {
@@ -176,8 +185,18 @@ export class SlackBot {
   }
 
   /** Read each time: the command line can change its limits while the server runs. */
-  private get app(): SlackApp | null {
+  get app(): SlackApp | null {
     return this.options.store.bot(this.options.botId)?.slack ?? null
+  }
+
+  get id(): string {
+    return this.options.botId
+  }
+
+  /** Who may ask the bot, as far as the lists go: of `others` only full members of the workspace may. */
+  askers(): { owner: string; others: string[]; onlyOwner: boolean } {
+    const bot = this.options.store.bot(this.id)
+    return { owner: bot?.owner ?? '', others: bot ? othersOf(bot) : [], onlyOwner: bot?.slack?.onlyOwner === true }
   }
 
   start(): void {
@@ -393,25 +412,14 @@ export class SlackBot {
     return text !== null && ts > bot.readTo && !round.done.has(key) && waited < DROPPED_AFTER_MS
   }
 
-  /** Finds the conversations the bot is in, and its threads there. */
-  private async listPlaces(round: Round, app: SlackApp): Promise<void> {
-    const { botId, log } = this.options
+  /** The conversations the bot is in and may work in, of the kinds its limits name and its permissions show. */
+  async channels(app: SlackApp) {
     const { scopes = [] } = await this.call('auth.test')
     const kinds = Object.entries(READING).filter(
       ([kind]) => !app.channels.length || app.channels.some((each) => (each === 'dm') === (kind === 'im'))
     )
-    const lacking = kinds.flatMap(([, needed]) => needed.filter((scope) => !scopes.includes(scope))).join()
-    if (lacking && lacking !== this.lacking) {
-      log('slack-catch-up-limited', { bot: botId, needed: lacking })
-    }
-    this.lacking = lacking
-    const talks = this.slack.talks(botId)
-    const places = new Map<string, InboxMessage['kind']>()
-    if (scopes.includes('im:history')) {
-      // Slack lists these only with im:read; those the bot was asked in are on record.
-      talks.forEach(({ channel }) => channel.startsWith('D') && places.set(channel, 'direct_message'))
-    }
-    const types = kinds.filter(([, needed]) => needed.every((scope) => scopes.includes(scope)))
+    const types = kinds.filter(([, needed]) => !lackingOf(needed, scopes).length)
+    const channels: SlackAnswer[] = []
     let cursor: string | undefined
     do {
       const answer = types.length
@@ -422,14 +430,36 @@ export class SlackBot {
             cursor
           })
         : {}
-      for (const info of Array.isArray(answer.channels) ? answer.channels : []) {
-        const kind = info.is_im ? 'direct_message' : info.is_private ? 'private_channel' : 'public_channel'
-        if (channelTrouble(info) === null) {
-          places.set(String(info.id), kind)
-        }
-      }
+      channels.push(...(Array.isArray(answer.channels) ? answer.channels : []))
       cursor = answer.response_metadata?.next_cursor || undefined
     } while (cursor)
+    return {
+      scopes: scopes as string[],
+      kinds,
+      /** Permissions without which some of its channels aren't listed. */
+      unlisted: kinds.flatMap(([kind, needed]) => (kind === 'im' ? [] : lackingOf(needed, scopes))).join(', '),
+      channels: channels.filter((info) => hears(app, String(info.id)) && channelTrouble(info) === null)
+    }
+  }
+
+  /** Finds the conversations the bot is in, and its threads there. */
+  private async listPlaces(round: Round, app: SlackApp): Promise<void> {
+    const { botId, log } = this.options
+    const { scopes, kinds, channels } = await this.channels(app)
+    const lacking = kinds.flatMap(([, needed]) => lackingOf(needed, scopes)).join()
+    if (lacking && lacking !== this.lacking) {
+      log('slack-catch-up-limited', { bot: botId, needed: lacking })
+    }
+    this.lacking = lacking
+    const talks = this.slack.talks(botId)
+    const places = new Map<string, InboxMessage['kind']>()
+    if (scopes.includes('im:history')) {
+      // Slack lists these only with im:read; those the bot was asked in are on record.
+      talks.forEach(({ channel }) => channel.startsWith('D') && places.set(channel, 'direct_message'))
+    }
+    for (const info of channels) {
+      places.set(String(info.id), info.is_im ? 'direct_message' : info.is_private ? 'private_channel' : 'public_channel')
+    }
     const heard = [...places].filter(([channel]) => hears(app, channel))
     heard.forEach(([channel, kind]) => round.add(channel, null, kind))
     for (const { channel, threadTs, activeAt } of talks) {
@@ -751,7 +781,7 @@ export class SlackBot {
   }
 
   /** Who someone is. A member is a full member of the bot's own workspace, and a person. */
-  private async person(app: SlackApp, userId: string, maxAge = PERSON_KNOWN_MS): Promise<Person> {
+  async person(app: SlackApp, userId: string, maxAge = PERSON_KNOWN_MS): Promise<Person> {
     const known = this.people.get(userId)
     if (known && this.now() - known.at < maxAge) {
       return known
@@ -765,10 +795,7 @@ export class SlackBot {
         throw error
       }
     }
-    const name = [user.profile?.display_name, user.profile?.real_name, user.real_name, user.name]
-      .map((each) => (typeof each === 'string' ? clean(each).slice(0, 80) : ''))
-      .find(Boolean)
-    const person = { name, member: isMember(user, app.teamId, userId), at: this.now() }
+    const person = { name: namesOf(user)[0], member: isMember(user, app.teamId, userId), at: this.now() }
     if (this.people.size > 5_000) {
       this.people.clear()
     }
@@ -777,11 +804,64 @@ export class SlackBot {
   }
 
   /**
+   * The workspace's full members, for a search. Slack has no search by name, so everyone is read, a few pages
+   * at a time: a search that ends before the list does says so, and the next one goes on from there.
+   */
+  async members(): Promise<{ members: Member[]; complete: boolean }> {
+    this.reading ??= this.readDirectory().finally(() => (this.reading = undefined))
+    await this.reading
+    const { members, cursor } = this.directory
+    return { members: [...members.values()], complete: cursor === undefined }
+  }
+
+  private async readDirectory(): Promise<void> {
+    const { app } = this
+    if (this.directory.cursor === undefined && this.now() - this.directory.at > DIRECTORY_KNOWN_MS) {
+      this.directory = { members: new Map(), cursor: '', at: 0 }
+    }
+    const { directory } = this
+    // Orca waits 15 seconds for an answer.
+    const until = performance.now() + 8_000
+    for (let page = 0; app && directory.cursor !== undefined && page < 10 && performance.now() < until; page++) {
+      let answer: SlackAnswer
+      try {
+        answer = await this.call('users.list', { limit: 200, cursor: directory.cursor || undefined })
+      } catch (error) {
+        if (error instanceof SlackError && error.code === 'invalid_cursor') {
+          directory.cursor = ''
+          continue
+        }
+        // What is known already is still of use.
+        if (error instanceof SlackError && directory.members.size && !error.badToken) {
+          this.options.log('slack-error', { bot: this.options.botId, ...error.facts })
+          return
+        }
+        throw error
+      }
+      for (const user of Array.isArray(answer.members) ? answer.members : []) {
+        const id = String(user.id)
+        if (isMember(user, app.teamId, id)) {
+          const names = namesOf(user)
+          const avatar = user.profile?.image_72
+          directory.members.set(id, {
+            id,
+            name: names[0] ?? id,
+            names,
+            ...(typeof avatar === 'string' && avatar.startsWith('https://') ? { avatarUrl: avatar } : {})
+          })
+        }
+      }
+      directory.cursor = answer.response_metadata?.next_cursor || undefined
+      directory.at = this.now()
+    }
+  }
+
+  /**
    * Why the bot may not hear or speak in a channel at this moment, or null when it may. Asked before each
    * thing it shows there; before its words, Slack is asked anew. Throws when Slack doesn't say, and then
    * nothing may be shown yet.
    */
-  private async barred(channel: string, to: 'hear' | 'speak'): Promise<string | null> {
+  async barred(channel: string, to: 'hear' | 'speak'): Promise<string | null> {
     const { store, botId } = this.options
     const isOff = (): boolean => {
       const bot = store.bot(botId)
@@ -814,9 +894,11 @@ export class SlackBot {
       return known.open
     }
     let open = false
+    let name = ''
     try {
       const { channel: info } = await this.call('conversations.info', { channel })
       open = info?.id === channel && info.is_member !== false && channelTrouble(info) === null
+      name = open && typeof info.name === 'string' ? clean(info.name) : ''
     } catch (error) {
       if (!isRefusal(error) || error.code === 'missing_scope') {
         throw error instanceof SlackError && error.code === 'missing_scope'
@@ -824,8 +906,13 @@ export class SlackBot {
           : error
       }
     }
-    this.places.set(channel, { open, at: this.now() })
+    this.places.set(channel, { open, name, at: this.now() })
     return open
+  }
+
+  /** What an open channel is called, once Slack was asked about it. */
+  nameOf(channel: string): string {
+    return this.places.get(channel)?.name ?? ''
   }
 
   /** What was said in the thread that the chat hasn't seen, each under whose words they are. */
@@ -1121,10 +1208,15 @@ export class SlackBot {
   /**
    * Posts a message once, however often it is called for one key. Slack has no way to repeat a post
    * safely, so one whose result was lost is looked for in its thread first. Returns its ts, or null when
-   * it can't be posted, or may not be any more. A card says how things stand, so for one that throws
-   * instead: it is due as long as they do.
+   * it can't be posted, or may not be any more. A card says how things stand, so for one that `throws`
+   * instead: it is due as long as they do. So does a post an agent waits for, to be told why.
    */
-  private async postOnce(key: string, thread: Thread, words: string | Card): Promise<string | null> {
+  async postOnce(
+    key: string,
+    thread: Thread,
+    words: string | Card,
+    throws = typeof words !== 'string'
+  ): Promise<string | null> {
     const { log, botId: bot, paceMs = 1_000 } = this.options
     const { externalId, channel, threadTs } = thread
     const before = this.slack.post(key)
@@ -1136,7 +1228,7 @@ export class SlackBot {
     }
     const isCard = typeof words !== 'string'
     const barred = await this.barred(channel, 'speak')
-    if (barred && isCard) {
+    if (barred && throws) {
       throw new SlackError('chat.postMessage', barred, false)
     }
     this.slack.postStarted(key, externalId, this.now())
@@ -1162,7 +1254,7 @@ export class SlackBot {
       if (!(error instanceof SlackError) || error.unsure) {
         throw error
       }
-      if (isCard || !isRefusal(error)) {
+      if (throws || !isRefusal(error)) {
         this.slack.postNeverLanded(key)
         throw error
       }
@@ -1264,4 +1356,12 @@ export function isMember(user: SlackAnswer, teamId: string, userId: string): boo
   )
 }
 
-const clean = (name: string): string => name.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()
+const lackingOf = (needed: string[], scopes: string[]): string[] => needed.filter((scope) => !scopes.includes(scope))
+
+/** What someone is called in Slack, the name shown there first. */
+const namesOf = (user: SlackAnswer): string[] =>
+  [user.profile?.display_name, user.profile?.real_name, user.real_name, user.name]
+    .map((each) => (typeof each === 'string' ? clean(each).slice(0, 80) : ''))
+    .filter(Boolean)
+
+export const clean = (name: string): string => name.replace(/[\p{Cc}\p{Cf}\s]+/gu, ' ').trim()

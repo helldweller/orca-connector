@@ -74,6 +74,8 @@ const COMPUTER_GONE_MS = 3 * 60_000
 const LOST_AFTER_MS = 15 * 60_000
 // Longer than a missed message may still be asked, so one that was handled is never read as a new one.
 const HANDLED_KNOWN_MS = 2 * 24 * 60 * 60_000
+// How long the agent can change or delete what it posted; a row is an id and a time.
+const OWN_POSTS_KNOWN_MS = 90 * 24 * 60 * 60_000
 
 /** One per conversation: a thread in a channel, or a person's direct messages. */
 export const conversationId = (
@@ -137,6 +139,7 @@ export class SlackStore {
     store.run(`UPDATE replies SET posted = 2 WHERE posted = 0 AND ${theirs}`, botId)
     store.run(`UPDATE deliveries SET slack_ts = NULL WHERE slack_ts IS NOT NULL AND ${theirs}`, botId)
     store.run('UPDATE conversations SET channel = NULL, status_on = 0 WHERE bot_id = ?', botId)
+    store.run(`UPDATE slack_posts SET ts = '' WHERE key LIKE 'post:%' AND ${theirs}`, botId)
     store.run('UPDATE slack_inbox SET handled = 1, text = NULL WHERE bot_id = ? AND handled = 0', botId)
     store.run('UPDATE slack_presses SET handled = 1 WHERE bot_id = ? AND handled = 0', botId)
   }
@@ -337,12 +340,64 @@ export class SlackStore {
   /** Whose direct messages a channel is. */
   lastAsker(botId: string, channel: string): string | null {
     return (
-      this.store.get<{ author: string }>(
-        `SELECT d.author FROM deliveries d JOIN conversations c ON c.external_id = d.external_id
-         WHERE c.bot_id = ? AND c.channel = ? ORDER BY d.rowid DESC LIMIT 1`,
+      this.store.get<{ person: string }>(
+        `SELECT person FROM conversations WHERE bot_id = ? AND channel = ? AND person IS NOT NULL
+         ORDER BY active_at DESC LIMIT 1`,
         botId,
         channel
-      )?.author ?? null
+      )?.person ?? null
+    )
+  }
+
+  /** The direct messages a person has with a bot, once they wrote to it. */
+  directWith(botId: string, person: string): string | null {
+    return (
+      this.store.get<{ channel: string }>(
+        `SELECT channel FROM conversations WHERE bot_id = ? AND person = ? AND channel IS NOT NULL
+         ORDER BY active_at DESC LIMIT 1`,
+        botId,
+        person
+      )?.channel ?? null
+    )
+  }
+
+  /** The Slack channel of one of a bot's conversations. */
+  channelOf(botId: string, externalId: string): string | null {
+    return (
+      this.store.get<{ channel: string | null }>(
+        'SELECT channel FROM conversations WHERE bot_id = ? AND external_id = ?',
+        botId,
+        externalId
+      )?.channel ?? null
+    )
+  }
+
+  // --- What the agent posts by `orca slack post` ---
+
+  /** Its posts in one channel, as a conversation that takes no part in anything else: it has no channel, so no
+   *  one is heard in a thread for the bot having posted there. */
+  postsIn(botId: string, channel: string): string {
+    const id = `post:${botId}:${channel}`
+    this.store.run('INSERT INTO conversations (external_id, bot_id) VALUES (?, ?) ON CONFLICT DO NOTHING', id, botId)
+    return id
+  }
+
+  postedSince(botId: string, channel: string, since: number): number {
+    return this.store.get<{ count: number }>(
+      'SELECT count(*) AS count FROM slack_posts WHERE external_id = ? AND started_at > ?',
+      `post:${botId}:${channel}`,
+      since
+    )!.count
+  }
+
+  /** The messages Slack made of the agent's own post at `ts`, that one first; none when it is anything else. */
+  ownPost(botId: string, channel: string, ts: string): { key: string; ts: string }[] {
+    return this.store.all(
+      `SELECT s.key, s.ts FROM slack_posts p JOIN slack_posts s ON s.external_id = p.external_id
+         AND (s.key = p.key OR substr(s.key, 1, length(p.key) + 1) = p.key || ':') AND s.ts <> ''
+       WHERE p.external_id = ? AND p.ts = ? ORDER BY s.key`,
+      `post:${botId}:${channel}`,
+      ts
     )
   }
 
@@ -634,6 +689,10 @@ export class SlackStore {
       Math.min(oldest, now - HANDLED_KNOWN_MS)
     )
     this.store.run(
+      `DELETE FROM slack_posts WHERE key LIKE 'post:%' AND started_at < ?`,
+      now - OWN_POSTS_KNOWN_MS
+    )
+    this.store.run(
       'DELETE FROM slack_presses WHERE handled = 1 AND created_at < ?',
       now - 24 * 60 * 60_000
     )
@@ -654,7 +713,7 @@ export class SlackStore {
         oldest
       )
       store.run(
-        `DELETE FROM slack_posts WHERE started_at < ? AND key NOT IN (
+        `DELETE FROM slack_posts WHERE started_at < ? AND key NOT LIKE 'post:%' AND key NOT IN (
            SELECT 'status:' || external_id || ':' || status_no FROM conversations WHERE status_on = 1
            UNION ALL SELECT ${PROMPT_KEY} FROM prompts p)`,
         before

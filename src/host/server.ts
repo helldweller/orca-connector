@@ -4,12 +4,16 @@
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import { setTimeout as sleep } from 'node:timers/promises'
 import { z } from 'zod'
+import { ConnectorActionRequestSchema } from '../contract/action-messages.js'
 import { CONNECTOR_LIMITS } from '../contract/connector-limits.js'
 import { ConnectorAcksRequestSchema } from '../contract/delivery-messages.js'
 import { ConnectorReplyRequestSchema } from '../contract/event-messages.js'
 import { ConnectorBotSchema } from '../contract/hello-messages.js'
 import { ConnectorBotSlackAppRequestSchema } from '../contract/slack-bot-messages.js'
 import { SequenceSchema } from '../contract/wire-scalars.js'
+import { act, findMembers } from '../slack/actions.js'
+import { SlackError } from '../slack/api.js'
+import type { SlackBot } from '../slack/bot.js'
 import { TEST_TEAM_ID, testAppId, testBotUserId, type Bot, type Store } from '../store/store.js'
 import { readEvents } from './events.js'
 
@@ -17,7 +21,9 @@ import { readEvents } from './events.js'
 //   threads.owner   a chat deleted in Orca frees its conversation, and the next message starts a new one
 //   answers.long    answers up to 32 KB
 //   replies.outbox  answers come as reply events, tied to the messages they answer
-const FEATURES = ['threads.owner', 'answers.long', 'replies.outbox']
+//   actions         `orca slack`; what it can't do is refused in words
+//   places          `orca bot connectors` lists where the bot is and who may ask it
+const FEATURES = ['threads.owner', 'answers.long', 'replies.outbox', 'actions', 'places']
 
 const Hello = z.object({
   v: z.literal(1),
@@ -43,7 +49,7 @@ const Events = z.object({
   seq: SequenceSchema,
   events: z.array(z.unknown())
 })
-const Action = z.object({ v: z.literal(1), verb: z.string() })
+const Action = z.object({ v: z.literal(1), botId: z.string(), verb: z.string() })
 
 export type Log = (event: string, facts: Record<string, string | number | undefined>) => void
 
@@ -52,6 +58,8 @@ export type ConnectorServerOptions = {
   log: Log
   /** Where a browser reaches this server; Orca opens a page there to finish Connect Slack. */
   publicUrl: () => string
+  /** The bots that run in Slack. */
+  slackBot?: (botId: string) => SlackBot | undefined
   holdMs?: number
   tickMs?: number
   now?: () => number
@@ -72,6 +80,7 @@ const INVALID_TOKEN: Answer = {
 const INVALID = refusal(400, 'invalid_request')
 const TOO_LARGE = refusal(413, 'request_too_large')
 const HELLO_REQUIRED = refusal(409, 'hello_required')
+const UNKNOWN_BOT = refusal(404, 'unknown_bot')
 
 const CONNECTED_PAGE = `<!doctype html><meta charset="utf-8"><title>Connected</title>
 <p>This bot is connected to your connector server. You can close this page and go back to Orca.</p>`
@@ -81,7 +90,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   /** Answers held polls and stops taking requests, dropping any still unfinished after 3 seconds. */
   stop: () => Promise<void>
 } {
-  const { store, log, publicUrl, now = Date.now, tickMs = 250 } = options
+  const { store, log, publicUrl, slackBot, now = Date.now, tickMs = 250 } = options
   const holdMs = options.holdMs ?? CONNECTOR_LIMITS.initialPollHoldMs
   let stopping = false
   // Orca holds one poll at a time, so a computer's newer poll means it gave the older one up.
@@ -205,23 +214,39 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       : { status: 200, body: { status: 'posted', messageId: String(id) } }
   }
 
-  // Not announced in the hello, since a bot has nowhere to act yet: Orca turns `orca slack` down itself.
-  const actions = (body: unknown): Answer => {
-    const action = Action.safeParse(body)
-    if (!action.success) {
+  const actions = async (computer: number, body: unknown): Promise<Answer> => {
+    const asked = Action.safeParse(body)
+    if (!asked.success) {
       return INVALID
     }
-    return {
-      status: 200,
-      body:
-        action.data.verb === 'capabilities'
-          ? { ok: true, result: { sources: [] } }
-          : {
-              ok: false,
-              refusal: 'unsupported',
-              message: 'This connector server takes no Slack commands yet. Nothing was done.'
-            }
+    const { botId, verb } = asked.data
+    const bot = store.botOf(computer, botId)
+    if (!bot) {
+      return UNKNOWN_BOT
     }
+    const slack = bot.connected ? slackBot?.(botId) : undefined
+    const request = ConnectorActionRequestSchema.safeParse(body)
+    const refused = (refusal: string, message: string) => ({ ok: false as const, refusal, message })
+    const answer = !request.success
+      ? refused('unsupported', "This connector server can't do that in Slack. Nothing was done.")
+      : slack
+        ? await act(slack, request.data)
+        : verb === 'capabilities'
+          ? { ok: true as const, result: { sources: [] } }
+          : verb === 'places'
+            ? { ok: true as const, result: { workspaces: [] } }
+            : refused('not_connected', "This bot isn't connected to Slack on the connector server. Nothing was done.")
+    log('action', { computer, bot: botId, verb: request.data?.verb, refused: answer.ok ? undefined : answer.refusal })
+    return { status: 200, body: answer }
+  }
+
+  const members = async (bot: Bot, query: URLSearchParams): Promise<Answer> => {
+    const team = query.get('team')
+    const slack = slackBot?.(bot.id)
+    if (!slack || (team && team !== slackIdsOf(bot).teamId)) {
+      return { status: 200, body: { members: [], complete: true } }
+    }
+    return { status: 200, body: await findMembers(slack, query.get('q') ?? '') }
   }
 
   const slackState = (bot: Bot): object => ({
@@ -239,7 +264,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     route: string,
     query: URLSearchParams,
     body: unknown
-  ): Answer => {
+  ): Answer | Promise<Answer> => {
     const team = query.get('team')
     switch (route) {
       case 'GET slack':
@@ -269,7 +294,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
         }
       }
       case 'GET slack/members':
-        return { status: 200, body: { members: [], complete: true } }
+        return members(bot, query)
       default:
         return NO_SUCH_ROUTE
     }
@@ -286,7 +311,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     const [, botPart, rest = ''] = /^\/v1\/connector\/bots\/([^/]+)\/(.+)$/.exec(url.pathname) ?? []
     const bot = botPart === undefined ? undefined : store.botOf(computer, decoded(botPart))
     if (bot === null) {
-      return refusal(404, 'unknown_bot')
+      return UNKNOWN_BOT
     }
     // A picture may be larger than the body limit, and there is nowhere to show it.
     if (bot && request.method === 'PUT' && rest === 'avatar') {
@@ -315,7 +340,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       case 'POST /v1/connector/replies':
         return replies(computer, body)
       case 'POST /v1/connector/actions':
-        return actions(body)
+        return actions(computer, body)
       // Orca asks every five minutes.
       case 'GET /v1/connector/access-requests':
         return { status: 200, body: { requests: [] } }
@@ -334,11 +359,16 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     try {
       answer = await answerTo(request, response)
     } catch (error) {
-      // Only what an error is and where: its message may quote what someone wrote.
-      const { name, code, stack } = error as NodeJS.ErrnoException
-      const at = stack?.split('\n').find((line) => line.startsWith('    at '))?.trim()
-      log('error', { name, code, at })
-      answer = refusal(500, 'internal_error')
+      if (error instanceof SlackError) {
+        log('slack-error', error.facts)
+        answer = slackFailure(error)
+      } else {
+        // Only what an error is and where: its message may quote what someone wrote.
+        const { name, code, stack } = error as NodeJS.ErrnoException
+        const at = stack?.split('\n').find((line) => line.startsWith('    at '))?.trim()
+        log('error', { name, code, at })
+        answer = refusal(500, 'internal_error')
+      }
     }
     response.statusCode = answer.status
     if (stopping) {
@@ -364,6 +394,16 @@ export function createConnectorServer(options: ConnectorServerOptions): {
         setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS).unref()
       })
   }
+}
+
+/** Orca asks again after a 5xx; the rest it shows its owner. */
+function slackFailure({ code, needed, unsure, retryMs }: SlackError): Answer {
+  if (retryMs) {
+    return refusal(429, 'rate_limited')
+  }
+  return unsure
+    ? refusal(503, 'slack_unavailable')
+    : { status: 409, body: { error: 'slack_refused', message: `Slack refused it: ${code}${needed ? `, needs ${needed}` : ''}` } }
 }
 
 /** The bot's Slack app, or made-up ids for one that only the test commands talk to. */

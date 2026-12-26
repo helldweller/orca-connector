@@ -4,6 +4,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TestContext } from 'node:test'
 import { createConnectorServer } from '../src/host/server.js'
+import type { SlackBot } from '../src/slack/bot.js'
 import { Store, TEST_TEAM_ID } from '../src/store/store.js'
 import { FakeOrca } from './fake-orca.js'
 
@@ -12,7 +13,7 @@ export const MEMBER = 'U0MEMBER'
 export const STRANGER = 'U0STRANGER'
 
 /** A server on a free port with one computer, "desk", that hosts bot-1, and a clock tests can move. */
-export async function startServer(t: TestContext, options: { holdMs?: number } = {}) {
+export async function startServer(t: TestContext, options: { holdMs?: number; slackBot?: (botId: string) => SlackBot | undefined } = {}) {
   const dir = mkdtempSync(join(tmpdir(), 'orca-connector-'))
   const path = join(dir, 'test.db')
   const clock = { ahead: 0 }
@@ -25,6 +26,7 @@ export async function startServer(t: TestContext, options: { holdMs?: number } =
       now,
       log: (event, facts) => logs.push(JSON.stringify({ event, ...facts })),
       publicUrl: () => 'https://connector.example.net',
+      ...(options.slackBot ? { slackBot: options.slackBot } : {}),
       holdMs: options.holdMs ?? 150,
       tickMs: 10
     })

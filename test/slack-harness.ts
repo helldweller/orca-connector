@@ -27,7 +27,8 @@ export async function startSlack(
 ) {
   const slack = await new FakeSlack().start()
   t.after(() => slack.stop())
-  const server = await startServer(t)
+  let bot: SlackBot | undefined
+  const server = await startServer(t, { slackBot: () => bot })
   slack.now = server.now
   const app = { teamId: TEAM, teamName: 'Home', appId: APP, botUserId: BOT, onlyOwner: false, channels: [], ...options.app }
   new SlackStore(server.store).setApp('bot-1', app)
@@ -37,7 +38,6 @@ export async function startSlack(
     safeParse: () => ({ success: true, data: null })
   })
   assert.ok(connected.ok)
-  let bot: SlackBot
   const startBot = async () => {
     bot = new SlackBot({
       store: server.store,
@@ -59,7 +59,7 @@ export async function startSlack(
   await startBot()
   // A stop before this would leave the bot as new as it was.
   await until('noted', () => server.store.bot('bot-1')!.readTo !== null)
-  t.after(() => bot.stop())
+  t.after(() => bot!.stop())
   /** The bot's next work, as Orca gets it. */
   const next = async (): Promise<Delivery> => {
     for (let left = 40; left > 0; left--) {
@@ -75,7 +75,7 @@ export async function startSlack(
     server,
     orca,
     next,
-    stopBot: () => bot.stop(),
+    stopBot: () => bot!.stop(),
     startBot,
     /** Long enough for anything that was going to happen. */
     settle: () => sleep(120),

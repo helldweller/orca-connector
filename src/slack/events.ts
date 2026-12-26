@@ -41,6 +41,10 @@ export const hears = ({ channels }: SlackApp, channel: string): boolean =>
 export const plainText = (text: string): string =>
   text.replace(/&(lt|gt|amp);/g, (_, name: string) => ({ lt: '<', gt: '>' })[name] ?? '&')
 
+/** A message's files by name, which is all the bot gets of them. */
+export const filesOf = (files: { name?: string | null | undefined }[] | undefined): string[] =>
+  (files ?? []).slice(0, 10).map(({ name }) => `[file: ${(name ?? 'unnamed').replace(/[\r\n\]]+/g, ' ').slice(0, 200)}]`)
+
 // A message with no subtype is a person's own words; so are these. Every other one is Slack's notice of
 // something else: an edit, a deletion, a join, a bot's post.
 const SPOKEN = new Set(['file_share', 'thread_broadcast'])
@@ -112,10 +116,7 @@ export function readSlackEvent(
     // Someone who called on the bot is told; anyone else in its thread is just talking.
     return direct || mentioned ? { ...base, text: null } : null
   }
-  const files = (event.files ?? [])
-    .slice(0, 10)
-    .map(({ name }) => `[file: ${(name ?? 'unnamed').replace(/[\r\n\]]+/g, ' ').slice(0, 200)}]`)
-  const words = [plainText(event.text.replace(mention, ' ')).trim(), ...files].filter(Boolean).join('\n')
+  const words = [plainText(event.text.replace(mention, ' ')).trim(), ...filesOf(event.files)].filter(Boolean).join('\n')
   if (!words && !mentioned) {
     return null
   }

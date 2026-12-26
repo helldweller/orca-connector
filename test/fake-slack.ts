@@ -37,6 +37,8 @@ export class FakeSlack {
     ].map((user) => [user.id, user])
   )
   members = [...this.users.keys()]
+  /** The most people in one page of users.list. */
+  peoplePage = 1_000
   /** What conversations.info says of a channel beside the usual. */
   readonly channels = new Map<string, object>()
   /** Channels the bot was put out of. */
@@ -257,7 +259,16 @@ export class FakeSlack {
         return { ok: true, url: this.url.replace('http', 'ws') }
       case 'users.info':
         return this.users.has(user) ? { ok: true, user: this.users.get(user) } : no('user_not_found')
+      case 'users.list': {
+        const all = [...this.users.values()]
+        const end = Number(args.cursor || 0) + Math.min(Number(args.limit), this.peoplePage)
+        const page = all.slice(Number(args.cursor || 0), end)
+        return { ok: true, members: page, response_metadata: { next_cursor: end < all.length ? String(end) : '' } }
+      }
       case 'conversations.info': {
+        if (channel.startsWith('D')) {
+          return { ...no('missing_scope'), needed: 'im:read' }
+        }
         const info = { id: channel, is_member: !this.left.has(channel), is_private: true, ...this.channels.get(channel) }
         const needed = info.is_private ? 'groups:read' : 'channels:read'
         return this.scopes.includes(needed)
@@ -280,8 +291,9 @@ export class FakeSlack {
         const here = this.messages
           .filter((each) => each.channel === channel)
           .sort((one, other) => (one.ts < other.ts ? -1 : 1))
+        const isEdge = (each: Message) => args.inclusive === 'true' && (each.ts === oldest || each.ts === latest)
         const found = here.filter((each) =>
-          thread
+          isEdge(each) && (thread ? each.thread_ts === thread : !each.thread_ts) ? true : thread
             ? each.ts === thread || (each.thread_ts === thread && each.ts > oldest && each.ts < latest)
             : (!each.thread_ts || each.subtype === 'thread_broadcast') &&
               each.ts > oldest &&
@@ -346,7 +358,7 @@ export class FakeSlack {
         if (!message) {
           return no('message_not_found')
         }
-        Object.assign(message, { text: args.text, blocks: JSON.parse(args.blocks!) })
+        Object.assign(message, { text: args.markdown_text ?? args.text, blocks: args.blocks ? JSON.parse(args.blocks) : undefined })
         return { ok: true, channel, ts }
       }
       case 'chat.postEphemeral':

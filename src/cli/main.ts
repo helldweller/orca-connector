@@ -232,7 +232,12 @@ type ServeOptions = {
 function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void {
   const { host, port, publicUrl, keepMs, maxBytes } = options
   const url = publicUrl?.replace(/\/+$/, '') ?? `http://${host}:${port}`
-  const { server, stop } = createConnectorServer({ store, log, publicUrl: () => url })
+  const { server, stop } = createConnectorServer({
+    store,
+    log,
+    publicUrl: () => url,
+    slackBot: (botId) => bots.find(({ id }) => id === botId)
+  })
   const slack = new SlackStore(store)
   // Cleaning keeps to the limit; past this, writes fail, and Slack and Orca send again what wasn't kept.
   store.setHardLimit(maxBytes * 1.25)
