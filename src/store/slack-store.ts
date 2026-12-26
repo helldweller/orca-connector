@@ -26,7 +26,7 @@ export type WaitingReply = {
   text: string | null
   detail: string | null
 }
-/** A button the owner pressed. `value` names the option, or the turn to stop. */
+/** A button the owner pressed. `value`: what the button carries for its option, or the turn to stop. */
 export type Press = {
   channel: string
   messageTs: string

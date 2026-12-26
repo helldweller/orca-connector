@@ -1026,6 +1026,13 @@ export class Store extends Database {
       prompt.promptId,
       Number(!!prompt.outlivesTurn)
     )
+    // Orca restarted and gave its options other ids: it is asked here now, so no card of before waits for it.
+    this.run(
+      `UPDATE prompts SET closed = 'gone' WHERE external_id = ? AND prompt_id = ? AND pane_key = ? AND closed = 'lost'`,
+      externalId,
+      prompt.promptId,
+      paneKey
+    )
     this.run(
       `INSERT INTO prompts (external_id, prompt_id, pane_key, turn_id, body, open)
        VALUES (?, ?, ?, ?, ?, 1)`,
