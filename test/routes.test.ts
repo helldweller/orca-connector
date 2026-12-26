@@ -164,7 +164,7 @@ test('the calls Orca makes on the side get answers it can live with', async (t) 
   assert.deepEqual(await act('capabilities'), { ok: true, value: { ok: true, result: { sources: [] } } })
   const post = await act('post')
   assert.ok(post.ok)
-  assert.equal(post.value.refusal, 'unsupported')
+  assert.equal(post.value.refusal, 'not_connected')
 
   // No JSON at all, which Orca reads as "this server has no such feature".
   for (const path of ['/v1/shares/mine', '/v1/connector/linear/state', '/v1/connector/links']) {

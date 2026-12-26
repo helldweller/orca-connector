@@ -394,9 +394,11 @@ export class Store extends Database {
         { now, slackTs: slack?.ts }
       )
       this.run(
-        'UPDATE conversations SET last_ts = coalesce(?, last_ts), active_at = ? WHERE external_id = ?',
+        `UPDATE conversations SET last_ts = coalesce(?, last_ts), active_at = ?, person = iif(channel LIKE 'D%', ?, NULL)
+         WHERE external_id = ?`,
         slack?.ts ?? null,
         now,
+        userId,
         externalId
       )
       return { conversation: externalId, deliveryId }
@@ -604,6 +606,12 @@ export class Store extends Database {
         computerId
       )!.hello_rev
     })
+  }
+
+  /** Has every computer say hello again. Only the answer to that tells it what this server takes, and after a
+   *  quick restart it would go on under the answer of the version before. */
+  askHellos(): void {
+    this.run('UPDATE computers SET hello_rev = hello_rev + 1')
   }
 
   /** A computer that polls is there; one gone quiet shows no bot of its as working. */
@@ -1143,10 +1151,12 @@ export class Store extends Database {
 
   // --- For the command line ---
 
-  /** A bot's conversations, or one of them, with everything known about each. */
+  /** A bot's conversations, or one of them, with everything known about each. Those that only hold its own
+   *  posts (SlackStore.postsIn) are none. */
   show(botId: string, conversation?: string) {
     return this.all<Conversation>(
-      'SELECT * FROM conversations WHERE bot_id = ? AND external_id = coalesce(nullif(?, \'\'), external_id)',
+      `SELECT * FROM conversations WHERE bot_id = ? AND external_id = coalesce(nullif(?, ''), external_id)
+         AND external_id NOT LIKE 'post:%'`,
       botId,
       conversation ?? ''
     ).map(({ external_id: id, turn_id: runningTurn }) => ({
@@ -1178,7 +1188,7 @@ function startOf(bot: Bot) {
 }
 
 /** Whom besides its owner a bot takes requests from. */
-const othersOf = (bot: Bot): string[] => (bot.slack?.onlyOwner ? [] : bot.members)
+export const othersOf = (bot: Bot): string[] => (bot.slack?.onlyOwner ? [] : bot.members)
 
 export const mayAsk = (bot: Bot, userId: string): boolean =>
   canAskBot({ ownerUserId: bot.owner, members: othersOf(bot) }, userId)

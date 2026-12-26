@@ -232,7 +232,12 @@ type ServeOptions = {
 function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void {
   const { host, port, publicUrl, keepMs, maxBytes } = options
   const url = publicUrl?.replace(/\/+$/, '') ?? `http://${host}:${port}`
-  const { server, stop } = createConnectorServer({ store, log, publicUrl: () => url })
+  const { server, stop } = createConnectorServer({
+    store,
+    log,
+    publicUrl: () => url,
+    slackBot: (botId) => bots.find(({ id }) => id === botId)
+  })
   const slack = new SlackStore(store)
   // Cleaning keeps to the limit; past this, writes fail, and Slack and Orca send again what wasn't kept.
   store.setHardLimit(maxBytes * 1.25)
@@ -262,6 +267,7 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   server.listen(port, host, () => {
     log('listening', { host, port: (server.address() as AddressInfo).port })
     // Only now: a second server on this port must not take the bots' messages.
+    store.askHellos()
     upkeep()
     timer = setInterval(upkeep, 60_000)
     bots.forEach((bot) => bot.start())

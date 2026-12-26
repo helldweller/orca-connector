@@ -98,8 +98,8 @@ Keep the published port on loopback. Run an HTTPS proxy, for example
 | --- | --- |
 | `connections:write` (app token) | Open the Socket Mode connection for events and buttons |
 | `app_mentions:read` | Receive channel mentions |
-| `chat:write`, `reactions:write` | Post replies, status and private notes, and add reactions |
-| `users:read` | Check workspace membership and reject guests, bots and external users |
+| `chat:write`, `reactions:write` | Post, change and delete the bot's messages, and add reactions |
+| `users:read` | Find people, check workspace membership and reject guests, bots and external users |
 | `groups:history`, `channels:history`, `im:history` | Read private channel, public channel and DM history, respectively |
 | `groups:read`, `channels:read` | Check private and public channel membership and whether the channel is shared externally |
 | `im:read` (optional) | Recover missed first-time DMs |
@@ -164,6 +164,8 @@ The project name in `.env` applies in new terminals. Define the CLI wrapper agai
 Without Docker, stop `serve` and CLI writes, note `git rev-parse HEAD`, and back up the database,
 any WAL and SHM files, and `orca-connector.db.slack.json`. Then `git pull --ff-only` and rebuild.
 To roll back, check out the saved revision, restore into an empty data directory and rebuild.
+An earlier version run on the current database instead forgets what `orca slack post` sent after
+`--keep-days`, so `edit` and `delete` refuse those posts.
 
 ## Keep it away from the agents
 
@@ -222,6 +224,30 @@ run `token revoke`, issue a replacement and update Orca.
 - Logs hold IDs and outcomes. Messages and replies are kept for 7 days (`--keep-days`) and old
   data is pruned to stay within the database budget (`--max-db-mb`, default 500).
 
+## What the agent can do in Slack
+
+In a bot's chat, `orca bot connectors` lists the bot's workspace, its channels and who may ask it.
+`orca slack` works in the same places where people may ask the bot, and nowhere else.
+
+| Command | Notes |
+| --- | --- |
+| `find`, `check` | Channels the bot is in and full members of the workspace, by name, ID or link |
+| `read` | A channel, a thread or one message, with `--before` for older ones. Files show by name only |
+| `post` | Up to 11,000 characters, 40 posts per channel in ten minutes. `@here` and other group mentions don't ping. Replies under a post need a mention to reach the bot |
+| `edit`, `delete` | Only messages sent with `orca slack post` in the last 90 days, never approval cards, status or answers |
+| `react` | A common emoji or its `:shortcode:` |
+
+- Someone who may ask the bot can have it read every channel it works in, including private channels
+  they aren't in. Direct messages can be read only from that person's own chat with the bot there, and
+  the owner's also from the owner's other chats.
+- The bot can write directly only to people who may ask it and who wrote to it first. Starting that
+  conversation from here would take `im:write`.
+- Files, search by words, cards, reply buttons, scheduled posts, pins, canvases and lists are not
+  supported. Orca turns most of them down itself and calls this server "Orca Cloud" when it does.
+- **Who can ask** in Orca finds full members only, since the server refuses everyone else. In a large
+  workspace the first search may be incomplete. Search again to read further. The list has no effect until
+  `orca-connector slack limit "$bot_id" --allow-listed`, which needs no tokens and no restart.
+
 ## Develop
 
 ```sh
@@ -232,8 +258,8 @@ scripts/update-contract.sh v1.4.323
 ```
 
 Orca's schemas in `src/contract/` and client fixture in `test/orca-client.generated.mjs` are generated
-from the release tag. The server implements the Slack delivery loop. Files, `orca slack` commands,
-automations and other connectors are unsupported. For Slack approvals, the fork supplies the optional
+from the release tag. The server implements the Slack delivery loop and the `orca slack` commands above.
+Automations and other connectors are unsupported. For Slack approvals, the fork supplies the optional
 `command`, `cwd` and `options[].intent` fields of the approval prompt.
 
 MIT. Copied Orca code is covered by [Orca's MIT license](src/contract/LICENSE).

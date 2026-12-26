@@ -55,6 +55,10 @@ test('end to end through the command line, across a killed server', { timeout: 6
   const files = [db, `${db}-wal`, `${db}-shm`]
   files.forEach((file) => chmodSync(file, 0o644))
   orca.origin = await serve()
+  // The new process may take other things, which only a hello tells.
+  const old = await orca.poll()
+  assert.deepEqual([old.ok, !old.ok && old.error], [false, 'hello_required'])
+  await orca.hello()
   await orca.accept(start)
   assert.deepEqual(files.map((file) => statSync(file).mode & 0o777), [0o600, 0o600, 0o600])
   await orca.answer(start, 'General Kenobi.')

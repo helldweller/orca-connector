@@ -186,6 +186,18 @@ export class Database {
         // the version before this one opens no file with a higher number. It never reads this.
         this.db.exec('ALTER TABLE bots ADD COLUMN slack_read_to TEXT')
       }
+      if (!this.get(`SELECT 1 FROM pragma_table_info('conversations') WHERE name = 'person'`)) {
+        // Whose direct messages it is in, known for longer than what they asked. No migration, as above.
+        this.db.exec('ALTER TABLE conversations ADD COLUMN person TEXT')
+      }
+      if (!this.get(`SELECT 1 FROM pragma_table_info('slack_posts') WHERE name = 'part_of'`)) {
+        // What an agent asked to post and where, hashed; and of a message Slack split off a post, that post's key.
+        this.db.exec('ALTER TABLE slack_posts ADD COLUMN request TEXT; ALTER TABLE slack_posts ADD COLUMN part_of TEXT')
+      }
+      // Also whose direct messages a version without that column took in meanwhile.
+      this.db.exec(`UPDATE conversations SET person = (SELECT author FROM deliveries d
+        WHERE d.external_id = conversations.external_id ORDER BY d.rowid DESC LIMIT 1)
+        WHERE channel LIKE 'D%' AND person IS NULL`)
       if (version < MIGRATIONS.length) {
         this.db.exec(`${TAKE_BACK} PRAGMA user_version = ${MIGRATIONS.length}`)
       }
