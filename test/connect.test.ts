@@ -205,6 +205,25 @@ test('taken away in Orca, the bot stops at once, its tokens are gone, and it can
   await until('connected again', () => slack.sockets.size === 1)
 })
 
+test('two windows at once: when the first loses the answer of Slack, the second makes no other app', async (t) => {
+  const { slack, window } = await start(t)
+  await window.grant()
+  slack.failNext('apps.manifest.create', { after: true, hang: true })
+  const gate = Promise.withResolvers<void>()
+  slack.meanwhile('apps.manifest.create', () => gate.promise)
+  const first = window.setUp()
+  await until('asked', () => slack.callsTo('apps.manifest.create').length === 1)
+  const second = window.setUp()
+  await window.state()
+  gate.resolve()
+  const errors = (await Promise.all([first, second])).map((answer) => !answer.ok && answer.error)
+  assert.deepEqual([errors, slack.made.length], [['slack_unavailable', 'slack_unavailable'], 1])
+  assert.equal((await window.state()).state, 'uncertain')
+  // Asked again after that, it is.
+  await window.link()
+  assert.equal(slack.made.length, 2)
+})
+
 test('a removal before the install forgets the app and its link', async (t) => {
   const { slack, window, land, kept } = await start(t)
   await window.grant()
@@ -657,6 +676,28 @@ test('of two people first on a new computer one becomes its owner; other compute
   assert.ok((await tryAs(rig, window, 'U0OWNER')).link)
 })
 
+test('what a start puts right leaves bots added by hand as they are', async (t) => {
+  const { slack, server, window, orca, kept } = await start(t)
+  const file = new TokenFile(`${server.path}.slack.json`)
+  const app = { teamId: TEAM, teamName: 'Home', appId: 'A0HAND', botUserId: BOT, onlyOwner: true, channels: [CHANNEL] }
+  new SlackStore(server.store).setApp('bot-1', app)
+  await windowOf(orca, 'bot-1').link()
+  file.set('bot-1', TOKENS)
+  await window.grant()
+  await window.link()
+  const nothing = async () => {}
+  const connect = new SlackConnect({ store: server.store, tokenFile: file, log: () => {}, publicUrl: () => '', startBot: nothing, stopBot: nothing })
+  const before = [server.store.bot('bot-1'), kept()]
+  connect.settle()
+  assert.deepEqual([server.store.bot('bot-1'), kept()], before)
+  assert.equal((await window.state()).state, 'created')
+  // Its tokens lost, as when the damaged file was deleted: `slack add` finds its limits again.
+  file.set('bot-1', undefined)
+  connect.settle()
+  assert.deepEqual(server.store.bot('bot-1')!.slack, app)
+  assert.equal(slack.made.length, 1)
+})
+
 test('the manifest is the file, with a name that fits, whatever the bot is called', async (t) => {
   const file = readManifest()
   const manifest = JSON.parse(file.of('Reviewer', 'https://x.example/slack/oauth/callback'))
@@ -698,8 +739,25 @@ test('the manifest is the file, with a name that fits, whatever the bot is calle
 })
 
 const MAIN = fileURLToPath(new URL('../src/cli/main.js', import.meta.url))
+// Kills the server right before or after it replaces the token file: `install` with a bot's new tokens,
+// `remove` without them.
+const FAULT = `data:text/javascript,${encodeURIComponent(`
+  import fs from 'node:fs'
+  import { syncBuiltinESMExports } from 'node:module'
+  const [step, when] = process.env.TEST_FAULT.split(' ')
+  const rename = fs.renameSync
+  fs.renameSync = (from, to) => {
+    const has = (file) => fs.existsSync(file) && fs.readFileSync(file, 'utf8').includes('"bot": "xoxb')
+    const hit = step === 'install' ? has(from) : has(to) && !has(from)
+    if (hit && when === 'before') process.kill(process.pid, 'SIGKILL')
+    rename(from, to)
+    if (hit) process.kill(process.pid, 'SIGKILL')
+  }
+  syncBuiltinESMExports()
+`)}`
 
-test('with `serve` killed after every step, and nothing but Orca to connect with', { timeout: 60_000 }, async (t) => {
+/** `serve` as a process of its own, with new-bot in Orca and nowhere else. */
+async function serving(t: TestContext, ...flags: string[]) {
   const slack = await new FakeSlack().start()
   const dir = mkdtempSync(join(tmpdir(), 'orca-connector-connect-'))
   const db = join(dir, 'connector.db')
@@ -720,19 +778,84 @@ test('with `serve` killed after every step, and nothing but Orca to connect with
     return out.trim()
   }
   const orca = new FakeOrca('', await cli('token', 'issue', 'desk'), [{ id: 'new-bot', members: [] }])
-  const window = windowOf(orca, 'new-bot')
-  const restart = async () => {
-    if (server) {
+  const restart = async (fault = '') => {
+    if (server && server.exitCode === null && server.signalCode === null) {
       server.kill('SIGKILL')
       await once(server, 'exit')
     }
-    server = spawn(process.execPath, [MAIN, 'serve', '--port', '0', '--db', db], { env, stdio: ['ignore', 'pipe', 'inherit'] })
+    const main = [...(fault ? ['--import', FAULT] : []), MAIN]
+    server = spawn(process.execPath, [...main, 'serve', '--port', '0', '--db', db, ...flags], {
+      env: { ...env, TEST_FAULT: fault },
+      stdio: ['ignore', 'pipe', 'inherit']
+    })
     const lines = createInterface({ input: server.stdout! })
     lines.on('line', (line) => (log += `${line}\n`))
     const [listening] = await once(lines, 'line')
     orca.origin = `http://127.0.0.1:${JSON.parse(listening).port}`
     await orca.hello()
   }
+  return {
+    slack,
+    db,
+    cli,
+    orca,
+    restart,
+    window: windowOf(orca, 'new-bot'),
+    log: () => log,
+    kept: () => JSON.parse(readFileSync(`${db}.slack.json`, 'utf8')),
+    land: (address: string) => fetch(orca.origin + new URL(address).pathname + new URL(address).search),
+    killed: async () => {
+      if (server!.signalCode === null) {
+        await once(server!, 'exit')
+      }
+      assert.equal(server!.signalCode, 'SIGKILL')
+      await until('disconnected', () => slack.sockets.size === 0)
+    },
+    /** The owner asks and the bot answers. */
+    talk: async () => {
+      const asked = await slack.say('U0OWNER', `<@${BOT}> go`)
+      const [delivery] = await orca.deliveries()
+      assert.equal(delivery?.prompt, 'go')
+      await orca.accept(delivery)
+      await orca.answer(delivery, 'the answer')
+      await until('answered', () => slack.posts(asked.ts).includes('the answer'))
+    }
+  }
+}
+
+for (const when of ['before', 'after']) {
+  test(`killed ${when} the tokens of an installed bot are kept, it goes on with the same app`, { timeout: 30_000 }, async (t) => {
+    const { slack, window, land, restart, killed, talk, kept } = await serving(t, '--public-url', 'http://localhost:8787')
+    await restart(`install ${when}`)
+    await window.grant()
+    await assert.rejects(land(slack.approve((await window.link()).authorizeUrl)))
+    await killed()
+    await restart()
+    // Its token is lost if it wasn't kept: then the owner approves once more, with no new configuration token.
+    assert.equal((await window.state()).state, when === 'before' ? 'created' : 'installed')
+    if (when === 'before') {
+      assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
+    }
+    assert.deepEqual([slack.made.length, (await window.state()).appId, kept()], [1, APP, { 'new-bot': TOKENS }])
+    await until('connected', () => slack.sockets.size === 1)
+    await talk()
+  })
+
+  test(`killed ${when} the tokens of a removed bot are erased, it is removed all the same`, { timeout: 30_000 }, async (t) => {
+    const { slack, window, land, restart, killed, kept, log } = await serving(t, '--public-url', 'http://localhost:8787')
+    await restart(`remove ${when}`)
+    await window.grant()
+    assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
+    await until('connected', () => log().includes('"slack-connected"'))
+    assert.ok(!(await window.remove()).ok)
+    await killed()
+    await restart()
+    assert.deepEqual([await window.state(), kept()], [{ state: 'not_created' }, {}])
+  })
+}
+
+test('with `serve` killed after every step, and nothing but Orca to connect with', { timeout: 60_000 }, async (t) => {
+  const { slack, db, cli, orca, window, restart, land, log, talk } = await serving(t)
   const setUp = async () => {
     const answer = await window.setUp()
     return answer.ok ? answer.value : answer.error
@@ -761,7 +884,6 @@ test('with `serve` killed after every step, and nothing but Orca to connect with
 
   // While the code is exchanged: the link is used up, and the app still there.
   await restart()
-  const land = (address: string) => fetch(orca.origin + new URL(address).pathname + new URL(address).search)
   const back = slack.approve(authorizeUrl)
   slack.meanwhile('oauth.v2.access', () => (restarted = restart()))
   await assert.rejects(land(back))
@@ -776,17 +898,12 @@ test('with `serve` killed after every step, and nothing but Orca to connect with
   const landed = await land(slack.approve((await window.link()).authorizeUrl))
   assert.deepEqual([landed.status, slack.made.length], [200, 1])
   // Its word for it, not only the socket: the next start is told from this one by it.
-  await until('connected', () => log.includes('"slack-connected"') && slack.sockets.size === 1)
+  await until('connected', () => log().includes('"slack-connected"') && slack.sockets.size === 1)
 
   await restart()
-  await until('connected again', () => slack.sockets.size === 1 && log.split('"slack-connected"').length > 2)
+  await until('connected again', () => slack.sockets.size === 1 && log().split('"slack-connected"').length > 2)
   assert.equal((await window.state()).state, 'installed')
-  const asked = await slack.say('U0OWNER', `<@${BOT}> go`)
-  const [delivery] = await orca.deliveries()
-  assert.equal(delivery?.prompt, 'go')
-  await orca.accept(delivery)
-  await orca.answer(delivery, 'the answer')
-  await until('answered', () => slack.posts(asked.ts).includes('the answer'))
+  await talk()
   // Narrowed from the command line, at once.
   assert.deepEqual(JSON.parse(await cli('slack', 'limit', 'new-bot', '--only-owner', '--channel', 'dm')), { onlyOwner: true, channels: ['dm'] })
 
@@ -794,7 +911,7 @@ test('with `serve` killed after every step, and nothing but Orca to connect with
   await until('disconnected', () => slack.sockets.size === 0)
   await restart()
   assert.deepEqual([await window.state(), JSON.parse(readFileSync(`${db}.slack.json`, 'utf8'))], [{ state: 'not_created' }, {}])
-  assert.doesNotMatch(log, SECRETS)
+  assert.doesNotMatch(log(), SECRETS)
   for (const file of [db, `${db}-wal`]) {
     assert.doesNotMatch(readFileSync(file, 'latin1'), SECRETS)
   }

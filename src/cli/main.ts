@@ -197,10 +197,9 @@ async function run(): Promise<void> {
       }
       case 'slack remove': {
         const botId = need(args[0], 'a bot id')
-        store.tx(() => {
-          slack.removeApp(botId)
-          tokenFile.set(botId, undefined)
-        })
+        // In this order, so that the server's next start finishes it if this dies in between.
+        slack.removeApp(botId)
+        store.tx(() => tokenFile.set(botId, undefined))
         break
       }
       case 'send': {
@@ -264,24 +263,25 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
       bot.start()
     }
   }
+  const connect = new SlackConnect({
+    store,
+    tokenFile,
+    log,
+    publicUrl: url,
+    startBot,
+    stopBot: async (botId) => {
+      const bot = bots.get(botId)
+      bots.delete(botId)
+      await bot?.stop()
+    },
+    ...(SLACK_API ? { apiUrl: SLACK_API } : {})
+  })
   const { server, stop } = createConnectorServer({
     store,
     log,
     publicUrl: url,
     slackBot: (botId) => bots.get(botId),
-    connect: new SlackConnect({
-      store,
-      tokenFile,
-      log,
-      publicUrl: url,
-      startBot,
-      stopBot: async (botId) => {
-        const bot = bots.get(botId)
-        bots.delete(botId)
-        await bot?.stop()
-      },
-      ...(SLACK_API ? { apiUrl: SLACK_API } : {})
-    })
+    connect
   })
   const slack = new SlackStore(store)
   // Cleaning keeps to the limit; past this, writes fail, and Slack and Orca send again what wasn't kept.
@@ -300,8 +300,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
       log('error', { name, code })
     }
   }
-  // Read before anything starts: a damaged file stops the server here.
-  const kept = Object.entries(tokenFile.read())
+  // A damaged file stops the server here.
+  tokenFile.read()
   let timer: NodeJS.Timeout | undefined
   server.on('error', (error: NodeJS.ErrnoException) => {
     console.error(`cannot listen on ${host}:${port}: ${error.code}`)
@@ -314,7 +314,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     store.askHellos()
     upkeep()
     timer = setInterval(upkeep, 60_000)
-    kept.forEach(([botId, tokens]) => startBot(botId, tokens))
+    connect.settle()
+    Object.entries(tokenFile.read()).forEach(([botId, tokens]) => startBot(botId, tokens))
   })
   const end = (): void => {
     ending = true

@@ -71,6 +71,8 @@ export class SlackConnect {
   /** The last step under way for a bot; the next one waits for it. */
   private readonly turns = new Map<string, Promise<unknown>>()
   private readonly making = new Set<string>()
+  /** Requests for an app under way, by computer, bot and workspace. */
+  private readonly asked = new Map<string, Promise<Answer | undefined>>()
   private wrong = { since: 0, count: 0 }
 
   constructor(private readonly options: SlackConnectOptions) {
@@ -82,6 +84,30 @@ export class SlackConnect {
   /** The bots of a computer's last hello. Every computer says one after this server starts. */
   listed(computer: number, bots: readonly ListedBot[]): void {
     this.lists.set(computer, bots)
+  }
+
+  /**
+   * Puts right what a server that died between the database and the token file left behind. Whoever changes
+   * both here writes the database first. For the start of the server: no step may be under way.
+   */
+  settle(): void {
+    const { store, tokenFile, log } = this.options
+    store.tx(() => {
+      for (const botId of Object.keys(tokenFile.read())) {
+        if (!store.bot(botId)?.slack) {
+          // It was being removed.
+          tokenFile.set(botId, undefined)
+          log('settled', { bot: botId, step: 'removed' })
+        }
+      }
+      for (const botId of Object.keys(tokenFile.pending())) {
+        if (store.bot(botId)?.slack) {
+          // It was being installed, and its token is lost. The app is still here, for its owner to approve again.
+          this.slack.removeApp(botId, true)
+          log('settled', { bot: botId, step: 'not_installed' })
+        }
+      }
+    })
   }
 
   /** Answers what belongs to connecting a bot from here; undefined leaves the call to the server's own routes.
@@ -108,7 +134,7 @@ export class SlackConnect {
         return this.state(computer, botId, query.get('team'))
       case 'POST slack/apps': {
         const asked = ConnectorBotSlackAppRequestSchema.safeParse(body)
-        return asked.success ? this.inTurn(botId, () => this.setUp(computer, botId, asked.data.teamId)) : INVALID
+        return asked.success ? this.setUpOnce(computer, botId, asked.data.teamId) : INVALID
       }
       case 'DELETE slack':
         return this.inTurn(botId, () => this.remove(computer, botId, query.get('team')))
@@ -131,7 +157,10 @@ export class SlackConnect {
         throw new SlackError(method, 'unreadable', true)
       }
       const { token, team_id: teamId, user_id: userId } = rotated.data
-      this.grants.set(`${computer}:${teamId}`, { token, userId, until: this.now() + GRANT_MS })
+      const key = `${computer}:${teamId}`
+      const grant = { token, userId, until: this.now() + GRANT_MS }
+      this.grants.set(key, grant)
+      setTimeout(() => this.grants.get(key) === grant && this.grants.delete(key), GRANT_MS).unref()
       log('slack-grant', { computer, team: teamId })
       return { status: 200, body: { teamId } }
     } catch (error) {
@@ -165,6 +194,19 @@ export class SlackConnect {
         ? { state: 'created', teamId, appId: app.id, ...(otherUser ? { oauthFailure: 'other_user' } : {}) }
         : { state: 'uncertain', teamId }
     )
+  }
+
+  /** One that comes while another is under way gets the same answer. It was sent before the owner could learn
+   *  that Slack may have made an app already, so it must not make the next one. */
+  private setUpOnce(computer: number, botId: string, teamId: string): Promise<Answer | undefined> {
+    const key = JSON.stringify([computer, botId, teamId])
+    const before = this.asked.get(key)
+    if (before) {
+      return before
+    }
+    const mine = this.inTurn(botId, () => this.setUp(computer, botId, teamId)).finally(() => this.asked.delete(key))
+    this.asked.set(key, mine)
+    return mine
   }
 
   private async setUp(computer: number, botId: string, teamId: string): Promise<Answer | undefined> {
@@ -396,12 +438,17 @@ export class SlackConnect {
       const may = store.mayConnect(botId, teamId, userId)
       if (may) {
         this.slack.install(computer, botId, userId, { ...app, onlyOwner: false, channels: [] })
-        tokenFile.set(botId, tokens)
       }
       return may
     })
     if (!theirs) {
       return failed('not_owner', `${name} or its computer belongs to another Slack account. Ask whoever runs the connector server to allow yours.`)
+    }
+    try {
+      store.tx(() => tokenFile.set(botId, tokens))
+    } catch (error) {
+      this.slack.removeApp(botId, true)
+      throw error
     }
     this.options.startBot(botId, tokens)
     log('connected', { computer, bot: botId, app: app.appId, team: teamId })
@@ -413,11 +460,12 @@ export class SlackConnect {
     const bot = store.botOf(computer, botId)
     const teamId = bot?.slack?.teamId ?? tokenFile.pending()[botId]?.teamId ?? TEST_TEAM_ID
     if (bot && (!team || team === teamId)) {
-      store.tx(() => {
-        this.slack.removeApp(botId, true)
-        tokenFile.set(botId, undefined)
-      })
-      await this.options.stopBot(botId)
+      this.slack.removeApp(botId, true)
+      try {
+        this.keep(botId, undefined)
+      } finally {
+        await this.options.stopBot(botId)
+      }
       log('disconnected', { computer, bot: botId })
     }
     return NO_CONTENT

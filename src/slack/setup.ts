@@ -192,7 +192,7 @@ export class TokenFile {
   set(botId: string, kept: Kept | undefined): void {
     const all = { ...this.all(), [botId]: kept }
     const next = `${this.path}.new`
-    writeFileSync(next, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600 })
+    writeFileSync(next, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600, flush: true })
     chmodSync(next, 0o600)
     renameSync(next, this.path)
   }
