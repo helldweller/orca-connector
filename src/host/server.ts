@@ -30,6 +30,9 @@ const FEATURES = ['threads.owner', 'answers.long', 'replies.outbox', 'actions', 
 const Hello = z.object({
   v: z.literal(1),
   orcaVersion: z.string().max(64),
+  hostName: z.string().catch(''),
+  platform: z.string().catch(''),
+  runtime: z.string().catch(''),
   bots: z.array(z.unknown()).max(CONNECTOR_LIMITS.maxHelloBots).optional()
 })
 // Bounds on one request's work, all above what Orca v1.4.321 sends: 100 acks, and as many events as fit
@@ -102,16 +105,37 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   let stopping = false
   // Orca holds one poll at a time, so a computer's newer poll means it gave the older one up.
   const held = new Map<number, AbortController>()
+  // Hellos refused since another computer uses the token, by computer and host: what was said, and of which bots.
+  const inUse = new Map<string, { by: string | null; bots: Set<string>; answer: Answer }>()
 
   const hello = (computer: number, body: unknown): Answer => {
     const said = Hello.safeParse(body)
     if (!said.success) {
       return INVALID
     }
-    const { bots, orcaVersion } = said.data
+    const { bots, orcaVersion, hostName, platform, runtime } = said.data
+    const host = JSON.stringify([hostName, platform, runtime].map((part) => part.slice(0, 64)))
     // An unreadable bot counts as not listed, so no one can wake it.
     const read = bots?.flatMap((bot) => HelloBot.safeParse(bot).data ?? [])
-    const helloRev = store.hello(computer, read, now())
+    // One that leaves its bots out takes none away.
+    const other = read && store.otherHost(computer, read, now(), host)
+    const key = `${computer} ${host}`
+    if (other) {
+      const answer = tokenInUse(other)
+      // Orca tries again every 30 seconds.
+      if (inUse.get(key)?.by !== other.host) {
+        log('token-in-use', { computer, name: other.computer, usedBy: nameOf(other.host), refused: nameOf(host) })
+      }
+      inUse.set(key, { by: other.host, bots: new Set(read.map(({ id }) => id)), answer })
+      return answer
+    }
+    // Not refused any more, under whatever name.
+    for (const [refused, { bots: theirs }] of inUse) {
+      if (read?.some(({ id }) => theirs.has(id))) {
+        inUse.delete(refused)
+      }
+    }
+    const helloRev = store.hello(computer, read, now(), host)
     if (read) {
       connect?.listed(computer, read)
     }
@@ -353,6 +377,13 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       return NO_CONTENT
     }
     const asked = `${request.method} ${botId === undefined ? url.pathname : rest}`
+    // Orca has words of its own for a bot this server doesn't know, and they don't help here.
+    if (asked === 'POST slack/apps' && !bot?.agent) {
+      const refused = [...inUse].find(([key, { bots }]) => key.startsWith(`${computer} `) && bots.has(botId!))
+      if (refused) {
+        return refused[1].answer
+      }
+    }
     const connecting = await connect?.answer(computer, botId, asked, url.searchParams, body)
     if (connecting) {
       return connecting
@@ -445,6 +476,22 @@ export function createConnectorServer(options: ConnectorServerOptions): {
         setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS).unref()
       })
   }
+}
+
+/** Undefined for one that hasn't said its name to this version yet. */
+const nameOf = (host: string | null): string | undefined => (host ? (JSON.parse(host) as string[])[0] : undefined)
+
+/** Orca shows these words in Settings and in Connect Slack, and drops them past 500 characters. A 401 would
+ *  get Orca's own words instead. */
+function tokenInUse({ computer, host, sameName }: { computer: string; host: string | null; sameName: boolean }): Answer {
+  const name = nameOf(host)?.slice(0, 40)
+  const message =
+    `Another computer${name ? `, “${name}”,` : ''} already uses this token, so this one is not connected. ` +
+    'Each computer needs its own token: ask whoever runs the connector server for one. ' +
+    (sameName ? 'If this is the same computer, wait 3 minutes. ' : '') +
+    'If this computer replaces the other one, they can run “token revoke” and “token issue” for ' +
+    `“${computer.slice(0, 40)}”: the new token works here, and the other computer is disconnected.`
+  return { status: 409, body: { error: 'token_in_use', message } }
 }
 
 /** Orca asks again after a 5xx; the rest it shows its owner. */

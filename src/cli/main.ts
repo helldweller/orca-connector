@@ -14,8 +14,8 @@ import { Refused, Store, type SlackApp } from '../store/store.js'
 const USAGE = `orca-connector: an unofficial connector server for Orca
 
   serve [--host 127.0.0.1] [--port 8787] [--public-url <url>] [--keep-days 7] [--max-db-mb 500]
-  token issue <computer>                 make a computer's token; it is shown once
-  token revoke <computer>
+  token issue <computer>                 make a computer's token; it is shown once, and is for one computer only
+  token revoke <computer>                its bots stay on record; issue again to put another computer in its place
   slack name <bot id> <name>            set the bot user's name for the next Slack app Orca makes
   slack limit <bot id> [limits]          change who may ask and where, at once; prints the result
     --only-owner                         only the bot's owner may ask

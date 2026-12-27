@@ -1331,3 +1331,25 @@ test('with `serve` killed after every step, and nothing but Orca to connect with
     assert.doesNotMatch(readFileSync(file, 'latin1'), SECRETS)
   }
 })
+
+test('Connect Slack on a second computer with the same token says why it cannot', async (t) => {
+  const { slack, server, orca, window, land } = await start(t)
+  await window.grant()
+  assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
+  const second = new FakeOrca(server.origin, server.token, [{ id: 'their-bot', members: [] }])
+  second.hostName = 'laptop'
+  const theirs = windowOf(second, 'their-bot')
+  const hello = await second.sayHello()
+  await theirs.grant()
+  const answer = await theirs.setUp()
+  assert.ok(!hello.ok && !answer.ok)
+  assert.equal(answer.error, 'token_in_use')
+  assert.equal(answer.message, hello.message)
+  assert.equal(slack.made.length, 1)
+  // With a token of its own it goes on.
+  const own = new FakeOrca(server.origin, server.store.issueToken('laptop'), second.bots)
+  await own.hello()
+  await windowOf(own, 'their-bot').grant('xoxe-1-secret-member')
+  assert.ok((await windowOf(own, 'their-bot').setUp()).ok)
+  await orca.hello()
+})

@@ -20,6 +20,8 @@ type Method = 'GET' | 'POST' | 'PUT' | 'DELETE'
 export class FakeOrca {
   helloRev = 0
   features: string[] = []
+  hostName = 'example'
+  orcaVersion = '1.4.323'
   private seq = 0
   private turn = 1_800_000_000_000
 
@@ -40,17 +42,18 @@ export class FakeOrca {
     >
   }
 
-  async hello(): Promise<void> {
-    const said = await this.call(
+  /** A hello as the server answers it, taken or not. */
+  sayHello() {
+    return this.call(
       'PUT',
       '/v1/connector/hello',
       {
         v: 1,
         contract: 1,
-        orcaVersion: '1.4.323',
+        orcaVersion: this.orcaVersion,
         platform: 'linux',
         runtime: 'desktop',
-        hostName: 'example',
+        hostName: this.hostName,
         agents: [],
         projects: [],
         promptKinds: ['approval', 'question'],
@@ -68,6 +71,10 @@ export class FakeOrca {
       },
       ConnectorHelloResponse
     )
+  }
+
+  async hello(): Promise<void> {
+    const said = await this.sayHello()
     assert.ok(said.ok, 'hello')
     this.helloRev = said.value.helloRev
     this.features = said.value.features
