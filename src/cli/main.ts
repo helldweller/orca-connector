@@ -325,7 +325,7 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   }
   // A damaged file stops the server here.
   tokenFile.read()
-  const metrics = metricsPort === undefined ? undefined : createMetricsServer(store, tokenFile, bots)
+  const metrics = metricsPort === undefined ? undefined : createMetricsServer(store, bots)
   let timer: NodeJS.Timeout | undefined
   const start = (): void => {
     if (ending) {

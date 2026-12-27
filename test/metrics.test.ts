@@ -7,10 +7,13 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import * as z from 'zod'
 import { TokenFile } from '../src/slack/setup.js'
 import { SlackStore } from '../src/store/slack-store.js'
 import { Store } from '../src/store/store.js'
+import { FakeOrca } from './fake-orca.js'
 import { APP, BOT, FakeSlack, TEAM } from './fake-slack.js'
+import { ConnectorBotSlackViaOrcaResponse } from './orca-client.generated.mjs'
 import { TOKENS, until } from './slack-harness.js'
 
 const MAIN = fileURLToPath(new URL('../src/cli/main.js', import.meta.url))
@@ -74,6 +77,42 @@ test('the metrics port serves only metrics and works when enabled through the en
   assert.deepEqual(await exited, [0, null])
 })
 
+test('only an approved Slack app has a metrics series, even with a test workspace bot present', async (t) => {
+  const slack = await new FakeSlack().start()
+  t.after(() => slack.stop())
+  const db = database(t)
+  const store = new Store(db)
+  const token = store.issueToken('desk')
+  store.addBot('test-bot', 'desk', 'U0OWNER', true)
+  store.close()
+  const { origin, metrics, logs } = await serve(t, db, slack.url, '0')
+  assert.ok(origin && metrics)
+  const orca = new FakeOrca(origin, token, [
+    { id: 'new-bot', members: [] },
+    { id: 'test-bot', members: [] }
+  ])
+  await orca.hello()
+  const grant = await orca.call(
+    'POST', '/v1/connector/slack/grants', { v: 1, refreshToken: 'xoxe-1-secret-refresh' },
+    z.object({ teamId: z.string() })
+  )
+  assert.ok(grant.ok)
+  const made = await orca.call(
+    'POST', '/v1/connector/bots/new-bot/slack/apps', { v: 1, teamId: TEAM, viaOrca: true, adminRequest: 'offer' },
+    ConnectorBotSlackViaOrcaResponse
+  )
+  assert.ok(made.ok)
+  assert.equal(slack.made.length, 1)
+  assert.deepEqual(await samples(metrics), [])
+
+  const { pathname, search } = new URL(slack.approve(made.value.authorizeUrl))
+  const approved = await fetch(origin + pathname + search)
+  assert.equal(approved.status, 200)
+  await approved.text()
+  await until('approved bot connected', () => logs.some(({ event }) => event === 'slack-connected'))
+  assert.deepEqual(await samples(metrics), ['orca_connector_slack_connected{bot="new-bot"} 1'])
+})
+
 test('Slack metrics follow the socket and include app records without tokens', async (t) => {
   const slack = await new FakeSlack().start()
   t.after(() => slack.stop())
@@ -82,14 +121,15 @@ test('Slack metrics follow the socket and include app records without tokens', a
   const token = store.issueToken('desk')
   const slackStore = new SlackStore(store)
   const oddId = 'odd"\\\nbot'
-  for (const id of ['bot-1', oddId, 'pending', 'no-app']) {
+  for (const id of ['bot-1', oddId, 'no-app']) {
     store.addBot(id, 'desk', 'U0OWNER')
   }
   slackStore.setApp('bot-1', app)
   slackStore.setApp(oddId, { ...app, appId: 'A0OTHER' })
   const tokenFile = new TokenFile(db + '.slack.json')
   tokenFile.set('bot-1', TOKENS)
-  tokenFile.set('pending', {
+  // The installed app for this bot has no tokens, and a different app awaits approval.
+  tokenFile.set(oddId, {
     pending: {
       computer: store.authenticate(token)!,
       teamId: TEAM,
@@ -107,12 +147,8 @@ test('Slack metrics follow the socket and include app records without tokens', a
   assert.ok(metrics)
   const headers = { authorization: 'Bearer ' + token }
   assert.equal((await fetch(origin + '/metrics', { headers })).status, 404)
-  const withoutTokens = [
-    'orca_connector_slack_connected{bot="odd\\"\\\\\\nbot"} 0',
-    'orca_connector_slack_connected{bot="pending"} 0'
-  ]
   const expect = async (value?: 0 | 1) => {
-    const expected = [...withoutTokens]
+    const expected = ['orca_connector_slack_connected{bot="odd\\"\\\\\\nbot"} 0']
     if (value !== undefined) {
       expected.unshift('orca_connector_slack_connected{bot="bot-1"} ' + value)
     }

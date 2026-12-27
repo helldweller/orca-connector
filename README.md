@@ -263,7 +263,7 @@ reports `missing_scope`, add the scope named in `needed` and reinstall the Slack
 
 Metrics are off by default and can be enabled with `serve --metrics-port 9464` or
 `ORCA_CONNECTOR_METRICS_PORT=9464`, which serves unauthenticated `/metrics` on a separate port at the same bind address.
-Each bot with a Slack app reports 1 while its socket is alive and 0 otherwise.
+Each bot with an installed Slack app reports 1 while its socket is alive and 0 otherwise.
 To allow scraping on Kubernetes, follow the [deployment guide](deploy/README.md#scrape-metrics-on-kubernetes).
 
 ```yaml
@@ -273,7 +273,8 @@ groups:
       - alert: OrcaConnectorSlackConnectionUnavailable
         expr: >-
           orca_connector_slack_connected == 0
-          or absent(orca_connector_slack_connected{job="orca-connector"})
+          or up{job="orca-connector"} == 0
+          or absent(up{job="orca-connector"})
         for: 5m
 ```
 
