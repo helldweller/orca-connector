@@ -217,9 +217,9 @@ export class SlackConnect {
           log('settled', { bot: botId, step: 'removed' })
         }
       }
-      for (const botId of Object.keys(tokenFile.pending())) {
-        if (store.bot(botId)?.slack) {
-          // It was being installed, and its token is lost. The app is still here, for its owner to approve again.
+      for (const [botId, pending] of Object.entries(tokenFile.pending())) {
+        if (pending.app && !pending.link && pending.app.id === store.bot(botId)?.slack?.appId) {
+          // This install was interrupted after the database write. The owner can approve it again.
           this.slack.removeApp(botId, true)
           log('settled', { bot: botId, step: 'not_installed' })
         }

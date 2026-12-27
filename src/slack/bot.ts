@@ -168,6 +168,7 @@ export class SlackBot {
   /** Posts an agent waits for: Orca asks again for one that takes longer than it waits. */
   readonly posting = new Map<string, { request: string; result: Promise<ConnectorActionResult> }>()
   private running: Promise<unknown> = Promise.resolve()
+  private socketAppId: string | undefined
 
   constructor(private readonly options: SlackBotOptions) {
     this.slack = new SlackStore(options.store)
@@ -193,6 +194,10 @@ export class SlackBot {
     return this.options.botId
   }
 
+  hasSlackConnection(appId: string): boolean {
+    return this.socketAppId === appId
+  }
+
   /** Who may ask the bot, as far as the lists go: of `others` only full members of the workspace may. */
   askers(): { owner: string; others: string[]; onlyOwner: boolean } {
     const bot = this.options.store.bot(this.id)
@@ -201,10 +206,10 @@ export class SlackBot {
 
   start(): void {
     const { app } = this
-    if (!app) {
+    const { botId, tokens, log, backoffMs, silentForMs } = this.options
+    if (!app || !tokens.bot || !tokens.app) {
       return
     }
-    const { botId, tokens, log, backoffMs, silentForMs } = this.options
     const open = this.api(tokens.app)
     let openedAt: number | undefined
     this.running = Promise.all([
@@ -218,6 +223,9 @@ export class SlackBot {
         keep: (payload) => this.keep(payload),
         connected: () => {
           this.round = new Round(true, openedAt)
+        },
+        connectionChanged: (alive) => {
+          this.socketAppId = alive ? app.appId : undefined
         },
         log: (event, facts) => log(event, { bot: botId, ...facts }),
         signal: this.stopping.signal,

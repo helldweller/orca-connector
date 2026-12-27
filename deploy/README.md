@@ -1,3 +1,26 @@
+# Scrape metrics on Kubernetes
+
+The Deployment enables `/metrics` on the pod's `metrics` port (TCP 9464). To scrape it, add the
+following entry to the connector NetworkPolicy's `spec.ingress`. Replace the namespace and pod
+label with those of your Prometheus pods.
+
+```yaml
+- from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: monitoring
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: prometheus
+  ports:
+    - protocol: TCP
+      port: 9464
+```
+
+Configure Prometheus to scrape the connector pod on the `metrics` port at `/metrics`, for example
+with a PodMonitor. If Prometheus has an egress NetworkPolicy, allow it to reach the connector pod on
+TCP 9464 as well.
+
 # Back up, restore and roll back on Kubernetes
 
 The volume is copied while the server is stopped. The archive holds Slack tokens and messages. Keep
