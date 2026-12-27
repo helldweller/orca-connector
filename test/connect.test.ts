@@ -13,6 +13,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { crc32, deflateSync } from 'node:zlib'
 import * as z from 'zod'
+import { GitHubStore, GitHubTokens } from '../src/github/store.js'
 import { SlackBot } from '../src/slack/bot.js'
 import { SlackConnect } from '../src/slack/connect.js'
 import { readManifest, shortName } from '../src/slack/manifest.js'
@@ -128,6 +129,48 @@ async function installed(t: TestContext) {
     icons: () => slack.calls.filter(({ method }) => method === SET_ICON)
   }
 }
+
+test('revoking and reissuing a token from the CLI invalidates the running server’s Slack grant and install link', async (t) => {
+  const { land, orca, server, slack, window } = await start(t)
+  await window.grant()
+  const approval = slack.approve((await window.link()).authorizeUrl)
+  const cli = fileURLToPath(new URL('../src/cli/main.js', import.meta.url))
+  const run = async (command: string) => (await exec(process.execPath, [cli, 'token', command, 'desk', '--db', server.path])).stdout.trim()
+  await run('revoke')
+  const token = await run('issue')
+  assert.equal((await land(approval)).status, 400)
+  assert.equal(slack.callsTo('oauth.v2.access').length, 0)
+  const another = new FakeOrca(server.origin, token, orca.bots)
+  await another.hello()
+  const replacement = windowOf(another, 'new-bot')
+  assert.deepEqual(await replacement.state(), { state: 'not_created' })
+  const result = await replacement.setUp()
+  assert.ok(!result.ok)
+  assert.equal(result.error, 'grant_expired')
+  assert.equal(slack.callsTo('apps.manifest.create').length, 1)
+  assert.deepEqual(await replacement.grant(), { teamId: TEAM })
+  assert.ok((await replacement.link()).authorizeUrl)
+})
+
+test('suspending and restoring a GitHub owner does not restore Slack setup authorization', async (t) => {
+  const { land, orca, server, slack, window } = await start(t)
+  const owner = { id: 123, login: 'example-user' }
+  const accounts = new GitHubStore(server.store)
+  const tokens = new GitHubTokens(`${server.path}.github.json`)
+  accounts.assign('desk', owner)
+  accounts.signIn(owner, 'gho_example', tokens, server.now())
+  await window.grant()
+  const approval = slack.approve((await window.link()).authorizeUrl)
+  accounts.suspend(owner, server.now())
+  assert.equal((await land(approval)).status, 400)
+  accounts.signIn(owner, 'gho_example_new', tokens, server.now())
+  await orca.hello()
+  assert.equal((await land(approval)).status, 400)
+  const answer = await window.setUp()
+  assert.ok(!answer.ok)
+  assert.equal(answer.error, 'grant_expired')
+  assert.equal(slack.callsTo('oauth.v2.access').length, 0)
+})
 
 function picture(version: string, { width = 512, height = 512, shade = 0, level = 6 } = {}) {
   const chunk = (type: string, data = Buffer.alloc(0)) => {
