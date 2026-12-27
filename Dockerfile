@@ -1,4 +1,5 @@
-FROM node:24-bookworm-slim AS build
+# The build output is JavaScript only, so it runs on the builder's own platform, without emulation.
+FROM --platform=$BUILDPLATFORM node:24-bookworm-slim AS build
 WORKDIR /app
 COPY package.json package-lock.json ./
 RUN npm ci
