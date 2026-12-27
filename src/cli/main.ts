@@ -2,7 +2,7 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
-import { githubSettings, GitHubRefusal, lookupGitHubUser, type GitHubSettings } from '../github/client.js'
+import { githubSettings, GitHubRefusal, lookupGitHubOrg, lookupGitHubUser, type GitHubSettings } from '../github/client.js'
 import { ComputersPage } from '../github/page.js'
 import { GitHubStore } from '../github/store.js'
 import { createMetricsServer } from '../host/metrics.js'
@@ -22,6 +22,7 @@ const USAGE = `orca-connector: an unofficial connector server for Orca
   token issue <computer>                 make a computer's token; it is shown once, and is for one computer only
   token revoke <computer>                its bots stay on record; issue again to put another computer in its place
   token assign <computer> <GitHub login>  give a CLI computer to a GitHub account
+  org accept <organization>             let in the GitHub organization that has this name now
   slack name <bot id> <name>            set the bot user's name for the next Slack app Orca makes
   slack limit <bot id> [limits]          change who may ask and where, at once; prints the result
     --only-owner                         only the bot's owner may ask
@@ -174,8 +175,12 @@ async function run(): Promise<void> {
     const owner = accounts.ownerOf(computer)
     if (owner) console.error(logLine(event, owner))
   }
+  const unresolved = (error: unknown): never => {
+    if (error instanceof GitHubRefusal) throw new Refused('GitHub could not resolve that exact name. Check it and try again.')
+    throw error
+  }
   try {
-    switch (['token', 'bot', 'slack'].includes(command) ? `${command} ${args.shift()}` : command) {
+    switch (['token', 'org', 'bot', 'slack'].includes(command) ? `${command} ${args.shift()}` : command) {
       case 'token issue': {
         const computer = need(args[0], 'a computer name')
         console.log(store.issueToken(computer))
@@ -191,12 +196,15 @@ async function run(): Promise<void> {
       case 'token assign': {
         if (args.length !== 2) throw new Refused('Use token assign <computer> <GitHub login>.')
         const [name, login] = args as [string, string]
-        const user = await lookupGitHubUser(login).catch((error: unknown) => {
-          if (error instanceof GitHubRefusal) throw new Refused('GitHub could not resolve that exact login. Check the login and try again.')
-          throw error
-        })
+        const user = await lookupGitHubUser(login).catch(unresolved)
         const computer = accounts.assign(name, user)
         log('github-computer-assigned', { computer, githubId: user.id, login: user.login })
+        break
+      }
+      case 'org accept': {
+        const org = await lookupGitHubOrg(need(args[0], 'an organization')).catch(unresolved)
+        accounts.acceptOrg(org)
+        log('github-organization-accepted', { organization: org.login, id: org.id })
         break
       }
       case 'bot add':

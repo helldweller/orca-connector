@@ -144,7 +144,7 @@ GitHub sign-in is optional. With no GitHub settings, `/computers` and `/github/o
    under **Settings → Applications → Authorized OAuth Apps**. The app requests `read:org`.
    [GitHub's OAuth app approval instructions](https://docs.github.com/en/organizations/managing-oauth-access-to-your-organizations-data/approving-oauth-apps-for-your-organization)
 
-Members of any allowed organization can visit `/computers` and manage up to ten computers each,
+Owners and members of any allowed organization can visit `/computers` and manage up to ten computers each,
 including revoked entries. Each computer has its own token. On issue or replacement the page
 shows it once, along with what to enter in **Settings → Bots → Your own connector server** in Orca.
 Replacing or revoking a token disconnects the computer using it. The page shows the last reported
@@ -161,19 +161,42 @@ after signing in. The existing token works in the meantime, and the first sign-i
 periodic membership checks. Only administrators can assign CLI computers. In CLI commands,
 web-created computers are named `github:<numeric GitHub id>:<computer name>`.
 
-The server checks membership at sign-in and about daily thereafter. If no allowed organization
-still has the person as an active member, their existing browser sessions end and their computer
-tokens are suspended. Orca stops receiving deliveries for those bots. Signing in again as an
-active member restores the suspended tokens.
-Network errors, GitHub server failures, rate limits and organization app access restrictions
-are logged and leave working computer tokens in place. A `401` from GitHub's identity endpoint
-means the person's GitHub authorization can no longer be used to verify membership. The server
-refreshes expiring access tokens before the check. If GitHub rejects the refresh token or returns
-`401` from the identity check, computer tokens are suspended until the person reauthorizes the
-app and signs in as an active member. If GitHub's response to a refresh was lost and the old
-refresh token subsequently fails, existing computer tokens keep working and the person can
-sign in again to renew the authorization. GitHub access and refresh tokens are kept in
-`<db>.github.json` next to `<db>.slack.json`, with mode `0600`. Keep both files and backups private.
+**People who leave.** The server checks membership at sign-in and about daily thereafter. If no
+allowed organization still has the person as an active owner or member, their browser sessions end and
+their computer tokens are suspended. Orca stops receiving deliveries for those bots. Signing in again
+as an active member restores the suspended tokens. With several allowed organizations, the one that
+let the person in decides once it gives a clear answer, unless another one confirms them.
+
+**When GitHub gives no clear answer**, such as after a network error, a GitHub failure, a rate limit
+or an organization's app access restriction, the server logs it and asks again every hour. This
+suspends nobody for up to seven days. A person whose membership stays unconfirmed for longer is
+suspended, and signing in as an active member brings their computers back. The log says
+`github-suspension-ahead` a day before, with the time. The limit is there because someone who left can
+cause such failures themselves, for example by using up their GitHub rate limit.
+
+**When GitHub no longer accepts a person's authorization** (`401`, or a rejected refresh token), the
+server asks again after an hour and suspends their tokens if it gets the same answer. If GitHub turns
+away several people in one check, something happened to the OAuth app or to GitHub: the log says
+`github-app-unauthorized`, and those people have the seven days above to sign in again. The same goes
+for a person whose refreshed authorization was lost on its way from GitHub.
+
+**When the organization changes.** The server remembers the numeric ID of each organization when its
+first member signs in, since a name can pass to someone else after a rename or a deletion. If the name
+belongs to a different organization later, nobody can sign in through it and nobody is suspended
+because of it, for as long as it stays so. The log says `"reason":"organization"` with both IDs. If you
+renamed yours, put its new name in the settings and restart the server. To accept the organization
+that has the name now, run `orca-connector org accept <organization>`. It looks up the public ID on
+GitHub and prints it; compare it with `https://api.github.com/orgs/<organization>`. People who aren't
+in that organization are then suspended at their next check. The command also works before the first
+sign-in. A name that no organization has any more counts as no clear answer.
+
+GitHub access and refresh tokens are kept in `<db>.github.json` next to `<db>.slack.json`, with mode
+`0600`. Keep both files and backups private.
+
+A few sign-ins from one address can wait for GitHub at once. The server takes the address from the end
+of `X-Forwarded-For`, so have the proxy in front of it set that header; without it everyone shares one
+address. Refused callbacks of unknown people are one line a minute in the log,
+`github-callbacks-refused`, with their number and reasons.
 
 The previous server version can open the same database. On rollback, active tokens keep
 working and suspended tokens stay rejected. A rollback or disabling sign-in stops membership

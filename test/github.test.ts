@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { githubSettings, lookupGitHubUser, type GitHubSettings } from '../src/github/client.js'
 import { ComputersPage } from '../src/github/page.js'
-import { GitHubStore, MAX_COMPUTERS, MEMBERSHIP_INTERVAL } from '../src/github/store.js'
+import { GitHubStore, MAX_COMPUTERS, MEMBERSHIP_INTERVAL, RETRY_INTERVAL } from '../src/github/store.js'
 import { createConnectorServer } from '../src/host/server.js'
 import { Store } from '../src/store/store.js'
 import { FakeGitHub, GITHUB_ID, GITHUB_ORG, GITHUB_ORIGIN, GITHUB_SECRET } from './fake-github.js'
@@ -42,6 +42,7 @@ function confirm(html: string): string {
 
 class Browser {
   readonly cookies = new Map<string, string>()
+  private policy = ''
   constructor(private readonly origin: string, private readonly publicOrigin: string) {}
 
   async visit(path: string | URL = '/computers', init: RequestInit = {}) {
@@ -56,10 +57,16 @@ class Browser {
       if (value) this.cookies.set(key, value)
       else this.cookies.delete(key)
     }
+    this.policy = response.headers.get('referrer-policy') ?? ''
     return { status: response.status, html: await response.text(), headers: response.headers }
   }
 
-  post(fields: Record<string, string | number>, origin = this.publicOrigin) {
+  /** What a browser says of a form on the last page, by that page's policy (Fetch, "append a request Origin header"). */
+  get formOrigin(): string {
+    return this.policy === 'no-referrer' ? 'null' : this.publicOrigin
+  }
+
+  post(fields: Record<string, string | number>, origin = this.formOrigin) {
     return this.visit('/computers', {
       method: 'POST',
       headers: { origin },
@@ -117,8 +124,16 @@ async function setup(t: TestContext, settings: GitHubSettings = SETUP, before?: 
       headers: { authorization: `Bearer ${token}` },
       body: JSON.stringify(body)
     })
+  const hourly = async (hours: number) => {
+    for (let hour = 0; hour < hours; hour++) {
+      time += RETRY_INTERVAL
+      await computersPage.upkeep()
+    }
+  }
+  const logged = (event: string) =>
+    logs.map((line) => JSON.parse(line) as Record<string, unknown>).filter((line) => line.event === event)
   return {
-    accounts, browser, computersPage, github, logs, newComputer, orca, path, signIn, store, tokenPath, now,
+    accounts, browser, computersPage, github, hourly, logged, logs, newComputer, orca, path, signIn, store, tokenPath, now,
     advance: (ms: number) => { time += ms }
   }
 }
@@ -164,7 +179,8 @@ test('GitHub distinguishes wrong organization, pending invitation, and app appro
     [app.github.add(11, 'invited', 'pending'), /membership is pending/],
     [app.github.add(12, 'unapproved', 'approval'), /has not approved this GitHub OAuth app/],
     [app.github.add(13, 'hidden', 'hidden'), /has not approved this GitHub OAuth app/],
-    [app.github.add(14, 'needs-sso', 'sso'), /requires organization single sign-on/]
+    [app.github.add(14, 'needs-sso', 'sso'), /requires organization single sign-on/],
+    [app.github.add(16, 'accountant', 'billing'), /another role there, such as billing manager/]
   ] as const
   for (const [person, message] of cases) {
     const page = await app.signIn(app.browser(), person)
@@ -214,11 +230,14 @@ test('browser forms require CSRF and same Origin, with distinct browser and Orca
   const pre = csrf((await browser.visit()).html)
   assert.equal((await browser.post({ action: 'sign-in', csrf: 'a'.repeat(43) })).status, 403)
   assert.equal((await browser.post({ action: 'sign-in', csrf: pre }, 'https://other.example.com')).status, 403)
+  // From a sandboxed or no-referrer page of anyone's.
+  assert.equal((await browser.post({ action: 'sign-in', csrf: pre }, 'null')).status, 403)
+  assert.equal(browser.formOrigin, GITHUB_ORIGIN)
   const signedIn = await app.signIn(browser, person)
   assert.equal(signedIn.headers.get('location'), '/computers')
   assert.match(signedIn.headers.getSetCookie().join('\n'), /__Host-orca_session=.*HttpOnly; SameSite=Lax; Secure/)
   assert.match(signedIn.headers.get('content-security-policy')!, /default-src 'none'.*frame-ancestors 'none'/)
-  assert.equal(signedIn.headers.get('referrer-policy'), 'no-referrer')
+  assert.equal(signedIn.headers.get('referrer-policy'), 'strict-origin')
   assert.equal(signedIn.headers.get('cache-control'), 'no-store')
   assert.equal(signedIn.headers.get('x-frame-options'), 'DENY')
   const cookie = browser.cookies.get('__Host-orca_session')!
@@ -337,16 +356,8 @@ test('administrator assignments resolve the exact account before its first sign-
   const unmanaged = app.store.issueToken('existing')
   const who = await lookupGitHubUser('Original', app.github.fetch)
   assert.equal(who.id, first.id)
-  const fakeApi = `data:text/javascript,${encodeURIComponent(`
-    const realFetch = globalThis.fetch
-    globalThis.fetch = (input, options) => {
-      const url = new URL(input)
-      if (url.origin !== 'https://api.github.com' || !url.pathname.startsWith('/users/')) throw new Error('unexpected URL')
-      return realFetch(${JSON.stringify(app.github.origin)} + url.pathname, options)
-    }
-  `)}`
   const { stdout } = await exec(process.execPath, [
-    '--import', fakeApi, MAIN, 'token', 'assign', 'existing', 'Original', '--db', app.path
+    '--import', app.github.asModule('/users/'), MAIN, 'token', 'assign', 'existing', 'Original', '--db', app.path
   ])
   assert.match(stdout, /"githubId":10,"login":"original"/)
   assert.throws(() => app.accounts.assign('existing', who), /already has a GitHub owner/)
@@ -376,6 +387,9 @@ test('daily checks leave credentials alone on outages, then suspend held polls a
     app.advance(MEMBERSHIP_INTERVAL)
     await app.computersPage.upkeep()
     assert.equal(app.store.authenticate(token), computer.id)
+    user.orgs.set(GITHUB_ORG, 'active')
+    app.advance(RETRY_INTERVAL)
+    await app.computersPage.upkeep()
   }
   assert.match(app.logs.join('\n'), /github-membership-check-failed/)
   user.orgs.set(GITHUB_ORG, 'absent')
@@ -399,7 +413,7 @@ test('daily checks leave credentials alone on outages, then suspend held polls a
   assert.match(app.logs.join('\n'), /github-token-restored/)
 })
 
-test('a 401 from GitHub identity suspends and an admin can permanently revoke a suspended token', async (t) => {
+test('a second 401 from GitHub identity suspends and an admin can permanently revoke a suspended token', async (t) => {
   const app = await setup(t)
   const user = app.github.add(10, 'member')
   const browser = app.browser()
@@ -407,6 +421,12 @@ test('a 401 from GitHub identity suspends and an admin can permanently revoke a 
   const token = issued((await app.newComputer(browser)).html)
   user.revoked = true
   app.advance(MEMBERSHIP_INTERVAL)
+  await app.computersPage.upkeep()
+  assert.equal((await app.orca(token)).status, 200)
+  app.advance(RETRY_INTERVAL - 1)
+  await app.computersPage.upkeep()
+  assert.equal((await app.orca(token)).status, 200)
+  app.advance(1)
   await app.computersPage.upkeep()
   assert.equal((await app.orca(token)).status, 401)
   assert.match(app.logs.join('\n'), /github-token-suspended.*"reason":"unauthorized"/)
@@ -434,10 +454,13 @@ test('daily checks refresh rotating GitHub credentials before testing membership
   user.revoked = true
   app.advance(MEMBERSHIP_INTERVAL)
   await app.computersPage.upkeep()
+  assert.ok(app.store.authenticate(token))
+  app.advance(RETRY_INTERVAL)
+  await app.computersPage.upkeep()
   assert.equal(app.store.authenticate(token), null)
 })
 
-test('a lost refresh response followed by a rejected old refresh token preserves computer access', async (t) => {
+test('a lost refresh response followed by a rejected old refresh token suspends only after seven days', async (t) => {
   const app = await setup(t)
   const user = app.github.add(10, 'member')
   app.github.expiring(user)
@@ -452,6 +475,136 @@ test('a lost refresh response followed by a rejected old refresh token preserves
   await app.computersPage.upkeep()
   assert.ok(app.store.authenticate(token))
   assert.match(app.logs.join('\n'), /github-token-refresh-uncertain/)
+  await app.hourly(5 * 24 - 1)
+  assert.ok(app.store.authenticate(token))
+  await app.hourly(1)
+  assert.equal(app.store.authenticate(token), null)
+})
+
+test('without a clear answer an hourly retry goes on for seven days, then suspends after a warning', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  const browser = app.browser()
+  await app.signIn(browser, user)
+  const token = issued((await app.newComputer(browser)).html)
+  // Someone who left can bring this about: GitHub counts all their requests towards one limit.
+  user.orgs.set(GITHUB_ORG, 'rate_limit')
+  await app.hourly(6 * 24 - 1)
+  assert.equal(app.logged('github-membership-check-failed').length, 5 * 24)
+  assert.equal(app.logged('github-suspension-ahead').length, 0)
+  await app.hourly(1)
+  const [warning, ...more] = app.logged('github-suspension-ahead')
+  assert.equal(Date.parse(warning!.suspendAt as string) - Date.parse(warning!.confirmedAt as string), 7 * 24 * RETRY_INTERVAL)
+  await app.hourly(23)
+  assert.ok(app.store.authenticate(token))
+  await app.hourly(1)
+  assert.equal(app.store.authenticate(token), null)
+  assert.equal(more.length, 0)
+  assert.equal(app.logged('github-token-suspended')[0]?.reason, 'unconfirmed')
+  user.orgs.set(GITHUB_ORG, 'active')
+  assert.equal((await app.signIn(browser, user)).status, 303)
+  assert.ok(app.store.authenticate(token))
+  // One confirmation starts the seven days anew.
+  user.orgs.set(GITHUB_ORG, 'error')
+  await app.hourly(6 * 24)
+  user.orgs.set(GITHUB_ORG, 'active')
+  await app.hourly(1)
+  user.orgs.set(GITHUB_ORG, 'error')
+  await app.hourly(6 * 24)
+  assert.ok(app.store.authenticate(token))
+})
+
+test('a server that was off for longer than the limit warns a day before it suspends', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  const browser = app.browser()
+  await app.signIn(browser, user)
+  const token = issued((await app.newComputer(browser)).html)
+  user.orgs.set(GITHUB_ORG, 'network')
+  app.advance(30 * MEMBERSHIP_INTERVAL)
+  await app.computersPage.upkeep()
+  assert.equal(app.logged('github-suspension-ahead').length, 1)
+  await app.hourly(23)
+  assert.ok(app.store.authenticate(token))
+  await app.hourly(1)
+  assert.equal(app.store.authenticate(token), null)
+})
+
+test('the organization that let a person in decides, also when another one gives no clear answer', async (t) => {
+  const app = await setup(t, { ...SETUP, orgs: [GITHUB_ORG, 'example-other'] })
+  const people = [app.github.add(10, 'left'), app.github.add(11, 'unclear', 'active', 'example-other')] as const
+  people[0].orgs.set('example-other', 'approval')
+  const tokens: string[] = []
+  for (const person of people) {
+    const browser = app.browser()
+    await app.signIn(browser, person)
+    tokens.push(issued((await app.newComputer(browser)).html))
+  }
+  people[0].orgs.set(GITHUB_ORG, 'absent')
+  people[1].orgs.set('example-other', 'approval')
+  app.advance(MEMBERSHIP_INTERVAL)
+  await app.computersPage.upkeep()
+  assert.equal(app.store.authenticate(tokens[0]!), null)
+  assert.ok(app.store.authenticate(tokens[1]!))
+})
+
+test('another organization under the same name suspends nobody and lets nobody in until it is accepted', async (t) => {
+  const app = await setup(t)
+  const [member, stranger] = [app.github.add(10, 'member'), app.github.add(11, 'stranger', 'absent')]
+  const browser = app.browser()
+  await app.signIn(browser, member)
+  const token = issued((await app.newComputer(browser)).html)
+  app.github.orgIds.set(GITHUB_ORG, 2000)
+  member.orgs.set(GITHUB_ORG, 'absent')
+  stranger.orgs.set(GITHUB_ORG, 'active')
+  const refused = await app.signIn(app.browser(), stranger)
+  assert.equal(refused.status, 503)
+  assert.match(refused.html, /not the one it knew before/)
+  assert.equal(app.accounts.member(stranger.id), undefined)
+  assert.equal((await app.signIn(app.browser(), member)).status, 503)
+  await app.hourly(10 * 24)
+  assert.ok(app.store.authenticate(token))
+  assert.equal(app.logged('github-suspension-ahead').length, 0)
+  assert.deepEqual(app.logged('github-membership-check-failed')[0], {
+    event: 'github-membership-check-failed', githubId: 10, login: 'member',
+    reason: 'organization', organization: GITHUB_ORG, knownId: 1000, foundId: 2000
+  })
+  const { stdout } = await exec(process.execPath, ['--import', app.github.asModule('/orgs/'), MAIN, 'org', 'accept', 'Example-Org', '--db', app.path])
+  assert.match(stdout, /"organization":"example-org","id":2000/)
+  assert.equal((await app.signIn(app.browser(), stranger)).status, 303)
+  await app.hourly(1)
+  assert.equal(app.store.authenticate(token), null)
+})
+
+test('a 401 for several people at once is about the app: nobody is suspended before the seven days', async (t) => {
+  const app = await setup(t)
+  const tokens: string[] = []
+  const people = [app.github.add(10, 'one'), app.github.add(11, 'two')]
+  for (const person of people) {
+    const browser = app.browser()
+    await app.signIn(browser, person)
+    tokens.push(issued((await app.newComputer(browser)).html))
+    // They are never due together, so the second is asked along with the first.
+    app.advance(3 * RETRY_INTERVAL)
+  }
+  people.forEach((person) => { person.revoked = true })
+  const working = () => tokens.filter((token) => app.store.authenticate(token)).length
+  await app.hourly(30)
+  assert.equal(working(), 2)
+  assert.equal(app.logged('github-app-unauthorized')[0]?.people, 2)
+  // Once the app works for one again, the other still has the seven days.
+  await app.signIn(app.browser(), people[0]!)
+  await app.hourly(48)
+  assert.equal(working(), 2)
+  await app.hourly(4 * 24)
+  assert.equal(working(), 1)
+  // Alone again with a 401, while the app works for another: that is this person's own.
+  await app.signIn(app.browser(), people[1]!)
+  people[1]!.revoked = true
+  await app.hourly(24)
+  assert.equal(working(), 2)
+  await app.hourly(1)
+  assert.equal(working(), 1)
 })
 
 test('a sign-in check suspends immediately when membership becomes pending', async (t) => {
@@ -466,7 +619,61 @@ test('a sign-in check suspends immediately when membership becomes pending', asy
   assert.match((await browser.visit()).html, /Sign in with GitHub/)
 })
 
-test('sign-in attempts and pending flows are bounded, and computers have a per-owner limit', async (t) => {
+test('strangers with unfinished sign-ins or made-up codes keep nobody out, and are one line in the log', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  for (let index = 0; index < 200; index++) assert.equal((await app.browser().begin()).status, 303)
+  assert.equal((await app.signIn(app.browser(), user)).status, 303)
+  const gate = Promise.withResolvers<void>()
+  app.github.gate = gate.promise
+  const from = (address: string) => ({ headers: { 'x-forwarded-for': `10.9.9.9, ${address}` } })
+  const strangers = await Promise.all(Array.from({ length: 4 }, async () => {
+    const browser = app.browser()
+    const { headers } = await browser.begin()
+    const callback = app.github.approve(headers.get('location')!, user)
+    callback.searchParams.set('code', 'made-up')
+    return { browser, callback }
+  }))
+  const held = strangers.map(({ browser, callback }) => browser.visit(callback, from('192.0.2.1')))
+  for (let tries = 0; app.github.calls.filter((call) => call.startsWith('POST')).length < 5 && tries < 200; tries++) await sleep(5)
+  const next = async (address: string) => {
+    const browser = app.browser()
+    const { headers } = await browser.begin()
+    return browser.visit(app.github.approve(headers.get('location')!, user), from(address))
+  }
+  assert.equal((await next('192.0.2.1')).status, 429)
+  const member = next('192.0.2.2')
+  gate.resolve()
+  assert.equal((await member).status, 303)
+  assert.deepEqual((await Promise.all(held)).map(({ status }) => status), [403, 403, 403, 403])
+  assert.equal((await next('192.0.2.1')).status, 303)
+  for (let index = 0; index < 50; index++) await app.browser().visit('/github/oauth/callback')
+  assert.equal(app.logged('github-callbacks-refused').length, 0)
+  await app.computersPage.upkeep()
+  await app.computersPage.upkeep()
+  assert.deepEqual(app.logged('github-callbacks-refused'), [
+    { event: 'github-callbacks-refused', count: 55, reasons: 'busy:1,code:4,state:50' }
+  ])
+  assert.equal(app.logged('github-sign-in-refused').length, 0)
+})
+
+test('a sign-in cookie hides what it holds, and a changed one is refused', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  const browser = app.browser()
+  const start = await browser.begin()
+  const callback = app.github.approve(start.headers.get('location')!, user)
+  const sealed = browser.cookies.get('__Host-orca_github_flow')!
+  assert.match(start.headers.getSetCookie().join('\n'), /__Host-orca_github_flow=.*HttpOnly; SameSite=Lax; Secure/)
+  assert.ok(!Buffer.from(sealed, 'base64url').includes(callback.searchParams.get('state')!))
+  const bytes = Buffer.from(sealed, 'base64url')
+  bytes[bytes.length - 1]! ^= 1
+  browser.cookies.set('__Host-orca_github_flow', bytes.toString('base64url'))
+  assert.equal((await browser.visit(callback)).status, 403)
+  assert.equal(app.github.calls.length, 0)
+})
+
+test('computers and browser sessions have a limit for each person', async (t) => {
   const app = await setup(t)
   const browser = app.browser()
   const user = app.github.add(10, 'member')
@@ -476,12 +683,10 @@ test('sign-in attempts and pending flows are bounded, and computers have a per-o
   }
   assert.match((await app.newComputer(browser, 'extra')).html, /up to 10 computers/)
   assert.equal(app.accounts.computers(user.id).length, MAX_COMPUTERS)
-  for (let index = 0; index < 64; index++) assert.equal((await app.browser().begin()).status, 303)
-  assert.equal((await app.browser().begin()).status, 429)
-  app.advance(10 * 60_000)
-  const repeat = app.browser()
-  for (let index = 0; index < 120; index++) assert.equal((await repeat.begin()).status, 303)
-  assert.equal((await repeat.begin()).status, 429)
+  for (let index = 0; index < 9; index++) await app.signIn(app.browser(), user)
+  assert.match((await browser.visit()).html, /Signed in as member/)
+  await app.signIn(app.browser(), user)
+  assert.match((await browser.visit()).html, /Sign in with GitHub/)
 })
 
 test('opens a previous database and holds suspended hashes out of the legacy authentication column', async (t) => {

@@ -2,13 +2,27 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { SlackStore } from '../store/slack-store.js'
 import { Refused, type Store } from '../store/store.js'
-import { OAUTH_TOKEN, type GitHubCredential, type GitHubUser } from './client.js'
+import { GitHubRefusal, OAUTH_TOKEN, type GitHubCredential, type GitHubUser, type Organization } from './client.js'
 
 export const MAX_COMPUTERS = 10
 export const MEMBERSHIP_INTERVAL = 24 * 60 * 60_000
+export const RETRY_INTERVAL = 60 * 60_000
 export const COMPUTER_NAME = /^[\p{L}\p{M}\p{N} ._-]{1,64}$/u
 
-type Member = GitHubUser & { suspended: number }
+export type Member = GitHubUser & {
+  suspended: number
+  /** The organization that let them in, and when GitHub last confirmed it. Null before the first sign-in. */
+  orgId: number | null
+  confirmedAt: number | null
+  /** When the log said that they are about to be suspended for want of a confirmation. */
+  warnedAt: number | null
+  /** What a 401 means so far: 0 there was none, 1 one of their own, 2 one that others got as well. */
+  unauthorized: number
+}
+const MEMBER = `gm.id, gm.login, gm.suspended, gm.org_id AS orgId, gm.confirmed_at AS confirmedAt,
+  gm.warned_at AS warnedAt, gm.unauthorized`
+const LIVE = `gm.suspended = 0 AND EXISTS (SELECT 1 FROM github_computers gc JOIN computers c ON c.id = gc.computer_id
+  WHERE gc.github_id = gm.id AND c.token_hash IS NOT NULL)`
 type Computer = {
   id: number
   name: string
@@ -65,7 +79,7 @@ export class GitHubStore {
   constructor(private readonly store: Store) {}
 
   member(id: number): Member | undefined {
-    return this.store.get<Member>('SELECT id, login, suspended FROM github_members WHERE id = ?', id)
+    return this.store.get<Member>(`SELECT ${MEMBER} FROM github_members gm WHERE gm.id = ?`, id)
   }
 
   ownerOf(storeName: string): { githubId: number; login: string; computer: number } | undefined {
@@ -74,22 +88,51 @@ export class GitHubStore {
       WHERE c.name = ?`, storeName)
   }
 
-  due(now: number): GitHubUser[] {
-    return this.store.all<GitHubUser>(`SELECT id, login FROM github_members gm
-      WHERE suspended = 0 AND checked_at <= ? AND EXISTS (
-        SELECT 1 FROM github_computers gc JOIN computers c ON c.id = gc.computer_id
-        WHERE gc.github_id = gm.id AND c.token_hash IS NOT NULL
-      ) ORDER BY checked_at, id LIMIT 8`, now - MEMBERSHIP_INTERVAL)
+  due(now: number): Member[] {
+    const due = this.store.all<Member>(`SELECT ${MEMBER} FROM github_members gm
+      WHERE gm.check_at <= ? AND ${LIVE} ORDER BY gm.check_at, gm.id LIMIT 8`, now)
+    // A second 401 suspends. People are checked at different times, so someone else is asked with them:
+    // when GitHub turns away everyone, it is about the app and not about the person.
+    const [only] = due
+    if (due.length === 1 && only?.unauthorized === 1) {
+      due.push(...this.store.all<Member>(`SELECT ${MEMBER} FROM github_members gm
+        WHERE gm.id <> ? AND gm.check_at IS NOT NULL AND ${LIVE}
+        ORDER BY gm.unauthorized, gm.confirmed_at DESC LIMIT 1`, only.id))
+    }
+    return due
   }
 
-  checked(user: GitHubUser, now: number): void {
-    this.store.run('UPDATE github_members SET login = ?, checked_at = ? WHERE id = ?', user.login, now, user.id)
+  orgs(): Map<string, number> {
+    return new Map(this.store.all<Organization>('SELECT login, id FROM github_orgs').map(({ login, id }) => [login, id]))
+  }
+
+  /** From now on this name stands for this organization, whoever had it before. */
+  acceptOrg({ login, id }: Organization): void {
+    this.store.run('INSERT OR REPLACE INTO github_orgs (login, id) VALUES (?, ?)', login.toLowerCase(), id)
+  }
+
+  confirmed({ login, id }: GitHubUser, org: Organization, now: number): void {
+    this.store.tx(() => {
+      this.store.run('INSERT INTO github_orgs (login, id) VALUES (?, ?) ON CONFLICT DO NOTHING', org.login, org.id)
+      // Someone else may have been the first to come in meanwhile.
+      if (this.orgs().get(org.login) !== org.id) throw new GitHubRefusal('organization')
+      this.store.run(`INSERT INTO github_members (id, login, org_id, confirmed_at, check_at) VALUES (?, ?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET login = excluded.login, org_id = excluded.org_id,
+          confirmed_at = excluded.confirmed_at, check_at = excluded.check_at, warned_at = NULL, unauthorized = 0`,
+        id, login, org.id, now, now + MEMBERSHIP_INTERVAL)
+    })
+  }
+
+  /** GitHub gave no answer to go by. */
+  unconfirmed({ id, warnedAt, unauthorized }: Member, now: number): void {
+    this.store.run('UPDATE github_members SET check_at = ?, warned_at = ?, unauthorized = ? WHERE id = ?',
+      now + RETRY_INTERVAL, warnedAt, unauthorized, id)
   }
 
   /** Updating the ordinary token field closes already-held polls and works across a rollback. */
-  suspend(user: GitHubUser, now: number): number[] {
+  suspend(user: GitHubUser): number[] {
     return this.store.tx(() => {
-      this.checked(user, now)
+      this.store.run('UPDATE github_members SET login = ? WHERE id = ?', user.login, user.id)
       if (!this.store.run('UPDATE github_members SET suspended = 1 WHERE id = ? AND suspended = 0', user.id)) return []
       this.store.run(`UPDATE github_computers SET suspended_hash =
         (SELECT token_hash FROM computers WHERE id = computer_id) WHERE github_id = ?`, user.id)
@@ -103,11 +146,10 @@ export class GitHubStore {
     this.store.tx(() => tokens.set(id, credential))
   }
 
-  signIn(user: GitHubUser, credential: GitHubCredential, tokens: GitHubTokens, now: number): number[] {
+  signIn(user: GitHubUser, org: Organization, credential: GitHubCredential, tokens: GitHubTokens, now: number): number[] {
     return this.store.tx(() => {
-      this.store.run(`INSERT INTO github_members (id, login, checked_at) VALUES (?, ?, ?)
-        ON CONFLICT (id) DO UPDATE SET login = excluded.login, checked_at = excluded.checked_at, suspended = 0`,
-        user.id, user.login, now)
+      this.confirmed(user, org, now)
+      this.store.run('UPDATE github_members SET suspended = 0 WHERE id = ?', user.id)
       const restored = this.store.all<{ id: number }>(`UPDATE computers
         SET token_hash = (SELECT suspended_hash FROM github_computers WHERE computer_id = computers.id),
             hello_rev = hello_rev + 1

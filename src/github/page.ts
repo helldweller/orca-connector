@@ -1,19 +1,25 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
+import { createCipheriv, createDecipheriv, createHash, createHmac, randomBytes, timingSafeEqual } from 'node:crypto'
 import type { IncomingMessage, ServerResponse } from 'node:http'
 import type { Log } from '../host/server.js'
 import { slackBotName, validSlackBotName } from '../slack/manifest.js'
 import { Refused, type Store } from '../store/store.js'
-import { COMPUTERS_PATH, GITHUB_CALLBACK, GitHubOAuth, GitHubRefusal, type GitHubSettings, type GitHubUser } from './client.js'
-import { COMPUTER_NAME, GitHubStore, GitHubTokens } from './store.js'
+import {
+  COMPUTERS_PATH, GITHUB_CALLBACK, GitHubOAuth, GitHubRefusal, type GitHubSettings, type GitHubUser, type Membership
+} from './client.js'
+import { COMPUTER_NAME, GitHubStore, GitHubTokens, type Member } from './store.js'
 
 const FLOW_MS = 10 * 60_000
 const SESSION_MS = 8 * 60 * 60_000
-const MAX_PENDING = 64
-const MAX_ATTEMPTS = 120
-const MAX_EXCHANGES = 8
-const MAX_SESSIONS = 4096
+// How long people keep their computers while GitHub confirms nothing, and how long before the end the log says so.
+const UNCONFIRMED_MS = 7 * 24 * 60 * 60_000
+const WARNING_MS = 24 * 60 * 60_000
+// Sign-in codes at GitHub at once: a stranger can send made-up ones, and must not use up everyone's turn.
+const MAX_EXCHANGES = 4
+const MAX_EXCHANGE_ADDRESSES = 16
+const MAX_SESSIONS = 10
 const FORM_BYTES = 4096
 const ID = /^[\w-]{43}$/
+const SEALED = /^[\w-]{64,512}$/
 
 const randomId = () => randomBytes(32).toString('base64url')
 const hash = (id: string) => createHash('sha256').update(id).digest('base64url')
@@ -24,7 +30,7 @@ const escape = (value: string | number) => String(value)
   .replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;').replaceAll('"', '&quot;').replaceAll("'", '&#39;')
 
 type Session = { owner: number; csrf: string; until: number }
-type Pending = { state: string; verifier: string; until: number }
+type Flow = { state: string; verifier: string; until: number }
 type Computer = ReturnType<GitHubStore['computers']>[number]
 
 const messages = {
@@ -36,11 +42,14 @@ const messages = {
   sso: 'GitHub requires organization single sign-on. Authorize the OAuth app for the organization, then sign in again.',
   pending: 'Your GitHub organization membership is pending. Accept the invitation to sign in.',
   inactive: 'You need an active membership in an allowed GitHub organization.',
+  role: 'Only owners and members of an allowed GitHub organization can sign in. Your account has another role there, such as billing manager.',
+  organization: 'The GitHub organization named in the settings of this server is not the one it knew before, so nobody can sign in. Computers keep working. Ask whoever runs this server to check the setting.',
   rate_limit: 'GitHub is limiting requests. Try again later.',
   unavailable: 'GitHub could not verify your account or membership. If your organization restricts OAuth apps, ask an owner to check approval.',
   unauthorized: 'GitHub no longer accepts this authorization. Sign in again to authorize the app.',
-  busy: 'Too many sign-in attempts. Try again in a few minutes.'
+  busy: 'Too many sign-ins at once. Try again.'
 }
+const DENIED: ReadonlySet<string> = new Set(['inactive', 'pending', 'role'])
 
 function document(response: ServerResponse, status: number, content: string): void {
   response.writeHead(status, { 'content-type': 'text/html; charset=utf-8' })
@@ -70,22 +79,38 @@ async function readForm(request: IncomingMessage, response: ServerResponse): Pro
   if (new Set(keys).size === keys.length) return data
 }
 
+/** A public address is HTTPS, which a proxy in front of this server speaks; it adds the client's address last.
+ *  Without that everyone shares one. ponytail: many addresses at once can still fill all places. */
+function clientAddress(request: IncomingMessage): string {
+  const forwarded = request.headers['x-forwarded-for']
+  return String(forwarded ?? '').split(',').at(-1)!.trim() || (request.socket.remoteAddress ?? '')
+}
+
 function redirect(response: ServerResponse, location: string): void {
   response.writeHead(303, { location })
   response.end()
 }
 
+const suspendAt = (confirmedAt: number, warnedAt: number) => Math.max(confirmedAt + UNCONFIRMED_MS, warnedAt + WARNING_MS)
+
+/** For the log, when an organization's name has passed to another one. */
+const organizations = (answer?: Membership) =>
+  answer?.found === undefined ? {} : { organization: answer.org, knownId: answer.id, foundId: answer.found }
+
 export class ComputersPage {
   private readonly oauth: GitHubOAuth
   private readonly accounts: GitHubStore
   private readonly tokens: GitHubTokens
-  private readonly pending = new Map<string, Pending>()
+  /** Seals a sign-in under way into its browser's cookie, so that strangers fill nothing here. */
+  private readonly flowKey = randomBytes(32)
   private readonly sessions = new Map<string, Session>()
   private readonly checking = new Set<number>()
-  private readonly attempts: number[] = []
+  /** Codes at GitHub now, by the address they came from. */
+  private readonly exchanges = new Map<string, number>()
+  /** Refused callbacks of people unknown, by reason, since the last line about them. */
+  private readonly refusals = new Map<string, number>()
   private readonly abort = new AbortController()
   private readonly secure: boolean
-  private exchanges = 0
   private recheck: Promise<void> | undefined
 
   constructor(
@@ -111,11 +136,11 @@ export class ComputersPage {
     return `${this.secure ? '__Host-' : ''}orca_${name}`
   }
 
-  private cookie(request: IncomingMessage, name: string): string {
+  private cookie(request: IncomingMessage, name: string, shape = ID): string {
     const prefix = `${this.cookieName(name)}=`
     const values = request.headers.cookie?.split(';').map((part) => part.trim()).filter((part) => part.startsWith(prefix))
     const value = values?.length === 1 ? values[0]!.slice(prefix.length) : ''
-    return ID.test(value) ? value : ''
+    return shape.test(value) ? value : ''
   }
 
   private setCookie(response: ServerResponse, name: string, value: string, lifetime: number): void {
@@ -131,38 +156,42 @@ export class ComputersPage {
   }
 
   private refused(
-    request: IncomingMessage, response: ServerResponse, reason: keyof typeof messages, user?: GitHubUser
+    request: IncomingMessage, response: ServerResponse, reason: keyof typeof messages, user?: GitHubUser, answer?: Membership
   ): void {
-    this.audit('github-sign-in-refused', user, { reason })
-    const status = reason === 'busy' || reason === 'rate_limit' ? 429 : reason === 'unavailable' ? 503 : 403
+    if (user) this.audit('github-sign-in-refused', user, { reason, ...organizations(answer) })
+    // Anyone can send these, as many as they like.
+    else this.refusals.set(reason, (this.refusals.get(reason) ?? 0) + 1)
+    const status = reason === 'busy' || reason === 'rate_limit' ? 429
+      : reason === 'unavailable' || reason === 'organization' ? 503 : 403
     this.login(request, response, status, messages[reason])
   }
 
-  private start(request: IncomingMessage, response: ServerResponse): void {
-    const now = this.now()
-    this.prune(now)
-    while (this.attempts.length && this.attempts[0]! <= now - FLOW_MS) this.attempts.shift()
-    const previous = this.cookie(request, 'github_flow')
-    if (previous) this.pending.delete(hash(previous))
-    if (this.pending.size >= MAX_PENDING || this.attempts.length >= MAX_ATTEMPTS) {
-      this.refused(request, response, 'busy')
-      return
-    }
-    this.attempts.push(now)
-    const browser = randomId()
-    const flow = { state: randomId(), verifier: randomId(), until: now + FLOW_MS }
-    this.pending.set(hash(browser), flow)
-    this.setCookie(response, 'github_flow', browser, FLOW_MS)
+  private start(response: ServerResponse): void {
+    const flow: Flow = { state: randomId(), verifier: randomId(), until: this.now() + FLOW_MS }
+    const iv = randomBytes(12)
+    const cipher = createCipheriv('aes-256-gcm', this.flowKey, iv)
+    const sealed = Buffer.concat([cipher.update(JSON.stringify(flow)), cipher.final()])
+    this.setCookie(response, 'github_flow', Buffer.concat([iv, cipher.getAuthTag(), sealed]).toString('base64url'), FLOW_MS)
     redirect(response, this.oauth.authorize(flow.state, flow.verifier))
   }
 
+  /** The sign-in this browser began, unless it is too old or not from here. GitHub takes its code only once. */
+  private flow(request: IncomingMessage): Flow | undefined {
+    const bytes = Buffer.from(this.cookie(request, 'github_flow', SEALED), 'base64url')
+    try {
+      const decipher = createDecipheriv('aes-256-gcm', this.flowKey, bytes.subarray(0, 12), { authTagLength: 16 })
+      decipher.setAuthTag(bytes.subarray(12, 28))
+      const flow = JSON.parse(Buffer.concat([decipher.update(bytes.subarray(28)), decipher.final()]).toString()) as Flow
+      return flow.until > this.now() ? flow : undefined
+    } catch {
+      return undefined
+    }
+  }
+
   private async finish(request: IncomingMessage, response: ServerResponse, query: URLSearchParams): Promise<void> {
-    const browser = this.cookie(request, 'github_flow')
-    const key = hash(browser)
-    const flow = this.pending.get(key)
-    this.pending.delete(key)
+    const flow = this.flow(request)
     this.setCookie(response, 'github_flow', '', 0)
-    if (!flow || flow.until <= this.now() || query.getAll('state').length !== 1 || !same(query.get('state'), flow.state)) {
+    if (!flow || query.getAll('state').length !== 1 || !same(query.get('state'), flow.state)) {
       this.refused(request, response, 'state')
       return
     }
@@ -175,15 +204,21 @@ export class ComputersPage {
       this.refused(request, response, 'code')
       return
     }
-    if (this.exchanges >= MAX_EXCHANGES) {
+    const from = clientAddress(request)
+    const running = this.exchanges.get(from) ?? 0
+    if (running >= MAX_EXCHANGES || (!running && this.exchanges.size >= MAX_EXCHANGE_ADDRESSES)) {
       this.refused(request, response, 'busy')
       return
     }
-    this.exchanges++
+    this.exchanges.set(from, running + 1)
     let user: GitHubUser | undefined
     let locked = false
     try {
-      const credential = await this.oauth.exchange(code, flow.verifier, this.now())
+      const credential = await this.oauth.exchange(code, flow.verifier, this.now()).finally(() => {
+        const left = this.exchanges.get(from)! - 1
+        if (left) this.exchanges.set(from, left)
+        else this.exchanges.delete(from)
+      })
       user = await this.oauth.user(credential.token)
       if (this.checking.has(user.id)) {
         this.refused(request, response, 'busy', user)
@@ -191,21 +226,21 @@ export class ComputersPage {
       }
       this.checking.add(user.id)
       locked = true
-      const membership = await this.oauth.membership(credential.token)
-      if (membership !== 'active') {
-        if (membership === 'inactive' || membership === 'pending') this.suspend(user, membership)
-        this.refused(request, response, membership, user)
+      const answer = await this.oauth.membership(credential.token, this.accounts.orgs(), this.accounts.member(user.id)?.orgId)
+      if (answer.result !== 'active') {
+        if (DENIED.has(answer.result)) this.suspend(user, answer.result)
+        this.refused(request, response, answer.result, user, answer)
         return
+      }
+      const org = { login: answer.org, id: answer.id! }
+      for (const computer of this.accounts.signIn(user, org, credential, this.tokens, this.now())) {
+        this.audit('github-token-restored', user, { computer })
       }
       this.prune(this.now())
       this.sessions.delete(hash(this.cookie(request, 'session')))
-      if (this.sessions.size >= MAX_SESSIONS) {
-        this.refused(request, response, 'busy', user)
-        return
-      }
-      for (const computer of this.accounts.signIn(user, credential, this.tokens, this.now())) {
-        this.audit('github-token-restored', user, { computer })
-      }
+      // The oldest first.
+      const theirs = [...this.sessions].filter(([, session]) => session.owner === user!.id).map(([key]) => key)
+      for (const key of theirs.slice(0, Math.max(0, theirs.length - MAX_SESSIONS + 1))) this.sessions.delete(key)
       const id = randomId()
       this.sessions.set(hash(id), { owner: user.id, csrf: randomId(), until: this.now() + SESSION_MS })
       this.setCookie(response, 'session', id, SESSION_MS)
@@ -217,16 +252,15 @@ export class ComputersPage {
       this.refused(request, response, reason, user)
     } finally {
       if (locked && user) this.checking.delete(user.id)
-      this.exchanges--
     }
   }
 
-  private audit(event: string, user?: GitHubUser, facts?: Record<string, string | number>): void {
+  private audit(event: string, user?: GitHubUser, facts?: Record<string, string | number | undefined>): void {
     this.log(event, { githubId: user?.id, login: user?.login, ...facts })
   }
 
   private suspend(user: GitHubUser, reason: string): void {
-    for (const computer of this.accounts.suspend(user, this.now())) {
+    for (const computer of this.accounts.suspend(user)) {
       this.audit('github-token-suspended', user, { computer, reason })
     }
     for (const [key, session] of this.sessions) {
@@ -235,9 +269,6 @@ export class ComputersPage {
   }
 
   private prune(now: number): void {
-    for (const [key, flow] of this.pending) {
-      if (flow.until <= now) this.pending.delete(key)
-    }
     for (const [key, session] of this.sessions) {
       if (session.until <= now) this.sessions.delete(key)
     }
@@ -246,43 +277,94 @@ export class ComputersPage {
   /** Called by server upkeep. Limit the work in a pass, and never overlap checks for an account. */
   upkeep(): Promise<void> {
     this.prune(this.now())
+    this.reportRefusals()
     return this.recheck ??= this.checkDue().finally(() => { this.recheck = undefined })
   }
 
   private async checkDue(): Promise<void> {
-    const due = this.accounts.due(this.now())
-    if (!due.length) return
-    for (const known of due) {
-      if (this.abort.signal.aborted) return
-      if (this.checking.has(known.id)) continue
-      this.checking.add(known.id)
-      let user = known
+    const turnedAway: Member[] = []
+    for (const member of this.accounts.due(this.now())) {
+      if (this.checking.has(member.id)) continue
+      this.checking.add(member.id)
       try {
-        const token = await this.accessToken(known)
-        const actual = await this.oauth.user(token)
-        if (actual.id !== known.id) throw new GitHubRefusal('unavailable')
-        user = actual
-        const result = await this.oauth.membership(token)
-        if (result === 'inactive' || result === 'pending') {
-          this.suspend(user, result)
-        } else if (result !== 'active') {
-          this.audit('github-membership-check-failed', user, { reason: result })
-        }
-        this.accounts.checked(user, this.now())
-      } catch (error) {
-        if (this.abort.signal.aborted) return
-        const reason = error instanceof GitHubRefusal ? error.reason : 'unavailable'
-        if (reason === 'unauthorized') {
-          this.suspend(user, reason)
-          this.audit('github-authorization-revoked', user)
-        } else {
-          this.audit('github-membership-check-failed', user, { reason })
-          this.accounts.checked(user, this.now())
-        }
+        if (await this.check(member) === 'unauthorized') turnedAway.push(member)
       } finally {
-        this.checking.delete(known.id)
+        this.checking.delete(member.id)
+      }
+      if (this.abort.signal.aborted) return
+    }
+    // When GitHub turns away several people at once, something happened to the app or to GitHub.
+    const several = turnedAway.length > 1
+    if (several) this.log('github-app-unauthorized', { people: turnedAway.length })
+    for (const member of turnedAway) {
+      // They may have signed in since.
+      if (this.accounts.member(member.id)?.confirmedAt !== member.confirmedAt) continue
+      if (!several && member.unauthorized === 1) {
+        this.suspend(member, 'unauthorized')
+        this.audit('github-authorization-revoked', member)
+      } else {
+        this.unconfirmed({ ...member, unauthorized: several ? 2 : member.unauthorized || 1 }, { reason: 'unauthorized' })
       }
     }
+  }
+
+  /** Acts on GitHub's answer about one person, but for a 401: that depends on what the others get. */
+  private async check(member: Member): Promise<'unauthorized' | void> {
+    let answer: Membership | undefined
+    let reason: string
+    try {
+      const token = await this.accessToken(member)
+      const user = await this.oauth.user(token)
+      if (user.id !== member.id) throw new GitHubRefusal('unavailable')
+      answer = await this.oauth.membership(token, this.accounts.orgs(), member.orgId)
+      if (answer.result === 'active') {
+        this.accounts.confirmed(user, { login: answer.org, id: answer.id! }, this.now())
+        return
+      }
+      if (DENIED.has(answer.result)) {
+        this.suspend(user, answer.result)
+        return
+      }
+      reason = answer.result
+    } catch (error) {
+      reason = error instanceof GitHubRefusal ? error.reason : 'unavailable'
+      if (reason === 'unauthorized') return reason
+    }
+    if (!this.abort.signal.aborted) this.unconfirmed(member, { reason, ...organizations(answer) })
+  }
+
+  /**
+   * GitHub gave no answer to go by. That suspends nobody at first, but someone who left must not stay for good,
+   * and can bring it about: GitHub counts all their requests towards the limit this check needs. The day after
+   * the warning also passes when this server was off for a week and GitHub can't be reached at its start.
+   */
+  private unconfirmed(member: Member, facts: Record<string, string | number | undefined>): void {
+    const now = this.now()
+    const confirmedAt = member.confirmedAt ?? now
+    this.audit('github-membership-check-failed', member, facts)
+    let { warnedAt } = member
+    if (facts.reason === 'organization') {
+      // The setting is wrong, which says nothing about the person.
+      warnedAt = null
+    } else if (warnedAt === null && now >= confirmedAt + UNCONFIRMED_MS - WARNING_MS) {
+      warnedAt = now
+    } else if (warnedAt !== null && now >= suspendAt(confirmedAt, warnedAt)) {
+      this.suspend(member, 'unconfirmed')
+      return
+    }
+    if (warnedAt !== null && warnedAt !== member.warnedAt) {
+      this.audit('github-suspension-ahead', member, {
+        confirmedAt: new Date(confirmedAt).toISOString(), suspendAt: new Date(suspendAt(confirmedAt, warnedAt)).toISOString()
+      })
+    }
+    this.accounts.unconfirmed({ ...member, warnedAt }, now)
+  }
+
+  private reportRefusals(): void {
+    if (!this.refusals.size) return
+    const reasons = [...this.refusals].map(([reason, count]) => `${reason}:${count}`).join(',')
+    this.log('github-callbacks-refused', { count: [...this.refusals.values()].reduce((sum, count) => sum + count), reasons })
+    this.refusals.clear()
   }
 
   private async accessToken(user: GitHubUser): Promise<string> {
@@ -306,12 +388,17 @@ export class ComputersPage {
         this.audit('github-token-refresh-uncertain', user)
         throw new GitHubRefusal('unavailable')
       }
+      // A plain no was not lost: the next one counts as well.
+      if (error instanceof GitHubRefusal && error.reason === 'unauthorized') {
+        this.accounts.saveCredential(id, credential, this.tokens)
+      }
       throw error
     }
   }
 
   async stop(): Promise<void> {
     this.abort.abort()
+    this.reportRefusals()
     await this.recheck?.catch(() => undefined)
   }
 
@@ -320,7 +407,9 @@ export class ComputersPage {
       "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://github.com")
     response.setHeader('x-frame-options', 'DENY')
     response.setHeader('cache-control', 'no-store')
-    response.setHeader('referrer-policy', 'no-referrer')
+    // Only the origin, so that no address with a code in it gets out. Under no-referrer a browser says that a
+    // form comes from the origin "null", and answer() below takes only our own.
+    response.setHeader('referrer-policy', 'strict-origin')
     response.setHeader('x-content-type-options', 'nosniff')
     if (request.headers.authorization !== undefined) {
       document(response, 401, '<p>Sign in with GitHub in your browser.</p>')
@@ -357,7 +446,7 @@ export class ComputersPage {
       if (action === 'sign-in') {
         const nonce = this.cookie(request, 'github_form')
         if (nonce && same(data.get('csrf'), hash(nonce))) {
-          this.start(request, response)
+          this.start(response)
           return
         }
       } else {

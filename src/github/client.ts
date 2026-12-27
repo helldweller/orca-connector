@@ -13,8 +13,19 @@ export type GitHubCredential = {
   token: string
   refresh?: { token: string; accessUntil: number; uncertain?: true }
 }
-export type Membership = 'active' | 'inactive' | 'pending' | 'approval' | 'sso' | 'rate_limit' | 'unavailable' | 'unauthorized'
-type Problem = Exclude<Membership, 'active' | 'inactive' | 'pending'> | 'code' | 'scope'
+export type Organization = { login: string; id: number }
+type ApiProblem = 'approval' | 'sso' | 'rate_limit' | 'unavailable' | 'unauthorized'
+type Problem = ApiProblem | 'organization' | 'code' | 'scope'
+/** GitHub's exact word that the person may not come in. Every other answer but `active` concludes nothing. */
+export type Denied = 'inactive' | 'pending' | 'role'
+/** One organization's answer. `id` is the organization this server knows by that name, or the one that
+ *  answered if it knows none; `found` is a different one that has the name now. */
+export type Membership = {
+  result: 'active' | Denied | ApiProblem | 'organization'
+  org: string
+  id?: number | undefined
+  found?: number
+}
 
 export class GitHubRefusal extends Error {
   constructor(readonly reason: Problem) {
@@ -58,7 +69,6 @@ export function githubSettings(
 }
 
 type Json = Record<string, unknown>
-type ApiProblem = Exclude<Problem, 'code' | 'scope'>
 
 class GitHubApi {
   constructor(private readonly request: typeof fetch, private readonly signal?: AbortSignal) {}
@@ -122,22 +132,38 @@ function credential(json: Json, now: number): GitHubCredential {
   return { token: json.access_token, refresh: { token: refresh, accessUntil: now + seconds * 1000 } }
 }
 
-function identity({ id, login, type }: Json): GitHubUser {
+function account(value: unknown): { id: number; login: string } {
+  const { id, login } = (value ?? {}) as Json
   if (typeof id !== 'number' || !Number.isSafeInteger(id) || id < 1 ||
-      typeof login !== 'string' || !GITHUB_LOGIN.test(login) || type !== 'User') {
+      typeof login !== 'string' || !GITHUB_LOGIN.test(login)) {
     throw new GitHubRefusal('unavailable')
   }
   return { id, login }
 }
 
+function identity(json: Json): GitHubUser {
+  if (json.type !== 'User') throw new GitHubRefusal('unavailable')
+  return account(json)
+}
+
+async function lookup(path: string, login: string, read: (json: Json) => GitHubUser, request: typeof fetch) {
+  const { response, json } = await new GitHubApi(request).get(`${path}/${login}`)
+  if (!response.ok) throw new GitHubRefusal(apiProblem(response, json))
+  const found = read(json)
+  if (found.login.toLowerCase() !== login.toLowerCase()) throw new GitHubRefusal('unavailable')
+  return found
+}
+
 /** Resolve the administrator's exact login at assignment time. GitHub redirects renamed logins. */
 export async function lookupGitHubUser(login: string, request = fetch): Promise<GitHubUser> {
   if (!GITHUB_LOGIN.test(login)) throw new Refused('Provide a GitHub login.')
-  const { response, json } = await new GitHubApi(request).get(`/users/${login}`)
-  if (!response.ok) throw new GitHubRefusal(apiProblem(response, json))
-  const user = identity(json)
-  if (user.login.toLowerCase() !== login.toLowerCase()) throw new GitHubRefusal('unavailable')
-  return user
+  return lookup('/users', login, identity, request)
+}
+
+/** The organization that has this name now, for an administrator who accepts it. */
+export async function lookupGitHubOrg(login: string, request = fetch): Promise<Organization> {
+  if (!GITHUB_LOGIN.test(login)) throw new Refused('Provide a GitHub organization name.')
+  return lookup('/orgs', login, account, request)
 }
 
 export class GitHubOAuth {
@@ -204,39 +230,48 @@ export class GitHubOAuth {
     return identity(json)
   }
 
-  async membership(token: string): Promise<Membership> {
-    const results = new Set<Membership>()
+  /**
+   * `known`: the organizations' numeric ids, by name. `admittedBy`: the one that let this person in. Its own
+   * answer counts, whatever the others say: one that can't be asked must not hide that the person left.
+   */
+  async membership(token: string, known: ReadonlyMap<string, number>, admittedBy?: number | null): Promise<Membership> {
+    const answers: Membership[] = []
     for (const org of this.settings.orgs) {
-      let result: Membership
-      try {
-        result = await this.inOrg(token, org)
-      } catch {
-        result = 'unavailable'
-      }
-      if (result === 'active') return result
-      results.add(result)
+      const id = known.get(org)
+      const answer = await this.inOrg(token, org, id).catch((): Membership => ({ result: 'unavailable', org, id }))
+      if (answer.result === 'active') return answer
+      answers.push(answer)
     }
-    // One active membership suffices. An uncertain result means we cannot conclude that all were lost.
-    for (const reason of ['approval', 'sso', 'rate_limit', 'unavailable', 'unauthorized', 'pending'] as const) {
-      if (results.has(reason)) return reason
-    }
-    return 'inactive'
+    const theirs = answers.find(({ id }) => id !== undefined && id === admittedBy)
+    if (theirs) return theirs
+    // An uncertain answer means we cannot conclude that the person is in none of them.
+    const order = ['organization', 'approval', 'sso', 'rate_limit', 'unavailable', 'unauthorized', 'pending', 'role', 'inactive']
+    return answers.sort((left, right) => order.indexOf(left.result) - order.indexOf(right.result))[0]!
   }
 
-  private async inOrg(token: string, org: string): Promise<Membership> {
+  private async inOrg(token: string, org: string, known: number | undefined): Promise<Membership> {
+    // The name may have passed to another organization, whose answers say nothing about this one's people.
+    const from = (organization: unknown, result: Membership['result']): Membership => {
+      const { id } = account(organization)
+      return known !== undefined && id !== known ? { result: 'organization', org, id: known, found: id } : { result, org, id }
+    }
     const { response, json } = await this.api.get(`/user/memberships/orgs/${org}`, token)
     if (response.ok) {
-      return json.state === 'active' || json.state === 'pending' ? json.state : 'unavailable'
+      const { state, role, organization } = json
+      if (state === 'pending') return from(organization, 'pending')
+      if (state !== 'active' || typeof role !== 'string') return { result: 'unavailable', org, id: known }
+      // A billing manager is active too.
+      return from(organization, role === 'admin' || role === 'member' ? 'active' : 'role')
     }
-    const reason = apiProblem(response, json)
-    if (response.status !== 404 || reason !== 'unavailable') {
-      return reason
+    const result = apiProblem(response, json)
+    if (response.status !== 404 || result !== 'unavailable' || json.message !== 'Not Found') {
+      return { result, org, id: known }
     }
-    if (json.message !== 'Not Found') return 'unavailable'
     // GitHub documents a 404 for nonmembers. Check for an organization access restriction as well:
     // GitHub can hide a resource from an OAuth app that the organization has blocked.
     const probe = await this.api.get(`/orgs/${org}`, token)
-    if (probe.response.ok) return 'inactive'
-    return apiProblem(probe.response, probe.json)
+    return probe.response.ok
+      ? from(probe.json, 'inactive')
+      : { result: apiProblem(probe.response, probe.json), org, id: known }
   }
 }

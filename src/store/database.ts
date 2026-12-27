@@ -215,9 +215,14 @@ export class Database {
         CREATE TABLE IF NOT EXISTS github_members (
           id INTEGER PRIMARY KEY,
           login TEXT NOT NULL,
-          checked_at INTEGER,
-          suspended INTEGER NOT NULL DEFAULT 0
+          suspended INTEGER NOT NULL DEFAULT 0,
+          check_at INTEGER,
+          confirmed_at INTEGER,
+          warned_at INTEGER,
+          unauthorized INTEGER NOT NULL DEFAULT 0,
+          org_id INTEGER
         ) STRICT;
+        CREATE TABLE IF NOT EXISTS github_orgs (login TEXT PRIMARY KEY, id INTEGER NOT NULL) STRICT;
         CREATE TABLE IF NOT EXISTS github_computers (
           computer_id INTEGER PRIMARY KEY REFERENCES computers(id),
           github_id INTEGER NOT NULL REFERENCES github_members(id),
