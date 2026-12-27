@@ -148,17 +148,22 @@ the app's settings under **Tools & settings → Manage apps** in Slack and edit 
 Run `orca-connector slack name <bot-id> Researcher` on the connector host to set the name for the next
 Slack app Orca creates for that bot.
 
-**App icon.** Orca sends the bot's uploaded picture or drawn mascot after the bot is connected. The
-connector uses the workspace's configuration token to set the Slack app icon in the background. Slack
-keeps its current icon if the change fails, and the bot stays connected.
+**App icon.** Orca sends the bot's uploaded picture or drawn mascot, and the connector sets it as the
+Slack app icon in the background with the workspace's configuration token. The connector keeps each bot's
+last picture in memory. A bot you disconnect from Slack and connect again gets a new app, and that app
+gets the same picture.
 
-If the token has expired or the connector has restarted, use **Settings → Bots → Slack workspaces →
-Reconnect** to paste a fresh refresh token. The request to renew the token must come from the same Orca
-computer that hosts the bot. Orca's workspace settings can send through the first available computer
-with bots enabled on the account and give preference to the desktop's own computer. If several computers
-share the account, use Orca's settings on the bot's computer when possible. The connector keeps the
-latest waiting picture in memory and sends it when that computer renews the token. If the connector
-restarts while a picture is waiting, restart Orca or change the bot's avatar to send it again.
+If Slack limits the call or fails for a moment, the connector tries up to three times. If the icon still
+isn't set, or Slack refuses it, the bot stays connected and the picture waits for the next token. To send
+it then, or when the token has expired, use **Settings → Bots → Slack workspaces → Reconnect** and paste a
+fresh refresh token. The request to renew the token must come from the same Orca computer that hosts the
+bot. Orca's workspace settings can send through the first available computer with bots enabled on the
+account and give preference to the desktop's own computer. If several computers share the account, use
+Orca's settings on the bot's computer when possible.
+
+A restart of the connector loses the pictures and the token. Icons already set in Slack stay. If a picture
+was still waiting, renew the token, then restart Orca or change the bot's avatar to send the picture again.
+Do the same if a bot you connect again after the restart has no icon.
 
 **Whose bot it is.** A bot keeps its owner and workspace, also after it is removed from Slack. Only that
 person can connect it again, in that workspace. Once a computer has a bot with an owner, new bots there can

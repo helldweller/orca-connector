@@ -1,16 +1,13 @@
 import { createHash } from 'node:crypto'
-import { crc32 } from 'node:zlib'
 import { z } from 'zod'
 
 export const AVATAR_REQUEST_BYTES = 3 * 1024 * 1024
 const Avatar = z.discriminatedUnion('kind', [
   z.object({ v: z.literal(1), kind: z.literal('mascot'), id: z.string().min(1) }),
-  z.object({ v: z.literal(1), kind: z.literal('upload'), version: z.string().min(1).max(128), png: z.string() })
+  z.object({ v: z.literal(1), kind: z.literal('upload'), version: z.string().min(1), png: z.string() })
 ])
-const PNG_SIGNATURE = Buffer.from([137, 80, 78, 71, 13, 10, 26, 10])
-const PNG_DEPTHS: Partial<Record<number, readonly number[]>> = {
-  0: [1, 2, 4, 8, 16], 2: [8, 16], 3: [1, 2, 4, 8], 4: [8, 16], 6: [8, 16]
-}
+/** The signature, then the length and name of the header chunk. */
+const PNG_START = Buffer.from('\x89PNG\r\n\x1a\n\0\0\0\rIHDR', 'latin1')
 
 export type AvatarUpload = { kind: 'upload'; version: string; png: Buffer<ArrayBuffer> }
 
@@ -31,36 +28,10 @@ export function readAvatar(body: unknown): AvatarUpload | { kind: 'mascot' } | u
   return { kind: 'upload', png, version: createHash('sha256').update(data.version).digest('hex') }
 }
 
-/** Checks the PNG container and Slack's dimensions. Slack decodes the pixels. */
+/** No stricter than Orca's own check: it sends a picture refused here again every minute. Slack decodes it. */
 function slackPng(png: Buffer): boolean {
-  if (png.length < 33 || !png.subarray(0, 8).equals(PNG_SIGNATURE) || png.readUInt32BE(8) !== 13 ||
-      png.toString('latin1', 12, 16) !== 'IHDR') {
+  if (png.length < 24 || !png.subarray(0, 16).equals(PNG_START)) {
     return false
   }
-  const width = png.readUInt32BE(16)
-  const height = png.readUInt32BE(20)
-  if (width < 512 || width > 2000 || height < 512 || height > 2000 ||
-      !PNG_DEPTHS[png[25]!]?.includes(png[24]!) || png[26] !== 0 || png[27] !== 0 || png[28]! > 1) {
-    return false
-  }
-  let imageBytes = 0
-  for (let at = 8; at + 12 <= png.length;) {
-    const size = png.readUInt32BE(at)
-    const end = at + 8 + size
-    if (end + 4 > png.length || crc32(png.subarray(at + 4, end)) !== png.readUInt32BE(end)) {
-      return false
-    }
-    switch (png.toString('latin1', at + 4, at + 8)) {
-      case 'IHDR':
-        if (at !== 8) return false
-        break
-      case 'IDAT':
-        imageBytes += size
-        break
-      case 'IEND':
-        return size === 0 && imageBytes > 0 && end + 4 === png.length
-    }
-    at = end + 4
-  }
-  return false
+  return [png.readUInt32BE(16), png.readUInt32BE(20)].every((side) => side >= 512 && side <= 2000)
 }

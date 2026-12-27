@@ -297,6 +297,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
           return refusal(409, 'wrong_workspace')
         }
         store.setConnected(computer, bot.id, true)
+        connect?.connected(computer, bot.id)
         log('connected', { computer, bot: bot.id })
         return {
           status: 200,
