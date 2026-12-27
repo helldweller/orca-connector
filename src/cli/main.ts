@@ -2,6 +2,7 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
+import { createMetricsServer } from '../host/metrics.js'
 import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot, type SlackTokens } from '../slack/bot.js'
 import { SlackConnect } from '../slack/connect.js'
@@ -43,6 +44,7 @@ To try a bot without Slack:
   stop <conversation> --as <owner's id>
   show <bot id> [--conversation <id>]    deliveries, open prompts and replies
 
+For "serve", --metrics-port <port> (or $ORCA_CONNECTOR_METRICS_PORT) enables /metrics on a separate port.
 Every command takes --db <file> (default orca-connector.db, or $ORCA_CONNECTOR_DB). Slack tokens are kept
 beside it, in <file>.slack.json. Restart the server after "slack add" or "slack remove".`
 
@@ -59,6 +61,7 @@ async function run(): Promise<void> {
       db: { type: 'string', default: process.env.ORCA_CONNECTOR_DB ?? 'orca-connector.db' },
       host: { type: 'string', default: '127.0.0.1' },
       port: { type: 'string', default: '8787' },
+      'metrics-port': { type: 'string', default: process.env.ORCA_CONNECTOR_METRICS_PORT || undefined },
       'public-url': { type: 'string' },
       computer: { type: 'string' },
       owner: { type: 'string' },
@@ -135,9 +138,14 @@ async function run(): Promise<void> {
   const slack = new SlackStore(store)
   const tokenFile = new TokenFile(`${values.db}.slack.json`)
   if (command === 'serve') {
+    const metrics = values['metrics-port']
+    if (metrics !== undefined && (!/^\d+$/.test(metrics) || Number(metrics) > 65535)) {
+      throw new Refused('--metrics-port is an integer from 0 to 65535')
+    }
     serve(store, tokenFile, {
       host: values.host,
       port: Number(values.port),
+      metricsPort: metrics === undefined ? undefined : Number(metrics),
       publicUrl: values['public-url'],
       keepMs: number(values['keep-days'], '--keep-days') * 24 * 60 * 60_000,
       maxBytes: number(values['max-db-mb'], '--max-db-mb') * 1024 * 1024
@@ -253,13 +261,14 @@ const print = (value: unknown): void => console.log(JSON.stringify(value, null, 
 type ServeOptions = {
   host: string
   port: number
+  metricsPort: number | undefined
   publicUrl: string | undefined
   keepMs: number
   maxBytes: number
 }
 
 function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void {
-  const { host, port, publicUrl, keepMs, maxBytes } = options
+  const { host, port, metricsPort, publicUrl, keepMs, maxBytes } = options
   if (publicUrl !== undefined && !/^https?:\/\/[^/]/.test(URL.parse(publicUrl)?.href ?? '')) {
     throw new Refused('--public-url is an address such as https://connector.example.net')
   }
@@ -316,13 +325,15 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   }
   // A damaged file stops the server here.
   tokenFile.read()
+  const metrics = metricsPort === undefined ? undefined : createMetricsServer(store, bots)
   let timer: NodeJS.Timeout | undefined
-  server.on('error', (error: NodeJS.ErrnoException) => {
-    console.error(`cannot listen on ${host}:${port}: ${error.code}`)
-    process.exitCode = 1
-    store.close()
-  })
-  server.listen(port, host, () => {
+  const start = (): void => {
+    if (ending) {
+      return
+    }
+    if (metrics) {
+      log('metrics-listening', { host, port: (metrics.address() as AddressInfo).port })
+    }
     log('listening', { host, port: (server.address() as AddressInfo).port })
     // Only now: a second server on this port must not take the bots' messages.
     store.askHellos()
@@ -330,14 +341,33 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     timer = setInterval(upkeep, 60_000)
     connect.settle()
     Object.entries(tokenFile.read()).forEach(([botId, tokens]) => startBot(botId, tokens))
-  })
+  }
   const end = (): void => {
+    if (ending) {
+      return
+    }
     ending = true
     clearInterval(timer)
+    metrics?.close()
+    metrics?.closeAllConnections()
     void Promise.all([stop(), ...[...bots.values()].map((bot) => bot.stop())]).then(() => store.close())
   }
+  const listenFailed = (failedPort: number, error: NodeJS.ErrnoException): void => {
+    console.error(`cannot listen on ${host}:${failedPort}: ${error.code}`)
+    process.exitCode = 1
+    end()
+  }
+  metrics?.on('error', (error: NodeJS.ErrnoException) => listenFailed(metricsPort!, error))
+  server.on('error', (error: NodeJS.ErrnoException) => listenFailed(port, error))
   process.once('SIGTERM', end)
   process.once('SIGINT', end)
+  server.listen(port, host, () => {
+    if (metrics && !ending) {
+      metrics.listen(metricsPort!, host, start)
+    } else {
+      start()
+    }
+  })
 }
 
 try {
