@@ -28,6 +28,8 @@ const testId = (prefix: string, botId: string): string =>
 export const testAppId = (botId: string): string => testId('A', botId)
 export const testBotUserId = (botId: string): string => testId('U', botId)
 
+// A computer polls at least once a minute; one quiet for longer isn't working on anything we know of.
+export const COMPUTER_GONE_MS = 3 * 60_000
 const MAX_MESSAGE_CHARS = 40_000
 const NO_HASH = Buffer.alloc(32)
 const sha256 = (text: string): Buffer => createHash('sha256').update(text).digest()
@@ -148,7 +150,8 @@ export class Store extends Database {
     })
   }
 
-  /** The new revision ends a poll the computer already holds. */
+  /** The new revision ends a poll the computer already holds. The bots stay as they are, and whichever
+   *  computer uses the next token first takes the place of this one. */
   revokeToken(computer: string): void {
     const revoked = this.run(
       `UPDATE computers SET token_hash = NULL, hello_rev = hello_rev + 1
@@ -621,10 +624,18 @@ export class Store extends Database {
   hello(
     computerId: number,
     bots: readonly Pick<ConnectorBot, 'id' | 'agent' | 'members'>[] | undefined,
-    now: number
+    now: number,
+    host: string
   ): number {
     return this.tx(() => {
       if (bots) {
+        this.run(
+          `INSERT OR REPLACE INTO computer_hosts (computer_id, host, bots, token_hash)
+           SELECT id, ?, ?, token_hash FROM computers WHERE id = ?`,
+          host,
+          JSON.stringify(bots.map(({ id }) => id)),
+          computerId
+        )
         this.run(`UPDATE bots SET agent = NULL, members = '[]' WHERE computer_id = ?`, computerId)
         for (const bot of bots) {
           this.run(
@@ -646,6 +657,45 @@ export class Store extends Database {
         computerId
       )!.hello_rev
     })
+  }
+
+  /**
+   * The computer that has this token's connected bots, when a hello comes from another one; else null.
+   * Orca makes a bot's id at random and keeps it through restarts, updates and renames, so a hello that shares
+   * a bot with the last one is from the same computer. So is one from a host of the same name, as after a
+   * reinstall, but not while the first still polls. That the first is quiet proves nothing about a host of
+   * another name: the first may be asleep. `bots`: undefined when the hello leaves them out.
+   */
+  otherHost(
+    computerId: number,
+    bots: readonly Pick<ConnectorBot, 'id'>[] | undefined,
+    now: number,
+    host: string
+  ): { computer: string; host: string; sameName: boolean } | null {
+    const kept = this.get<{ name: string; seen_at: number; host: string; bots: string }>(
+      `SELECT name, seen_at, host, bots FROM computers JOIN computer_hosts h ON computer_id = id
+       WHERE id = ? AND h.token_hash = computers.token_hash`,
+      computerId
+    )
+    const working = this.all<{ id: string }>(
+      'SELECT id FROM bots WHERE computer_id = ? AND connected = 1 AND agent IS NOT NULL',
+      computerId
+    )
+    if (!kept || !working.length) {
+      return null
+    }
+    const sameName = kept.host === host
+    if (!bots) {
+      // Only the name can tell, and there may be none yet.
+      return sameName || !kept.host ? null : { computer: kept.name, host: kept.host, sameName }
+    }
+    // Until its first hello to this version, only its connected bots are known.
+    const known = new Set([...working.map(({ id }) => id), ...(JSON.parse(kept.bots) as string[])])
+    // Without any bots, it is the same computer after its last one was deleted or bots were turned off.
+    const same =
+      bots.some(({ id }) => known.has(id)) ||
+      (sameName && (!bots.length || kept.seen_at <= now - COMPUTER_GONE_MS))
+    return same ? null : { computer: kept.name, host: kept.host, sameName }
   }
 
   /** Has every computer say hello again. Only the answer to that tells it what this server takes, and after a

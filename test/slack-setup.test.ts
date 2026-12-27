@@ -222,5 +222,7 @@ test('from Slack to Orca and back, with the server killed on the way', { timeout
   await serve()
   await until('answered', () => slack.reactionsOn(asked).includes('white_check_mark'))
   await sleep(1_500)
+  // A kill while Slack was taking the status leaves it up until the server has looked for it, 5 seconds on.
+  await until('the status is gone', () => slack.posts(asked.ts).length === 1)
   assert.deepEqual(slack.posts(asked.ts), ['the answer'])
 })

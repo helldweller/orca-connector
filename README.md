@@ -95,7 +95,8 @@ cannot reach a server inside a VPN, so use the DNS-01 challenge. With your own C
 computer must trust it, for Orca's desktop app and for the browser. On Linux Orca reads
 `~/.pki/nssdb`: `certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n my-ca -i ca.crt`.
 
-**Colleagues.** Give each their own computer token.
+**Colleagues.** Give each their own token, and one for each computer they use. A token works on
+[one computer](#one-token-per-computer).
 
 ```sh
 orca-connector() {
@@ -132,6 +133,28 @@ orca-connector token issue desk </dev/null
 
 In Orca under **Settings → Bots → Your own connector server** for that computer, enable the server, enter
 its URL and the token, save and restart Orca.
+
+### One token per computer
+
+Issue a token for every computer. If a second computer uses a token whose computer has connected bots, the
+server refuses it, also while the first one is off. The first keeps working. The second shows why under
+**Your own connector server** and when you connect a bot to Slack, and the server logs `token-in-use` with
+both computers' names. **Check** tests only the address and the token, so it still says
+that the server took the token.
+
+Restarting, updating or renaming a computer changes nothing. If you reinstalled Orca and its bots are gone,
+the same computer gets in again under its old name after at most 3 minutes.
+
+To put another computer in the place of the first one, replace the token and enter the new one there:
+
+```sh
+orca-connector token revoke desk
+orca-connector token issue desk </dev/null
+```
+
+This disconnects the first computer. Its bots, their owners and their Slack apps stay on record under `desk`
+and work again on a computer that has the same bots. Give another person a token under a new name: under the
+old one they also get the bots of whoever had it before.
 
 ### From Orca
 
@@ -381,8 +404,9 @@ leaks, run `token revoke`, issue a replacement and update Orca.
   Guests, bots, deactivated accounts and external users are refused. Shared external channels and group
   DMs are refused. `slack limit` changes these limits without a restart. `--channel` replaces the whole
   list, so name every place at once: `--channel C0123ABCD --channel dm` keeps the channel and DMs.
-- Logs hold IDs and outcomes. Messages and replies are kept for 7 days (`--keep-days`) and old
-  data is pruned to stay within the database budget (`--max-db-mb`, default 500).
+- Logs hold IDs and outcomes, and computers' names when two use one token. Messages and replies are
+  kept for 7 days (`--keep-days`) and old data is pruned to stay within the database budget
+  (`--max-db-mb`, default 500).
 
 ## What the agent can do in Slack
 

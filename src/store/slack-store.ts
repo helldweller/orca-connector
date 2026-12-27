@@ -1,7 +1,7 @@
 // What the Slack side keeps: each bot's app, the messages Slack sent, and what is still to be shown there.
 import type { Prompt } from '../host/events.js'
 import { CONNECTOR_LIMITS } from '../contract/connector-limits.js'
-import { mayAsk, Refused, STOPPING, TURN, type SlackApp, type SlackSource, type Store } from './store.js'
+import { COMPUTER_GONE_MS, mayAsk, Refused, STOPPING, TURN, type SlackApp, type SlackSource, type Store } from './store.js'
 
 export type InboxMessage = {
   receivedAt: number
@@ -68,8 +68,6 @@ const THREAD = 'c.external_id AS externalId, c.channel, c.thread_ts AS threadTs'
 const PROMPT_KEY = `'prompt:' || p.id`
 // A request still going on: taken by its computer, not yet over.
 const RUNNING = `d.slack_ts IS NOT NULL AND d.ended IS NULL AND d.state IN ('received', 'done')`
-// A computer polls at least once a minute; one quiet for longer isn't working on anything we know of.
-const COMPUTER_GONE_MS = 3 * 60_000
 // Orca reports the end of every request; one that went quiet with no turn running was lost there.
 const LOST_AFTER_MS = 15 * 60_000
 // Longer than a missed message may still be asked, so one that was handled is never read as a new one.
