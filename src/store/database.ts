@@ -203,6 +203,7 @@ export class Database {
       }
       // A name can be set before the bot is registered. Older versions ignore this table.
       this.db.exec(`CREATE TABLE IF NOT EXISTS slack_bot_names (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT`)
+      this.db.exec(`CREATE TABLE IF NOT EXISTS slack_app_icons (app_id TEXT PRIMARY KEY, version TEXT NOT NULL) STRICT`)
       // Also whose direct messages a version without that column took in meanwhile.
       this.db.exec(`UPDATE conversations SET person = (SELECT author FROM deliveries d
         WHERE d.external_id = conversations.external_id ORDER BY d.rowid DESC LIMIT 1)

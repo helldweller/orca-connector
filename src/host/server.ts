@@ -13,6 +13,7 @@ import { ConnectorBotSlackAppRequestSchema } from '../contract/slack-bot-message
 import { SequenceSchema } from '../contract/wire-scalars.js'
 import { act, findMembers } from '../slack/actions.js'
 import { SlackError } from '../slack/api.js'
+import { AVATAR_REQUEST_BYTES, readAvatar } from '../slack/avatar.js'
 import type { SlackBot } from '../slack/bot.js'
 import type { SlackConnect } from '../slack/connect.js'
 import { TEST_TEAM_ID, testAppId, testBotUserId, type Bot, type Store } from '../store/store.js'
@@ -296,6 +297,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
           return refusal(409, 'wrong_workspace')
         }
         store.setConnected(computer, bot.id, true)
+        connect?.connected(computer, bot.id)
         log('connected', { computer, bot: bot.id })
         return {
           status: 200,
@@ -324,17 +326,31 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     if (bot === null && (!connect || store.bot(botId!))) {
       return UNKNOWN_BOT
     }
-    // A picture may be larger than the body limit, and there is nowhere to show it.
-    if (bot && request.method === 'PUT' && rest === 'avatar') {
-      return NO_CONTENT
+    const avatar = request.method === 'PUT' && rest === 'avatar'
+    if (avatar && !bot) {
+      return UNKNOWN_BOT
     }
-    const body = await readBody(request)
+    const body = await readBody(request, avatar ? AVATAR_REQUEST_BYTES : CONNECTOR_LIMITS.maxRequestBytes)
     // A body can take minutes to arrive, and the token may have been revoked meanwhile.
     if (store.authenticate(token) !== computer) {
       return INVALID_TOKEN
     }
     if (body === OVERSIZED) {
       return TOO_LARGE
+    }
+    if (avatar && botId !== undefined) {
+      const current = store.botOf(computer, botId)
+      if (!current) {
+        return UNKNOWN_BOT
+      }
+      const picture = readAvatar(body)
+      if (!picture) {
+        return INVALID
+      }
+      if (picture.kind === 'upload') {
+        connect?.setAvatar(computer, current, picture)
+      }
+      return NO_CONTENT
     }
     const asked = `${request.method} ${botId === undefined ? url.pathname : rest}`
     const connecting = await connect?.answer(computer, botId, asked, url.searchParams, body)
@@ -423,6 +439,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     stop: () =>
       new Promise((resolve) => {
         stopping = true
+        connect?.stopIcons()
         server.close(() => resolve())
         server.closeIdleConnections()
         setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS).unref()
@@ -468,17 +485,17 @@ function decoded(part: string): string {
 const OVERSIZED = Symbol('oversized')
 
 /** The request's JSON; undefined for none or unreadable, which every schema refuses. */
-async function readBody(request: IncomingMessage): Promise<unknown> {
+async function readBody(request: IncomingMessage, limit: number): Promise<unknown> {
   const chunks: Buffer[] = []
   let size = 0
   for await (const chunk of request as AsyncIterable<Buffer>) {
     size += chunk.length
     // The rest is still read, so the answer reaches a client that is still sending.
-    if (size <= CONNECTOR_LIMITS.maxRequestBytes) {
+    if (size <= limit) {
       chunks.push(chunk)
     }
   }
-  if (size > CONNECTOR_LIMITS.maxRequestBytes) {
+  if (size > limit) {
     return OVERSIZED
   }
   try {

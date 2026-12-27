@@ -151,8 +151,7 @@ test('the calls Orca makes on the side get answers it can live with', async (t) 
     ConnectorBotSlackMembersResponse
   )
   assert.deepEqual(members, { ok: true, value: { members: [], complete: true } })
-  // Larger than any other body may be.
-  const picture = { v: 1, kind: 'upload', version: '0', png: 'A'.repeat(2_000_000) }
+  const picture = { v: 1, kind: 'mascot', id: 'orca' }
   assert.ok((await orca.call('PUT', '/v1/connector/bots/bot-1/avatar', picture)).ok)
   const act = (verb: string) =>
     orca.call(

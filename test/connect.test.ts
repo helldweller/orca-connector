@@ -3,12 +3,15 @@ import assert from 'node:assert/strict'
 import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
+import { request } from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test, type TestContext } from 'node:test'
+import { setTimeout as sleep } from 'node:timers/promises'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
+import { crc32, deflateSync } from 'node:zlib'
 import * as z from 'zod'
 import { SlackBot } from '../src/slack/bot.js'
 import { SlackConnect } from '../src/slack/connect.js'
@@ -25,6 +28,8 @@ const REFRESH = 'xoxe-1-secret-refresh'
 const SECRETS = /xox[a-z]|xapp|secret/
 const Grant = z.object({ teamId: z.string() })
 const exec = promisify(execFile)
+const AVATAR = '/v1/connector/bots/new-bot/avatar'
+const SET_ICON = 'apps.icon.set'
 
 /** A bot as Orca's window sees it. */
 function windowOf(orca: FakeOrca, botId: string) {
@@ -66,6 +71,7 @@ async function start(t: TestContext, options: { name?: string } = {}) {
         now,
         publicUrl: () => address.url,
         apiUrl: slack.url,
+        iconRetryMs: 50,
         startBot: (botId, tokens) => {
           const pace = { tickMs: 5, paceMs: 0, landMs: 50, backoffMs: 20, readMs: 5 }
           const bot = new SlackBot({ store, botId, tokens, log, now, apiUrl: slack.url, ...pace })
@@ -110,6 +116,316 @@ async function start(t: TestContext, options: { name?: string } = {}) {
     }
   }
 }
+
+async function installed(t: TestContext) {
+  const setup = await start(t)
+  const { window, slack, land, orca } = setup
+  assert.deepEqual(await window.grant(), { teamId: TEAM })
+  assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
+  return {
+    ...setup,
+    upload: (body: object) => orca.call('PUT', AVATAR, body),
+    icons: () => slack.calls.filter(({ method }) => method === SET_ICON)
+  }
+}
+
+function picture(version: string, { width = 512, height = 512, shade = 0, level = 6 } = {}) {
+  const chunk = (type: string, data = Buffer.alloc(0)) => {
+    const bytes = Buffer.concat([Buffer.from(type), data])
+    const header = Buffer.alloc(4)
+    const checksum = Buffer.alloc(4)
+    header.writeUInt32BE(data.length)
+    checksum.writeUInt32BE(crc32(bytes))
+    return Buffer.concat([header, bytes, checksum])
+  }
+  const header = Buffer.alloc(13)
+  header.writeUInt32BE(width)
+  header.writeUInt32BE(height, 4)
+  header[8] = 8
+  header[9] = 6
+  const row = 1 + width * 4
+  const pixels = Buffer.alloc(row * height, shade)
+  for (let at = 0; at < pixels.length; at += row) pixels[at] = 0
+  const png = Buffer.concat([
+    Buffer.from('89504e470d0a1a0a', 'hex'),
+    chunk('IHDR', header),
+    chunk('IDAT', deflateSync(pixels, { level })),
+    chunk('IEND')
+  ]).toString('base64')
+  return { v: 1, kind: 'upload', version, png }
+}
+
+test('uploads a large avatar to the installed app and remembers its version across a restart', async (t) => {
+  const { slack, server, window, upload, icons, restart } = await installed(t)
+  const avatar = picture('first', { level: 0 })
+  assert.ok(avatar.png.length > 1024 * 1024)
+  const inFlight = Promise.withResolvers<void>()
+  slack.meanwhile(SET_ICON, () => inFlight.promise)
+  try {
+    assert.ok((await upload(avatar)).ok, 'Orca is answered while Slack is still waiting')
+    assert.ok((await upload(avatar)).ok)
+  } finally {
+    inFlight.resolve()
+  }
+  await until('icon recorded', () => server.logs.some((line) => line.includes('slack-icon-set')))
+  assert.equal(icons().length, 1)
+  const [call] = icons()
+  assert.deepEqual(call?.args, { app_id: APP })
+  assert.match(call!.token, /^xoxe\.xoxp-/)
+  assert.ok(call?.file?.equals(Buffer.from(avatar.png, 'base64')))
+  assert.ok(slack.icons.get(APP)?.equals(call.file!))
+  const logs = server.logs.join('\n')
+  assert.doesNotMatch(logs, SECRETS)
+  assert.ok(!logs.includes(avatar.png.slice(0, 40)))
+  for (const file of [server.path, `${server.path}-wal`]) {
+    const bytes = readFileSync(file)
+    assert.ok(!bytes.includes(call.token))
+    assert.ok(!bytes.includes(call.file!.subarray(0, 40)))
+    assert.ok(!bytes.includes(avatar.png.slice(0, 40)))
+  }
+
+  await restart()
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  assert.deepEqual(await window.grant(), { teamId: TEAM })
+  assert.ok((await upload(avatar)).ok)
+  assert.ok((await upload(picture('second', { shade: 255 }))).ok)
+  await until('next icon recorded', () => server.logs.filter((line) => line.includes('slack-icon-set')).length === 2)
+  assert.equal(icons().length, 2)
+  assert.ok(icons()[1]!.file?.equals(Buffer.from(picture('second', { shade: 255 }).png, 'base64')))
+})
+
+test('takes a mascot by ID and rejects avatar uploads that are no PNG of a size Slack takes', async (t) => {
+  const { upload, icons, orca } = await installed(t)
+  assert.ok((await upload({ v: 1, kind: 'mascot', id: 'orca' })).ok)
+  const avatar = picture('valid')
+  const invalid = [
+    { ...avatar, png: Buffer.from('not a PNG').toString('base64') },
+    { ...avatar, png: `${avatar.png}!` },
+    { ...avatar, png: Buffer.from(avatar.png, 'base64').subarray(0, 23).toString('base64') },
+    picture('small', { width: 511 }),
+    picture('large', { height: 2001 })
+  ]
+  for (const body of invalid) {
+    assert.partialDeepStrictEqual(await upload(body), { ok: false, status: 400, error: 'invalid_request' })
+  }
+  const large = 'A'.repeat(3 * 1024 * 1024)
+  assert.partialDeepStrictEqual(await upload({ ...avatar, png: large }), { ok: false, status: 413, error: 'request_too_large' })
+  assert.partialDeepStrictEqual(await orca.call('PUT', '/v1/connector/hello', { padding: large.slice(0, 1024 * 1024) }), {
+    ok: false, status: 413, error: 'request_too_large'
+  })
+  assert.equal(icons().length, 0)
+})
+
+test('keeps the newest avatar without a live grant and sends it when that computer renews the workspace', async (t) => {
+  const { server, slack, window, upload, icons } = await installed(t)
+  server.clock.ahead += 12 * 60 * 60_000
+  const newest = picture('newest', { shade: 127 })
+  assert.ok((await upload(picture('old'))).ok)
+  assert.ok((await upload(newest)).ok)
+  assert.ok(server.logs.some((line) => line.includes('no_live_configuration_token')))
+  const other = new FakeOrca(server.origin, server.store.issueToken('another'))
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  assert.deepEqual(await windowOf(other, 'new-bot').grant(), { teamId: TEAM })
+  slack.refreshTokens.set(REFRESH, 'U0OWNER@T0OTHER')
+  assert.deepEqual(await window.grant(), { teamId: 'T0OTHER' })
+  assert.equal(icons().length, 0)
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  assert.deepEqual(await window.grant(), { teamId: TEAM })
+  await until('latest icon applied', () => Boolean(slack.icons.get(APP)))
+  assert.equal(icons().length, 1)
+  assert.ok(slack.icons.get(APP)?.equals(Buffer.from(newest.png, 'base64')))
+})
+
+test('honors Retry-After and retries with the latest avatar', async (t) => {
+  const { slack, server, upload, icons } = await installed(t)
+  const newest = picture('newest', { shade: 255 })
+  let firstCall = 0
+  let retried = 0
+  slack.meanwhile(SET_ICON, () => { firstCall = performance.now() })
+  slack.failNext(SET_ICON, { status: 429, retryAfter: 1 })
+  assert.ok((await upload(picture('old'))).ok)
+  await until('Slack rate limit', () => server.logs.some((line) => line.includes('ratelimited')))
+  slack.meanwhile(SET_ICON, () => { retried = performance.now() })
+  assert.ok((await upload(newest)).ok)
+  await until('retried icon applied', () => Boolean(slack.icons.get(APP)))
+  assert.equal(icons().length, 2)
+  assert.ok(retried - firstCall >= 1_000)
+  assert.ok(slack.icons.get(APP)?.equals(Buffer.from(newest.png, 'base64')))
+})
+
+for (const [what, failure, code] of [
+  ['limited', { status: 429, retryAfter: 1 }, 'ratelimited'],
+  ['failing', { error: 'internal_error' }, 'internal_error']
+] as const) {
+  test(`stops retrying a repeatedly ${what} avatar until the token is renewed`, async (t) => {
+    const { slack, server, window, upload, icons } = await installed(t)
+    slack.failNext(SET_ICON, ...Array.from({ length: 3 }, () => failure))
+    assert.ok((await upload(picture(what))).ok)
+    await until('three failures', () => server.logs.filter((line) => line.includes(code)).length === 3)
+    await sleep(1_100)
+    assert.equal(icons().length, 3)
+    assert.equal(slack.icons.size, 0)
+    slack.refreshTokens.set(REFRESH, 'U0OWNER')
+    assert.deepEqual(await window.grant(), { teamId: TEAM })
+    await until('icon applied with the new token', () => slack.icons.has(APP))
+    assert.equal(icons().length, 4)
+  })
+}
+
+test('retries an icon after a passing failure or a lost connection', async (t) => {
+  const { slack, server, upload, icons } = await installed(t)
+  slack.failNext(SET_ICON, { error: 'service_unavailable' }, { hang: true })
+  const avatar = picture('retried')
+  assert.ok((await upload(avatar)).ok)
+  await until('icon recorded', () => server.logs.some((line) => line.includes('slack-icon-set')))
+  assert.equal(icons().length, 3)
+  assert.ok(slack.icons.get(APP)?.equals(Buffer.from(avatar.png, 'base64')))
+})
+
+test('puts the earlier avatar back when Slack took the next one and its answer was lost', async (t) => {
+  const { slack, server, upload } = await installed(t)
+  const [first, second] = [picture('first'), picture('second', { shade: 255 })]
+  const shows = ({ png }: { png: string }) => Boolean(slack.icons.get(APP)?.equals(Buffer.from(png, 'base64')))
+  assert.ok((await upload(first)).ok)
+  await until('icon recorded', () => server.logs.some((line) => line.includes('slack-icon-set')))
+  slack.failNext(SET_ICON, ...Array.from({ length: 3 }, () => ({ hang: true, after: true })))
+  assert.ok((await upload(second)).ok)
+  await until('three lost answers', () => server.logs.filter((line) => line.includes('unreachable')).length === 3)
+  assert.ok(shows(second))
+  assert.ok((await upload(first)).ok)
+  await until('first icon again', () => shows(first))
+})
+
+test('sets the last avatar on the new app of a bot connected again, also one sent in between', async (t) => {
+  const { slack, land, window, upload } = await installed(t)
+  const connect = async () => {
+    const { appId, authorizeUrl } = await window.link()
+    assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+    await until('icon of the new app', () => slack.icons.has(appId))
+    return { appId, png: slack.icons.get(appId)!.toString('base64') }
+  }
+  const [first, second] = [picture('first'), picture('second', { shade: 255 })]
+  assert.ok((await upload(first)).ok)
+  await until('first icon', () => slack.icons.has(APP))
+  assert.ok((await window.remove()).ok)
+  const again = await connect()
+  assert.notEqual(again.appId, APP)
+  assert.equal(again.png, first.png)
+  assert.ok((await window.remove()).ok)
+  assert.ok((await upload(second)).ok)
+  assert.equal((await connect()).png, second.png)
+})
+
+test('sets an avatar sent before Connect Slack on the app a bot was given by hand', async (t) => {
+  const { slack, server, orca, icons } = await installed(t)
+  const avatar = '/v1/connector/bots/bot-1/avatar'
+  new SlackStore(server.store).setApp('bot-1', { ...server.store.bot('new-bot')!.slack!, appId: 'A0HAND' })
+  slack.made.push({ id: 'A0HAND', clientId: '', secret: '', manifest: {} })
+  assert.ok((await orca.call('PUT', avatar, picture('early'))).ok)
+  assert.equal(icons().length, 0)
+  assert.ok((await windowOf(orca, 'bot-1').setUp()).ok)
+  await until('icon applied', () => slack.icons.has('A0HAND'))
+  assert.equal(icons().length, 1)
+})
+
+for (const gone of ['left Orca', 'moved to another computer']) {
+  test(`does not set the kept avatar once its bot ${gone}`, async (t) => {
+    const { slack, server, orca, land, window, upload, icons } = await installed(t)
+    assert.ok((await upload(picture('kept'))).ok)
+    await until('first icon', () => slack.icons.has(APP))
+    assert.ok((await window.remove()).ok)
+    let host = orca
+    if (gone === 'left Orca') {
+      const bot = orca.bots.pop()!
+      await orca.hello()
+      orca.bots.push(bot)
+    } else {
+      host = new FakeOrca(server.origin, server.store.issueToken('another'), [{ id: 'new-bot', members: [] }])
+      server.store.addBot('new-bot', 'another', 'U0OWNER')
+      slack.refreshTokens.set(REFRESH, 'U0OWNER')
+      assert.deepEqual(await windowOf(host, 'new-bot').grant(), { teamId: TEAM })
+    }
+    await host.hello()
+    const { authorizeUrl } = await windowOf(host, 'new-bot').link()
+    assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+    await sleep(200)
+    assert.equal(icons().length, 1)
+  })
+}
+
+test('Slack icon refusals leave the app and configuration grant usable, and are not tried again', async (t) => {
+  const { slack, server, orca, window, upload, icons } = await installed(t)
+  const refusals = ['not_allowed_token_type', 'invalid_icon_size', 'invalid_auth']
+  slack.failNext(SET_ICON, ...refusals.map((error) => ({ error })))
+  for (const code of refusals) {
+    assert.ok((await upload(picture(code))).ok)
+    await until(`logged ${code}`, () => server.logs.some((line) => line.includes(`"code":"${code}"`)))
+    assert.equal((await window.state()).state, 'installed')
+    assert.ok(server.store.bot('new-bot')?.connected)
+  }
+  orca.bots.push({ id: 'second-bot', members: [] })
+  await orca.hello()
+  assert.notEqual((await windowOf(orca, 'second-bot').link()).appId, APP)
+  await sleep(200)
+  assert.equal(icons().length, 3)
+  assert.equal(slack.icons.size, 0)
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  assert.deepEqual(await window.grant(), { teamId: TEAM })
+  await until('icon applied with the new token', () => slack.icons.has(APP))
+  assert.equal(icons().length, 4)
+})
+
+test('a revoked configuration token waits for renewal without disconnecting the bot', async (t) => {
+  const { slack, server, window, upload, icons } = await installed(t)
+  slack.failNext(SET_ICON, { error: 'token_revoked' })
+  assert.ok((await upload(picture('revoked'))).ok)
+  await until('grant missing', () => server.logs.some((line) => line.includes('no_live_configuration_token')))
+  assert.equal((await window.state()).state, 'installed')
+  assert.equal(icons().length, 1)
+  slack.refreshTokens.set(REFRESH, 'U0OWNER')
+  assert.deepEqual(await window.grant(), { teamId: TEAM })
+  await until('renewed icon applied', () => Boolean(slack.icons.get(APP)))
+  assert.notEqual(icons()[0]!.token, icons()[1]!.token)
+})
+
+for (const removed of ['from Orca', 'from Slack']) {
+  test(`drops a waiting avatar when the bot is removed ${removed}`, async (t) => {
+    const { slack, server, orca, window, upload, icons } = await installed(t)
+    slack.failNext(SET_ICON, { status: 429, retryAfter: 1 })
+    assert.ok((await upload(picture('removed'))).ok)
+    await until('Slack rate limit', () => server.logs.some((line) => line.includes('ratelimited')))
+    if (removed === 'from Orca') {
+      orca.bots.pop()
+      await orca.hello()
+    } else {
+      assert.ok((await window.remove()).ok)
+    }
+    await sleep(1_100)
+    assert.equal(icons().length, 1)
+    assert.equal(slack.icons.size, 0)
+  })
+}
+
+test('checks computer ownership before an avatar upload and authenticates again after reading it', async (t) => {
+  const { server, icons } = await installed(t)
+  const avatar = picture('other')
+  const other = new FakeOrca(server.origin, server.store.issueToken('another'))
+  assert.partialDeepStrictEqual(await other.call('PUT', AVATAR, avatar), { ok: false, status: 404, error: 'unknown_bot' })
+
+  const req = request(server.origin + AVATAR, {
+    method: 'PUT', headers: { authorization: `Bearer ${server.token}`, expect: '100-continue' }
+  })
+  const response = once(req, 'response')
+  const reading = once(req, 'continue')
+  req.flushHeaders()
+  await reading
+  server.store.revokeToken('desk')
+  req.end(JSON.stringify(avatar))
+  const [answer] = await response
+  assert.equal(answer.statusCode, 401)
+  answer.resume()
+  assert.equal(icons().length, 0)
+})
 
 test('connects a bot nobody added: the token, the app, the approval, and it answers', async (t) => {
   const { slack, server, orca, land, window, bots, kept } = await start(t)
@@ -208,15 +524,17 @@ test('taken away in Orca, the bot stops at once, its tokens are gone, and it can
 })
 
 test('two windows at once: when the first loses the answer of Slack, the second makes no other app', async (t) => {
-  const { slack, window } = await start(t)
+  const { slack, server, window } = await start(t)
   await window.grant()
   slack.failNext('apps.manifest.create', { after: true, hang: true })
   const gate = Promise.withResolvers<void>()
   slack.meanwhile('apps.manifest.create', () => gate.promise)
   const first = window.setUp()
   await until('asked', () => slack.callsTo('apps.manifest.create').length === 1)
+  // Once before a request's body is read and once after, right before it is answered.
+  const checks = t.mock.method(server.store, 'authenticate')
   const second = window.setUp()
-  await window.state()
+  await until('the second request arrived', () => checks.mock.callCount() === 2)
   gate.resolve()
   const errors = (await Promise.all([first, second])).map((answer) => !answer.ok && answer.error)
   assert.deepEqual([errors, slack.made.length], [['slack_unavailable', 'slack_unavailable'], 1])
