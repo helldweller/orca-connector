@@ -20,6 +20,8 @@ export type SocketOptions = {
   keep: (payload: SlackAnswer) => void
   /** Slack said hello on a new connection. Called before any event of it is kept. */
   connected: () => void
+  /** Whether a socket that said hello is still usable, including during replacement. */
+  connectionChanged: (alive: boolean) => void
   log: (event: string, facts: Record<string, string | number | undefined>) => void
   signal: AbortSignal
   silentForMs?: number
@@ -29,21 +31,31 @@ export type SocketOptions = {
 /** Stays connected until `signal` ends. Slack asks for a new connection every few hours: it is opened
  *  before the old one is let go. */
 export async function runSocket(options: SocketOptions): Promise<void> {
-  const { open, log, signal, backoffMs = 1_000 } = options
+  const { open, connectionChanged, log, signal, backoffMs = 1_000 } = options
   let failures = 0
   let old: Connection | null = null
   while (!signal.aborted) {
     let wait = 0
     try {
-      const next = new Connection(await open(), options)
+      const url = await open()
+      if (signal.aborted) {
+        break
+      }
+      const next = new Connection(url, options, (lost) => {
+        if (old === lost) {
+          connectionChanged(false)
+        }
+      })
       try {
         await next.ready
       } catch (error) {
         next.close()
         throw error
       }
-      old?.close()
+      const previous = old
       old = next
+      connectionChanged(true)
+      previous?.close()
       log('slack-connected', { app: options.appId })
       const since = Date.now()
       const reason = await next.over
@@ -107,20 +119,23 @@ class Connection {
     }
   }
 
-  constructor(url: string, options: SocketOptions) {
+  constructor(url: string, options: SocketOptions, lost: (connection: Connection) => void) {
     const { appId, keep, connected, log, signal, silentForMs = SILENT_FOR_MS } = options
     const hello = Promise.withResolvers<void>()
     const over = Promise.withResolvers<string>()
     this.ready = hello.promise
     this.over = over.promise
     const end = (reason: string): void => {
+      if (reason !== 'refresh') {
+        lost(this)
+      }
       hello.reject(new Error(reason))
       over.resolve(reason)
     }
     this.stopped = () => end('stopped')
     this.signal = signal
-    signal.addEventListener('abort', this.stopped)
     this.socket = new WebSocket(url)
+    signal.addEventListener('abort', this.stopped)
     const helloTimer = setTimeout(() => end('no_hello'), HELLO_WITHIN_MS)
     hello.promise.catch(() => {}).finally(() => clearTimeout(helloTimer))
     subscribe(PING, this.onPing)

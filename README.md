@@ -259,6 +259,25 @@ can use the local test commands, which trust the supplied `--as` ID.
 Follow `docker compose logs -f connector`, or read the native server's terminal. If `slack-error`
 reports `missing_scope`, add the scope named in `needed` and reinstall the Slack app.
 
+### Slack connection metrics
+
+Metrics are off by default. Use `serve --metrics-port 9464` or `ORCA_CONNECTOR_METRICS_PORT=9464`
+to enable unauthenticated Prometheus scraping at `/metrics` on a separate port at the same bind address.
+Each bot with a Slack app reports 1 while its socket is alive and 0 otherwise.
+To allow scraping on Kubernetes, follow the [deployment guide](deploy/README.md#scrape-metrics-on-kubernetes).
+
+```yaml
+groups:
+  - name: orca-connector
+    rules:
+      - alert: OrcaConnectorSlackDisconnected
+        expr: orca_connector_slack_connected == 0
+        for: 5m
+      - alert: OrcaConnectorSlackMetricsMissing
+        expr: absent(orca_connector_slack_connected{job="orca-connector"})
+        for: 5m
+```
+
 ### Update
 
 The stopped volume's archive contains private Slack tokens and messages. Keep it private.
