@@ -10,7 +10,16 @@ export const BOT = 'U0BOT'
 export const CHANNEL = 'C0ROOM'
 
 export type Message = { channel: string; ts: string; user: string; text: string; thread_ts?: string; [more: string]: unknown }
-type Failure = { status?: number; error?: string; needed?: string; errors?: object[]; retryAfter?: number; after?: boolean; hang?: boolean }
+type Failure = {
+  status?: number
+  error?: string
+  needed?: string
+  errors?: unknown
+  response_metadata?: object
+  retryAfter?: number
+  after?: boolean
+  hang?: boolean
+}
 
 const member = (id: string, more: object = {}) => ({
   id,
@@ -262,7 +271,9 @@ export class FakeSlack {
       request.socket.destroy()
       return
     }
-    const answer = failure ? { ok: false, error: failure.error, needed: failure.needed, errors: failure.errors } : this.handle(method, args, authorization)
+    const answer = failure
+      ? { ok: false, error: failure.error, needed: failure.needed, errors: failure.errors, response_metadata: failure.response_metadata }
+      : this.handle(method, args, authorization)
     response.statusCode = failure?.status ?? 200
     if (failure?.retryAfter) {
       response.setHeader('retry-after', String(failure.retryAfter))
@@ -299,8 +310,15 @@ export class FakeSlack {
         if (!this.configTokens.has(authorization)) {
           return no('invalid_auth')
         }
+        const manifest = JSON.parse(args.manifest!)
+        if (!/[a-z0-9]/i.test(manifest.features.bot_user.display_name.slice(0, 21))) {
+          return {
+            ...no('invalid_manifest'),
+            errors: [{ message: 'Invalid app bot name', pointer: '/features/bot_user/display_name' }]
+          }
+        }
         const id = this.made.length ? `${APP}${this.made.length}` : APP
-        const app = { id, clientId: `1.${id}`, secret: `secret-client-${id}`, manifest: JSON.parse(args.manifest!) }
+        const app = { id, clientId: `1.${id}`, secret: `secret-client-${id}`, manifest }
         this.made.push(app)
         const credentials = { client_id: app.clientId, client_secret: app.secret, signing_secret: 'secret-signing' }
         return { ok: true, app_id: id, credentials, ...(args.generate_app_token === 'true' ? { app_token: 'xapp-secret-app' } : {}) }

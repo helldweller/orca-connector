@@ -146,6 +146,8 @@ export type PendingApp = {
   userId: string
   /** The bot's, for the page they land on. */
   name: string
+  /** The bot user's name when the Slack app was made. */
+  displayName?: string
   /** The return address the app was made with. */
   redirectUri: string
   /** Null from before Slack is asked to make it until its answer is kept: there may be one or not. */

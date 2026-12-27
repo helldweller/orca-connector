@@ -1,6 +1,6 @@
 // Connect Slack in Orca, from the configuration token to the bot that answers.
 import assert from 'node:assert/strict'
-import { type ChildProcess, spawn } from 'node:child_process'
+import { type ChildProcess, execFile, spawn } from 'node:child_process'
 import { once } from 'node:events'
 import { existsSync, mkdtempSync, readFileSync, rmSync, statSync } from 'node:fs'
 import { tmpdir } from 'node:os'
@@ -8,6 +8,7 @@ import { join } from 'node:path'
 import { createInterface } from 'node:readline'
 import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
+import { promisify } from 'node:util'
 import * as z from 'zod'
 import { SlackBot } from '../src/slack/bot.js'
 import { SlackConnect } from '../src/slack/connect.js'
@@ -23,6 +24,7 @@ import { TOKENS, until } from './slack-harness.js'
 const REFRESH = 'xoxe-1-secret-refresh'
 const SECRETS = /xox[a-z]|xapp|secret/
 const Grant = z.object({ teamId: z.string() })
+const exec = promisify(execFile)
 
 /** A bot as Orca's window sees it. */
 function windowOf(orca: FakeOrca, botId: string) {
@@ -360,6 +362,42 @@ test('Slack refuses the return address: Orca says so with what to do, and an HTT
   assert.deepEqual([appId, slack.made.length], [APP, 1])
   assert.equal(new URL(authorizeUrl).searchParams.get('redirect_uri'), 'https://connector.example.net/slack/oauth/callback')
   assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+})
+
+test('Orca shows the reasons Slack gives for an invalid manifest and logs only its field paths', async (t) => {
+  const { slack, server, window } = await start(t)
+  await window.grant()
+  const pointer = '/features/bot_user/display_name'
+  slack.failNext('apps.manifest.create', {
+    error: 'invalid_manifest',
+    errors: [null, { message: '  ' }, 'Invalid app name', { pointer, message: 'Name is reserved' }, {
+      pointer: '/xoxp-secret-token', message: 'Invalid quoted value xoxp-secret-token'
+    }],
+    response_metadata: { messages: ['[ERROR] Check the app settings'] }
+  })
+  const refused = await window.setUp()
+  assert.ok(!refused.ok)
+  assert.equal(refused.error, 'slack_refused')
+  assert.equal(refused.message, `Invalid app name; ${pointer}: Name is reserved; Invalid quoted value xoxp-secret-token; [ERROR] Check the app settings`)
+  assert.deepEqual(JSON.parse(server.logs.at(-1)!), {
+    event: 'slack-error', method: 'apps.manifest.create', code: 'invalid_manifest', pointers: pointer
+  })
+})
+
+test('Orca tells the owner how to check a manifest when Slack gives no readable details', async (t) => {
+  const { slack, server, window } = await start(t)
+  await window.grant()
+  slack.failNext('apps.manifest.create', {
+    error: 'invalid_manifest', errors: { detail: 'xoxp-secret-token' }, response_metadata: { messages: [null, ' '] }
+  })
+  const refused = await window.setUp()
+  assert.ok(!refused.ok)
+  assert.equal(refused.error, 'slack_refused')
+  assert.match(refused.message!, /Slack gave no details.*From a manifest/)
+  assert.deepEqual(JSON.parse(server.logs.at(-1)!), {
+    event: 'slack-error', method: 'apps.manifest.create', code: 'invalid_manifest',
+    responseFields: 'ok,error,errors,response_metadata'
+  })
 })
 
 test('an app deleted in Slack is made again when its address changes', async (t) => {
@@ -727,6 +765,17 @@ test('the manifest is the file, with a name that fits, whatever the bot is calle
   assert.equal(shortName('\u200b', 35), 'Orca bot')
   assert.equal(shortName('🐋'.repeat(40), 35), '🐋'.repeat(17))
 
+  for (const [name, expected] of [
+    ['Équipe Café', 'Equipe Cafe'],
+    ['🐋助手', 'Orca bot'],
+    ['_.-🦉', 'Orca bot'],
+    ['_'.repeat(21) + 'Latin', 'Orca bot'],
+    ['助手42', '42'],
+    ['щ'.repeat(30), 'shch'.repeat(20)]
+  ] as const) {
+    assert.equal(JSON.parse(file.of(name, 'https://x.example')).features.bot_user.display_name, expected)
+  }
+
   const name = `</p><script>alert(1)</script>", "x": "${'y'.repeat(60)}`
   const { slack, window, land } = await start(t, { name })
   await window.grant()
@@ -738,7 +787,55 @@ test('the manifest is the file, with a name that fits, whatever the bot is calle
   assert.match(page, /&#60;script/)
 })
 
+test('Connect Slack keeps the Cyrillic app name and creates the bot user with a Latin name', async (t) => {
+  const name = 'Исследователь'
+  const { slack, window } = await start(t, { name })
+  await window.grant()
+  await window.link()
+  const { display_information, features } = slack.made[0]!.manifest
+  assert.equal(display_information.name, name)
+  assert.equal(features.bot_user.display_name, 'Issledovatel')
+})
+
 const MAIN = fileURLToPath(new URL('../src/cli/main.js', import.meta.url))
+
+test('slack name works for an unknown bot and survives removing its Slack app in Orca', async (t) => {
+  const { address, land, orca, server, slack } = await start(t)
+  const botId = 'future-bot'
+  const name = 'Исследователь'
+  const setName = (displayName: string) => exec(process.execPath, [
+    MAIN, 'slack', 'name', botId, displayName, '--db', server.path
+  ])
+  await setName('Researcher')
+  for (const bad of [name, '..._', '!Researcher', 'x'.repeat(81), '_'.repeat(21) + 'x']) {
+    await assert.rejects(setName(bad), /Slack name of up to 80 characters/)
+  }
+  assert.equal(server.store.bot(botId), null)
+  assert.equal(slack.calls.length, 0)
+
+  orca.bots.push({ id: botId, name, members: [] })
+  await orca.hello()
+  const window = windowOf(orca, botId)
+  await window.grant()
+  await window.link()
+  const first = slack.made[0]!
+  assert.equal(first.manifest.display_information.name, name)
+  assert.equal(first.manifest.features.bot_user.display_name, 'Researcher')
+
+  await setName('Lead Researcher_2')
+  address.url = 'https://connector.example.net'
+  const updated = await window.link()
+  assert.equal(updated.appId, first.id)
+  assert.equal(slack.callsTo('apps.manifest.update').length, 1)
+  assert.equal(first.manifest.features.bot_user.display_name, 'Researcher')
+  assert.equal((await land(slack.approve(updated.authorizeUrl))).status, 200)
+  assert.ok((await window.remove(TEAM)).ok)
+
+  const replacement = await window.link()
+  assert.notEqual(replacement.appId, first.id)
+  assert.equal(slack.made[1]!.manifest.features.bot_user.display_name, 'Lead Researcher_2')
+})
+
 // Kills the server right before or after it replaces the token file: `install` with a bot's new tokens,
 // `remove` without them.
 const FAULT = `data:text/javascript,${encodeURIComponent(`

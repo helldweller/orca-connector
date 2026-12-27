@@ -142,6 +142,11 @@ its URL and the token, save and restart Orca.
    browser comes back to the connector server, and the bot starts without a restart.
 3. Invite the bot to a channel (`/invite @Your bot`) or send it a direct message.
 
+The bot's Slack @name uses Latin letters and can include digits. To rename it after installation, open
+the app's settings under **Tools & settings → Manage apps** in Slack and edit the [bot user](https://docs.slack.dev/concepts/app-design/#bot-names).
+Run `orca-connector slack name <bot-id> Researcher` on the connector host to set the name for the next
+Slack app Orca creates for that bot.
+
 **Whose bot it is.** A bot keeps its owner and workspace, also after it is removed from Slack. Only that
 person can connect it again, in that workspace. Once a computer has a bot with an owner, new bots there can
 be connected only by someone who already owns one of its bots. Anyone else is refused before an app is made.

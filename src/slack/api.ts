@@ -1,4 +1,4 @@
-// Slack's Web API, as far as a bot needs it. Errors carry only Slack's code, never what was sent.
+// Slack's Web API, as far as a bot needs it. Only SlackError.facts is for logs.
 
 const TIMEOUT_MS = 15_000
 // No timer runs much longer.
@@ -27,14 +27,15 @@ export class SlackError extends Error {
     /** The permissions Slack says the app lacks. */
     readonly needed?: string,
     /** What Slack finds wrong with a manifest, and where in it. It may quote it, so it isn't for the log. */
-    readonly problems: readonly string[] = []
+    readonly problems: readonly string[] = [],
+    private readonly manifestFacts?: { pointers?: string; responseFields?: string }
   ) {
     super(`${method}: ${code}`)
   }
 
   /** What the log may say of it. */
-  get facts(): { method: string; code: string; needed: string | undefined } {
-    return { method: this.method, code: this.code, needed: this.needed }
+  get facts() {
+    return { method: this.method, code: this.code, needed: this.needed, ...this.manifestFacts }
   }
 
   /** No call can work until someone sees to the token. */
@@ -113,7 +114,16 @@ export function slackApi(
     const code =
       typeof answer.error !== 'string' ? `http_${response.status}` : /^\w{1,64}$/.test(answer.error) ? answer.error : 'unknown_error'
     const unsure = response.status >= 500 || UNSURE.has(code) || !answer.error
-    throw new SlackError(method, code, unsure, 0, scopeNames(answer.needed), problemsIn(answer.errors))
+    const needed = scopeNames(answer.needed)
+    if (method.startsWith('apps.manifest.')) {
+      const { problems, pointers } = manifestProblems(answer.errors, answer.response_metadata?.messages)
+      const responseFields = problems.length ? undefined : Object.keys(answer).filter((key) => /^[a-z][a-z0-9_]{0,63}$/.test(key))
+      throw new SlackError(method, code, unsure, 0, needed, problems, {
+        ...(pointers.length ? { pointers: pointers.join(',') } : {}),
+        ...(responseFields ? { responseFields: responseFields.join(',') } : {})
+      })
+    }
+    throw new SlackError(method, code, unsure, 0, needed)
   }
 }
 
@@ -123,9 +133,25 @@ function scopeNames(needed: unknown): string | undefined {
   return names.filter((name) => /^[a-z_.]{1,40}:[a-z_.:]{1,40}$/.test(name)).slice(0, 10).join(',') || undefined
 }
 
-/** As `where: what`, such as `/oauth_config/redirect_urls/0: ...`. */
-function problemsIn(errors: unknown): string[] {
-  return (Array.isArray(errors) ? errors : []).slice(0, 5).flatMap((each: { message?: unknown; pointer?: unknown }) =>
-    typeof each?.message === 'string' ? `${typeof each.pointer === 'string' ? `${each.pointer}: ` : ''}${each.message}` : []
-  )
+/** Messages can quote the manifest. Log only separate pointers shaped like manifest keys and indexes. */
+function manifestProblems(errors: unknown, messages: unknown) {
+  const problems: string[] = []
+  const pointers = new Set<string>()
+  for (const source of [errors, messages]) {
+    const entries: unknown[] = Array.isArray(source) ? source : [source]
+    for (const entry of entries) {
+      const { message, pointer } = (entry ?? {}) as { message?: unknown; pointer?: unknown }
+      const text = typeof entry === 'string' ? entry.trim() : typeof message === 'string' ? message.trim() : ''
+      const where = typeof pointer === 'string' && pointer.length <= 160 && /^(?:\/(?:[a-z_][a-z0-9_]*|[0-9]+))+$/.test(pointer)
+        ? pointer
+        : undefined
+      if (where && pointers.size < 5) {
+        pointers.add(where)
+      }
+      if (text && problems.length < 5) {
+        problems.push(where ? `${where}: ${text}` : text)
+      }
+    }
+  }
+  return { problems, pointers: [...pointers] }
 }

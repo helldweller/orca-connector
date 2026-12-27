@@ -5,6 +5,7 @@ import { parseArgs } from 'node:util'
 import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot, type SlackTokens } from '../slack/bot.js'
 import { SlackConnect } from '../slack/connect.js'
+import { validSlackBotName } from '../slack/manifest.js'
 import { checkChannels, checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
 import { SlackStore } from '../store/slack-store.js'
 import { NewerDatabase } from '../store/database.js'
@@ -15,6 +16,7 @@ const USAGE = `orca-connector: an unofficial connector server for Orca
   serve [--host 127.0.0.1] [--port 8787] [--public-url <url>] [--keep-days 7] [--max-db-mb 500]
   token issue <computer>                 make a computer's token; it is shown once
   token revoke <computer>
+  slack name <bot id> <name>            set the bot user's name for the next Slack app Orca makes
   slack limit <bot id> [limits]          change who may ask and where, at once; prints the result
     --only-owner                         only the bot's owner may ask
     --allow-listed                       the people Orca lists for the bot may ask too
@@ -176,6 +178,18 @@ async function run(): Promise<void> {
         })
         print({ ...app, ...limits, notPermitted: missing })
         console.error('Restart the server, then finish Connect Slack for the bot in Orca.')
+        break
+      }
+      case 'slack name': {
+        const botId = need(args[0], 'a bot id')
+        const name = args[1] ?? ''
+        if (args.length > 2 || !validSlackBotName(name)) {
+          throw new Refused(
+            'Give one Slack name of up to 80 characters using Latin letters, digits, spaces, hyphens, underscores or periods. ' +
+            'Put a letter or digit within the first 21 characters and quote names with spaces.'
+          )
+        }
+        slack.setBotName(botId, name)
         break
       }
       case 'slack limit': {
