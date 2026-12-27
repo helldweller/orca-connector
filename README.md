@@ -153,8 +153,8 @@ orca-connector token issue desk </dev/null
 ```
 
 This disconnects the first computer. Its bots, their owners and their Slack apps stay on record under `desk`
-and work again on a computer that has the same bots. To give a computer its own token instead, issue one
-under another name.
+and work again on a computer that has the same bots. Give another person a token under a new name: under the
+old one they also get the bots of whoever had it before.
 
 ### From Orca
 

@@ -21,6 +21,8 @@ export class FakeOrca {
   helloRev = 0
   features: string[] = []
   hostName = 'example'
+  /** As Orca with more than 20 bots, until it knows what the server takes. */
+  leavesBotsOut = false
   orcaVersion = '1.4.323'
   private seq = 0
   private turn = 1_800_000_000_000
@@ -59,7 +61,7 @@ export class FakeOrca {
         promptKinds: ['approval', 'question'],
         features: ['answer', 'cancel', 'reply', 'replies.outbox'],
         sources: ['slack'],
-        bots: this.bots.map((bot) => ({
+        bots: this.leavesBotsOut ? undefined : this.bots.map((bot) => ({
           name: 'Reviewer',
           agent: 'claude',
           paused: false,

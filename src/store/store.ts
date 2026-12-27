@@ -153,17 +153,14 @@ export class Store extends Database {
   /** The new revision ends a poll the computer already holds. The bots stay as they are, and whichever
    *  computer uses the next token first takes the place of this one. */
   revokeToken(computer: string): void {
-    this.tx(() => {
-      const revoked = this.get<{ id: number }>(
-        `UPDATE computers SET token_hash = NULL, hello_rev = hello_rev + 1
-         WHERE name = ? AND token_hash IS NOT NULL RETURNING id`,
-        computer
-      )
-      if (!revoked) {
-        throw new Refused(`${computer} has no token`)
-      }
-      this.setHost(revoked.id, '', [])
-    })
+    const revoked = this.run(
+      `UPDATE computers SET token_hash = NULL, hello_rev = hello_rev + 1
+       WHERE name = ? AND token_hash IS NOT NULL`,
+      computer
+    )
+    if (!revoked) {
+      throw new Refused(`${computer} has no token`)
+    }
   }
 
   /** Adds a bot, or changes its owner or computer. Its owner may then connect it to any
@@ -632,7 +629,13 @@ export class Store extends Database {
   ): number {
     return this.tx(() => {
       if (bots) {
-        this.setHost(computerId, host, bots)
+        this.run(
+          `INSERT OR REPLACE INTO computer_hosts (computer_id, host, bots, token_hash)
+           SELECT id, ?, ?, token_hash FROM computers WHERE id = ?`,
+          host,
+          JSON.stringify(bots.map(({ id }) => id)),
+          computerId
+        )
         this.run(`UPDATE bots SET agent = NULL, members = '[]' WHERE computer_id = ?`, computerId)
         for (const bot of bots) {
           this.run(
@@ -656,47 +659,43 @@ export class Store extends Database {
     })
   }
 
-  private setHost(computerId: number, host: string, bots: readonly Pick<ConnectorBot, 'id'>[]): void {
-    this.run(
-      'INSERT OR REPLACE INTO computer_hosts (computer_id, host, bots) VALUES (?, ?, ?)',
-      computerId,
-      host,
-      JSON.stringify(bots.map(({ id }) => id))
-    )
-  }
-
   /**
    * The computer that has this token's connected bots, when a hello comes from another one; else null.
    * Orca makes a bot's id at random and keeps it through restarts, updates and renames, so a hello that shares
    * a bot with the last one is from the same computer. So is one from a host of the same name, as after a
    * reinstall, but not while the first still polls. That the first is quiet proves nothing about a host of
-   * another name: the first may be asleep.
+   * another name: the first may be asleep. `bots`: undefined when the hello leaves them out.
    */
   otherHost(
     computerId: number,
-    bots: readonly Pick<ConnectorBot, 'id'>[],
+    bots: readonly Pick<ConnectorBot, 'id'>[] | undefined,
     now: number,
     host: string
-  ): { computer: string; host: string | null; sameName: boolean } | null {
+  ): { computer: string; host: string; sameName: boolean } | null {
+    const kept = this.get<{ name: string; seen_at: number; host: string; bots: string }>(
+      `SELECT name, seen_at, host, bots FROM computers JOIN computer_hosts h ON computer_id = id
+       WHERE id = ? AND h.token_hash = computers.token_hash`,
+      computerId
+    )
     const working = this.all<{ id: string }>(
       'SELECT id FROM bots WHERE computer_id = ? AND connected = 1 AND agent IS NOT NULL',
       computerId
     )
-    const kept = this.get<{ name: string; seen_at: number; host: string | null; bots: string | null }>(
-      'SELECT name, seen_at, host, bots FROM computers LEFT JOIN computer_hosts ON computer_id = id WHERE id = ?',
-      computerId
-    )!
-    // Until its first hello to this version, only its connected bots are known.
-    const known = new Set([...working.map(({ id }) => id), ...(JSON.parse(kept.bots ?? '[]') as string[])])
-    if (!working.length || bots.some(({ id }) => known.has(id))) {
+    if (!kept || !working.length) {
       return null
     }
     const sameName = kept.host === host
-    // Without any bots, it is the same computer after its last one was deleted or bots were turned off.
-    if (kept.host === '' || (sameName && (!bots.length || kept.seen_at <= now - COMPUTER_GONE_MS))) {
-      return null
+    if (!bots) {
+      // Only the name can tell, and there may be none yet.
+      return sameName || !kept.host ? null : { computer: kept.name, host: kept.host, sameName }
     }
-    return { computer: kept.name, host: kept.host, sameName }
+    // Until its first hello to this version, only its connected bots are known.
+    const known = new Set([...working.map(({ id }) => id), ...(JSON.parse(kept.bots) as string[])])
+    // Without any bots, it is the same computer after its last one was deleted or bots were turned off.
+    const same =
+      bots.some(({ id }) => known.has(id)) ||
+      (sameName && (!bots.length || kept.seen_at <= now - COMPUTER_GONE_MS))
+    return same ? null : { computer: kept.name, host: kept.host, sameName }
   }
 
   /** Has every computer say hello again. Only the answer to that tells it what this server takes, and after a

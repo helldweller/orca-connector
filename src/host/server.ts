@@ -43,6 +43,8 @@ const MAX_EVENTS = 5_000
 // Orca puts no bound on what an agent posts. This holds a 32 KB answer with thirty review notes folded in.
 const MAX_REPLY_BYTES = 128 * 1024
 const STOP_GRACE_MS = 3_000
+// Refused computers whose refusal is kept, the latest ones.
+const MAX_IN_USE = 100
 
 const HelloBot = ConnectorBotSchema.pick({ id: true, agent: true, members: true }).extend({ name: z.string().catch('') })
 const Poll = z.object({ v: z.literal(1), helloRev: SequenceSchema })
@@ -106,7 +108,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   // Orca holds one poll at a time, so a computer's newer poll means it gave the older one up.
   const held = new Map<number, AbortController>()
   // Hellos refused since another computer uses the token, by computer and host: what was said, and of which bots.
-  const inUse = new Map<string, { by: string | null; bots: Set<string>; answer: Answer }>()
+  const inUse = new Map<string, { by: string; bots: Set<string>; answer: Answer }>()
 
   const hello = (computer: number, body: unknown): Answer => {
     const said = Hello.safeParse(body)
@@ -117,8 +119,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     const host = JSON.stringify([hostName, platform, runtime].map((part) => part.slice(0, 64)))
     // An unreadable bot counts as not listed, so no one can wake it.
     const read = bots?.flatMap((bot) => HelloBot.safeParse(bot).data ?? [])
-    // One that leaves its bots out takes none away.
-    const other = read && store.otherHost(computer, read, now(), host)
+    const other = store.otherHost(computer, read, now(), host)
     const key = `${computer} ${host}`
     if (other) {
       const answer = tokenInUse(other)
@@ -126,12 +127,16 @@ export function createConnectorServer(options: ConnectorServerOptions): {
       if (inUse.get(key)?.by !== other.host) {
         log('token-in-use', { computer, name: other.computer, usedBy: nameOf(other.host), refused: nameOf(host) })
       }
-      inUse.set(key, { by: other.host, bots: new Set(read.map(({ id }) => id)), answer })
+      inUse.delete(key)
+      inUse.set(key, { by: other.host, bots: new Set(read?.map(({ id }) => id)), answer })
+      if (inUse.size > MAX_IN_USE) {
+        inUse.delete(inUse.keys().next().value!)
+      }
       return answer
     }
     // Not refused any more, under whatever name.
     for (const [refused, { bots: theirs }] of inUse) {
-      if (read?.some(({ id }) => theirs.has(id))) {
+      if (refused === key || read?.some(({ id }) => theirs.has(id))) {
         inUse.delete(refused)
       }
     }
@@ -479,11 +484,11 @@ export function createConnectorServer(options: ConnectorServerOptions): {
 }
 
 /** Undefined for one that hasn't said its name to this version yet. */
-const nameOf = (host: string | null): string | undefined => (host ? (JSON.parse(host) as string[])[0] : undefined)
+const nameOf = (host: string): string | undefined => (host ? (JSON.parse(host) as string[])[0] : undefined)
 
 /** Orca shows these words in Settings and in Connect Slack, and drops them past 500 characters. A 401 would
  *  get Orca's own words instead. */
-function tokenInUse({ computer, host, sameName }: { computer: string; host: string | null; sameName: boolean }): Answer {
+function tokenInUse({ computer, host, sameName }: { computer: string; host: string; sameName: boolean }): Answer {
   const name = nameOf(host)?.slice(0, 40)
   const message =
     `Another computer${name ? `, “${name}”,` : ''} already uses this token, so this one is not connected. ` +

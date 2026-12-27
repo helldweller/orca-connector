@@ -120,6 +120,46 @@ test('a new token puts another computer in the place of the first', async (t) =>
   assert.equal(server.store.bot('bot-1')!.agent, null)
 })
 
+test('a hello that leaves its bots out is refused from another computer, not from the same one', async (t) => {
+  const server = await startServer(t)
+  const first = await connectOrca(server)
+  const second = Object.assign(secondOrca(server), { leavesBotsOut: true })
+  await refusal(second)
+  assert.ok((await first.poll()).ok)
+  await Object.assign(new FakeOrca(server.origin, server.token), { leavesBotsOut: true }).hello()
+  assert.equal(server.store.bot('bot-1')!.agent, 'claude')
+})
+
+test('only the latest 100 refusals are kept', async (t) => {
+  const server = await startServer(t)
+  await connectOrca(server)
+  const from = (n: number) => refusal(secondOrca(server, `host-${n}`))
+  for (let n = 0; n <= 100; n++) {
+    await from(n)
+  }
+  assert.equal(clashes(server).length, 101)
+  await from(100)
+  assert.equal(clashes(server).length, 101)
+  // The oldest was let go, so it is news again.
+  await from(0)
+  assert.equal(clashes(server).length, 102)
+})
+
+test('a token replaced while the version before ran lets another computer in', async (t) => {
+  const server = await startServer(t)
+  await connectOrca(server)
+  await refusal(secondOrca(server))
+  // As that version does it, which doesn't know computer_hosts.
+  const old = new DatabaseSync(server.path)
+  old.exec(`UPDATE computers SET token_hash = NULL, hello_rev = hello_rev + 1 WHERE name = 'desk'`)
+  old.close()
+  const token = server.store.issueToken('desk')
+  await server.crash()
+  const second = new FakeOrca(server.origin, token, [{ id: 'bot-2', members: [] }])
+  second.hostName = 'laptop'
+  await second.hello()
+})
+
 test('a database of the version before is guarded at once, and that version still opens this one', async (t) => {
   const server = await startServer(t)
   await connectOrca(server)
@@ -138,4 +178,11 @@ test('a database of the version before is guarded at once, and that version stil
   assert.match(await refusal(secondOrca(server)), /^Another computer already uses this token/)
   await new FakeOrca(server.origin, server.token).hello()
   assert.match(await refusal(secondOrca(server)), /“example”/)
+
+  // The way out works there too, before any hello.
+  raw((db) => db.exec('DROP TABLE computer_hosts'))
+  await server.crash()
+  server.store.revokeToken('desk')
+  const next = new FakeOrca(server.origin, server.store.issueToken('desk'), [{ id: 'bot-2', members: [] }])
+  await next.hello()
 })
