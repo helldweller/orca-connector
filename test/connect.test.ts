@@ -524,15 +524,17 @@ test('taken away in Orca, the bot stops at once, its tokens are gone, and it can
 })
 
 test('two windows at once: when the first loses the answer of Slack, the second makes no other app', async (t) => {
-  const { slack, window } = await start(t)
+  const { slack, server, window } = await start(t)
   await window.grant()
   slack.failNext('apps.manifest.create', { after: true, hang: true })
   const gate = Promise.withResolvers<void>()
   slack.meanwhile('apps.manifest.create', () => gate.promise)
   const first = window.setUp()
   await until('asked', () => slack.callsTo('apps.manifest.create').length === 1)
+  // Once before a request's body is read and once after, right before it is answered.
+  const checks = t.mock.method(server.store, 'authenticate')
   const second = window.setUp()
-  await window.state()
+  await until('the second request arrived', () => checks.mock.callCount() === 2)
   gate.resolve()
   const errors = (await Promise.all([first, second])).map((answer) => !answer.ok && answer.error)
   assert.deepEqual([errors, slack.made.length], [['slack_unavailable', 'slack_unavailable'], 1])
