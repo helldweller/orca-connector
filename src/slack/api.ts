@@ -48,7 +48,7 @@ export class SlackError extends Error {
 export type SlackAnswer = Record<string, any>
 export type SlackCall = (
   method: string,
-  args?: Record<string, string | number | boolean | undefined>
+  args?: Record<string, string | number | boolean | undefined> | FormData
 ) => Promise<SlackAnswer>
 
 /** How a call says who makes it: a token, an app by its secret, or null for a method that asks no one. */
@@ -73,10 +73,15 @@ export function slackApi(
     if (left > 0) {
       throw new SlackError(method, 'ratelimited', false, left)
     }
-    const body = new URLSearchParams()
-    for (const [name, value] of Object.entries(args)) {
-      if (value !== undefined) {
-        body.set(name, String(value))
+    let body: URLSearchParams | FormData
+    if (args instanceof FormData) {
+      body = args
+    } else {
+      body = new URLSearchParams()
+      for (const [name, value] of Object.entries(args)) {
+        if (value !== undefined) {
+          body.set(name, String(value))
+        }
       }
     }
     const timeout = AbortSignal.timeout(TIMEOUT_MS)
@@ -95,7 +100,8 @@ export function slackApi(
       throw new SlackError(method, signal?.aborted ? 'stopped' : 'unreachable', true)
     }
     if (response.status === 429 || answer.error === 'ratelimited' || answer.error === 'rate_limited') {
-      const seconds = Number(response.headers.get('retry-after')) || 1
+      const after = Number(response.headers.get('retry-after'))
+      const seconds = after > 0 ? after : 1
       const ms = Math.min(seconds * 1000, MAX_RETRY_AFTER_MS)
       onLimit?.(method, ms)
       limitedUntil.set(method, performance.now() + ms)

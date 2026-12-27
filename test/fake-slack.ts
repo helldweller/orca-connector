@@ -61,7 +61,7 @@ export class FakeSlack {
   messages: Message[] = []
   readonly ephemeral: { channel: string; user: string; text: string; thread_ts?: string }[] = []
   readonly reactions = new Map<string, string[]>()
-  readonly calls: { method: string; args: Record<string, string>; token: string }[] = []
+  readonly calls: { method: string; args: Record<string, string>; token: string; file?: Buffer }[] = []
   /** Answers to give before the real one, by method; `after` does the work first and loses the answer. */
   readonly failures = new Map<string, Failure[]>()
   private readonly during = new Map<string, () => unknown>()
@@ -72,6 +72,7 @@ export class FakeSlack {
   app = APP
   /** Apps made from a manifest, oldest first. */
   readonly made: { id: string; clientId: string; secret: string; manifest: any }[] = []
+  readonly icons = new Map<string, Buffer>()
   /** Configuration refresh tokens it takes, each once, and whose they are: `user` or `user@workspace`. */
   readonly refreshTokens = new Map([['xoxe-1-secret-refresh', 'U0OWNER']])
   private readonly configTokens = new Map<string, string>()
@@ -252,20 +253,33 @@ export class FakeSlack {
   }
 
   private async answer(request: IncomingMessage, response: ServerResponse): Promise<void> {
-    let body = ''
-    for await (const chunk of request) {
-      body += chunk
+    const chunks: Buffer[] = []
+    for await (const chunk of request as AsyncIterable<Buffer>) {
+      chunks.push(chunk)
     }
+    const body = Buffer.concat(chunks)
     const method = request.url!.replace('/api/', '')
-    const args = Object.fromEntries(new URLSearchParams(body))
+    const contentType = request.headers['content-type'] ?? ''
+    let args: Record<string, string>
+    let file: Buffer | undefined
+    if (contentType.startsWith('multipart/form-data')) {
+      const form = await new Response(body, { headers: { 'content-type': contentType } }).formData()
+      args = Object.fromEntries([...form].filter((entry): entry is [string, string] => typeof entry[1] === 'string'))
+      const uploaded = form.get('file')
+      if (uploaded instanceof File && uploaded.type === 'image/png') {
+        file = Buffer.from(await uploaded.arrayBuffer())
+      }
+    } else {
+      args = Object.fromEntries(new URLSearchParams(body.toString()))
+    }
     const authorization = request.headers.authorization ?? ''
-    this.calls.push({ method, args, token: authorization.replace(/^Bearer /, '') })
+    this.calls.push({ method, args, token: authorization.replace(/^Bearer /, ''), ...(file && { file }) })
     const happens = this.during.get(method)
     this.during.delete(method)
     await happens?.()
     const failure = this.failures.get(method)?.shift()
     if (failure?.after) {
-      this.handle(method, args, authorization)
+      this.handle(method, args, authorization, file)
     }
     if (failure?.hang) {
       request.socket.destroy()
@@ -273,7 +287,7 @@ export class FakeSlack {
     }
     const answer = failure
       ? { ok: false, error: failure.error, needed: failure.needed, errors: failure.errors, response_metadata: failure.response_metadata }
-      : this.handle(method, args, authorization)
+      : this.handle(method, args, authorization, file)
     response.statusCode = failure?.status ?? 200
     if (failure?.retryAfter) {
       response.setHeader('retry-after', String(failure.retryAfter))
@@ -291,7 +305,7 @@ export class FakeSlack {
     return (this.channels.get(channel) as { is_private?: boolean } | undefined)?.is_private === false
   }
 
-  private handle(method: string, args: Record<string, string>, authorization: string): object {
+  private handle(method: string, args: Record<string, string>, authorization: string, file?: Buffer): object {
     const { channel = '', ts = '', user = '', name = '', timestamp = '' } = args
     const no = (error: string) => ({ ok: false, error })
     switch (method) {
@@ -330,6 +344,19 @@ export class FakeSlack {
         }
         app.manifest = JSON.parse(args.manifest!)
         return { ok: true, app_id: app.id }
+      }
+      case 'apps.icon.set': {
+        const appId = args.app_id ?? ''
+        if (!this.configTokens.has(authorization)) return no('invalid_auth')
+        if (!this.made.some(({ id }) => id === appId)) return no('invalid_app')
+        if (args.url) return no(file ? 'invalid_parameters' : 'icon_not_accessible')
+        if (!file) return no('missing_arguments')
+        if (file.length < 24 || file.toString('hex', 0, 8) !== '89504e470d0a1a0a') return no('error_bad_format')
+        if ([file.readUInt32BE(16), file.readUInt32BE(20)].some((size) => size < 512 || size > 2000)) {
+          return no('invalid_icon_size')
+        }
+        this.icons.set(appId, file)
+        return { ok: true }
       }
       case 'oauth.v2.access': {
         const { redirectUri, given } = this.codes.get(args.code!) ?? {}

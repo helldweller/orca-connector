@@ -98,6 +98,15 @@ export class SlackStore {
       ON CONFLICT (bot_id) DO UPDATE SET name = excluded.name`, botId, name)
   }
 
+  iconVersion(appId: string): string | undefined {
+    return this.store.get<{ version: string }>('SELECT version FROM slack_app_icons WHERE app_id = ?', appId)?.version
+  }
+
+  setIconVersion(appId: string, version: string): void {
+    this.store.run(`INSERT INTO slack_app_icons (app_id, version) VALUES (?, ?)
+      ON CONFLICT (app_id) DO UPDATE SET version = excluded.version`, appId, version)
+  }
+
   /** Gives a bot its Slack app. A new one waits for Connect Slack in Orca, which keeps the app's id. */
   setApp(botId: string, app: SlackApp): void {
     this.store.tx(() => {

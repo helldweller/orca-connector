@@ -57,7 +57,8 @@ Keep the published port on loopback. Run an HTTPS proxy, for example
 
 [deploy/kubernetes.yaml](deploy/kubernetes.yaml) runs `ghcr.io/helldweller/orca-connector` (amd64)
 behind ingress-nginx, for use inside your VPN only. You need a CNI that enforces NetworkPolicy and a
-`ReadWriteOnce` volume.
+`ReadWriteOnce` volume. The included Ingress allows 4 MB requests so Orca's avatar uploads fit. If you
+use a different controller or proxy, allow 4 MB requests there too.
 
 Edit these in the file:
 
@@ -146,6 +147,18 @@ The bot's Slack @name uses Latin letters and can include digits. To rename it af
 the app's settings under **Tools & settings → Manage apps** in Slack and edit the [bot user](https://docs.slack.dev/concepts/app-design/#bot-names).
 Run `orca-connector slack name <bot-id> Researcher` on the connector host to set the name for the next
 Slack app Orca creates for that bot.
+
+**App icon.** Orca sends the bot's uploaded picture or drawn mascot after the bot is connected. The
+connector uses the workspace's configuration token to set the Slack app icon in the background. Slack
+keeps its current icon if the change fails, and the bot stays connected.
+
+If the token has expired or the connector has restarted, use **Settings → Bots → Slack workspaces →
+Reconnect** to paste a fresh refresh token. The request to renew the token must come from the same Orca
+computer that hosts the bot. Orca's workspace settings can send through the first available computer
+with bots enabled on the account and give preference to the desktop's own computer. If several computers
+share the account, use Orca's settings on the bot's computer when possible. The connector keeps the
+latest waiting picture in memory and sends it when that computer renews the token. If the connector
+restarts while a picture is waiting, restart Orca or change the bot's avatar to send it again.
 
 **Whose bot it is.** A bot keeps its owner and workspace, also after it is removed from Slack. Only that
 person can connect it again, in that workspace. Once a computer has a bot with an owner, new bots there can
