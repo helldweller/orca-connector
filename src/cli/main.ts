@@ -53,8 +53,9 @@ For "serve", --metrics-port <port> (or $ORCA_CONNECTOR_METRICS_PORT) enables /me
 Every command takes --db <file> (default orca-connector.db, or $ORCA_CONNECTOR_DB). Slack tokens are kept
 beside it, in <file>.slack.json. Restart the server after "slack add" or "slack remove".`
 
-const log: Log = (event, facts) =>
-  console.log(JSON.stringify({ at: new Date().toISOString(), event, ...facts }))
+const logLine = (event: string, facts: Parameters<Log>[1]) =>
+  JSON.stringify({ at: new Date().toISOString(), event, ...facts })
+const log: Log = (event, facts) => console.log(logLine(event, facts))
 
 // For tests, which answer in Slack's place.
 const SLACK_API = process.env.ORCA_CONNECTOR_SLACK_API
@@ -168,14 +169,25 @@ async function run(): Promise<void> {
     })
     return
   }
+  const accounts = new GitHubStore(store)
+  const auditToken = (event: string, computer: string): void => {
+    const owner = accounts.ownerOf(computer)
+    if (owner) console.error(logLine(event, owner))
+  }
   try {
     switch (['token', 'bot', 'slack'].includes(command) ? `${command} ${args.shift()}` : command) {
-      case 'token issue':
-        console.log(store.issueToken(need(args[0], 'a computer name')))
+      case 'token issue': {
+        const computer = need(args[0], 'a computer name')
+        console.log(store.issueToken(computer))
+        auditToken('github-token-issued', computer)
         break
-      case 'token revoke':
-        store.revokeToken(need(args[0], 'a computer name'))
+      }
+      case 'token revoke': {
+        const computer = need(args[0], 'a computer name')
+        store.revokeToken(computer)
+        auditToken('github-token-revoked', computer)
         break
+      }
       case 'token assign': {
         if (args.length !== 2) throw new Refused('Use token assign <computer> <GitHub login>.')
         const [name, login] = args as [string, string]
@@ -183,7 +195,7 @@ async function run(): Promise<void> {
           if (error instanceof GitHubRefusal) throw new Refused('GitHub could not resolve that exact login. Check the login and try again.')
           throw error
         })
-        const computer = new GitHubStore(store).assign(name, user)
+        const computer = accounts.assign(name, user)
         log('github-computer-assigned', { computer, githubId: user.id, login: user.login })
         break
       }
@@ -343,8 +355,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   const upkeep = (): void => {
     try {
       const now = Date.now()
-      connect.forgetOldCredentials()
       void computersPage?.upkeep().catch(() => log('github-membership-check-failed', { reason: 'internal_error' }))
+      connect.forgetOldCredentials()
       store.expire(now)
       slack.endLost(now)
       const deleted = slack.clean(now, keepMs, maxBytes)
@@ -370,9 +382,9 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     log('listening', { host, port: (server.address() as AddressInfo).port })
     // Only now: a second server on this port must not take the bots' messages.
     store.askHellos()
+    connect.settle()
     upkeep()
     timer = setInterval(upkeep, 60_000)
-    connect.settle()
     Object.entries(tokenFile.read()).forEach(([botId, tokens]) => startBot(botId, tokens))
   }
   const end = (): void => {

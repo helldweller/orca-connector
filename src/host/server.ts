@@ -167,42 +167,43 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     const until = performance.now() + holdMs
     store.seen(computer, now())
     const mine = new AbortController()
-    // A computer that hung up must not be handed work.
-    while (!response.destroyed && !mine.signal.aborted) {
-      const work = store.poll(computer, asked.data.helloRev, now())
-      if (!work) {
-        return HELLO_REQUIRED
-      }
-      const { unsettled, deliveries } = work
-      if (unsettled.length || deliveries.length) {
-        for (const { deliveryId, kind } of deliveries) {
-          log('delivery', { computer, deliveryId, kind })
+    try {
+      // A computer that hung up must not be handed work.
+      while (!response.destroyed && !mine.signal.aborted) {
+        const work = store.poll(computer, asked.data.helloRev, now())
+        if (!work) {
+          return HELLO_REQUIRED
         }
-        return answer({
-          deliveries,
-          unsettled: unsettled.map(([deliveryId, externalId]) => ({
-            deliveryId,
-            conversation: { source: 'slack', externalId }
-          }))
-        })
+        const { unsettled, deliveries } = work
+        if (unsettled.length || deliveries.length) {
+          for (const { deliveryId, kind } of deliveries) {
+            log('delivery', { computer, deliveryId, kind })
+          }
+          return answer({
+            deliveries,
+            unsettled: unsettled.map(([deliveryId, externalId]) => ({
+              deliveryId,
+              conversation: { source: 'slack', externalId }
+            }))
+          })
+        }
+        if (stopping) {
+          return answer({ control: { reconnect: true } })
+        }
+        if (performance.now() >= until) {
+          break
+        }
+        if (held.get(computer) !== mine) {
+          held.get(computer)?.abort()
+          held.set(computer, mine)
+        }
+        await sleep(tickMs, undefined, { signal: mine.signal }).catch(() => {})
       }
-      if (stopping) {
-        return answer({ control: { reconnect: true } })
-      }
-      if (performance.now() >= until) {
-        break
-      }
-      if (held.get(computer) !== mine) {
-        held.get(computer)?.abort()
-        held.set(computer, mine)
-      }
-      await sleep(tickMs, undefined, { signal: mine.signal }).catch(() => {})
+      // Were it still listening after all, it waits up to 20 s before it polls again.
+      return answer(mine.signal.aborted ? { control: { reconnect: true } } : {})
+    } finally {
+      if (held.get(computer) === mine) held.delete(computer)
     }
-    if (held.get(computer) === mine) {
-      held.delete(computer)
-    }
-    // Were it still listening after all, it waits up to 20 s before it polls again.
-    return answer(mine.signal.aborted ? { control: { reconnect: true } } : {})
   }
 
   const acks = (computer: number, body: unknown): Answer => {

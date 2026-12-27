@@ -2,7 +2,7 @@ import { randomBytes } from 'node:crypto'
 import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { SlackStore } from '../store/slack-store.js'
 import { Refused, type Store } from '../store/store.js'
-import { OAUTH_TOKEN, type GitHubUser } from './client.js'
+import { OAUTH_TOKEN, type GitHubCredential, type GitHubUser } from './client.js'
 
 export const MAX_COMPUTERS = 10
 export const MEMBERSHIP_INTERVAL = 24 * 60 * 60_000
@@ -24,16 +24,15 @@ type OwnedBot = { id: string; computerId: number; slackName: string | null }
 export class GitHubTokens {
   constructor(private readonly path: string) {}
 
-  read(): Record<string, string> {
+  read(): Record<string, GitHubCredential> {
     try {
       chmodSync(this.path, 0o600)
       const tokens: unknown = JSON.parse(readFileSync(this.path, 'utf8'))
       if (!tokens || typeof tokens !== 'object' ||
-          Object.entries(tokens).some(([id, token]) => !/^[1-9]\d*$/.test(id) ||
-            typeof token !== 'string' || !OAUTH_TOKEN.test(token))) {
+          Object.entries(tokens).some(([id, credential]) => !/^[1-9]\d*$/.test(id) || !validCredential(credential))) {
         throw new Error()
       }
-      return tokens as Record<string, string>
+      return tokens as Record<string, GitHubCredential>
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
       // Neither a parser error nor a token belongs in the logs.
@@ -42,7 +41,7 @@ export class GitHubTokens {
   }
 
   /** Called inside a database transaction, as with the Slack token file. */
-  set(id: number, token: string | undefined): void {
+  set(id: number, token: GitHubCredential): void {
     const tokens = { ...this.read(), [id]: token }
     const next = `${this.path}.${randomBytes(8).toString('hex')}.new`
     try {
@@ -54,6 +53,14 @@ export class GitHubTokens {
   }
 }
 
+function validCredential(value: unknown): value is GitHubCredential {
+  if (!value || typeof value !== 'object') return false
+  const { token, refresh } = value as GitHubCredential
+  return typeof token === 'string' && OAUTH_TOKEN.test(token) &&
+    (refresh === undefined || (!!refresh && typeof refresh.token === 'string' && OAUTH_TOKEN.test(refresh.token) &&
+      Number.isFinite(refresh.accessUntil)))
+}
+
 export class GitHubStore {
   constructor(private readonly store: Store) {}
 
@@ -61,9 +68,18 @@ export class GitHubStore {
     return this.store.get<Member>('SELECT id, login, suspended FROM github_members WHERE id = ?', id)
   }
 
+  ownerOf(storeName: string): { githubId: number; login: string; computer: number } | undefined {
+    return this.store.get(`SELECT gm.id AS githubId, gm.login, c.id AS computer FROM computers c
+      JOIN github_computers gc ON gc.computer_id = c.id JOIN github_members gm ON gm.id = gc.github_id
+      WHERE c.name = ?`, storeName)
+  }
+
   due(now: number): GitHubUser[] {
-    return this.store.all<GitHubUser>(`SELECT id, login FROM github_members
-      WHERE suspended = 0 AND checked_at <= ? ORDER BY checked_at, id LIMIT 8`, now - MEMBERSHIP_INTERVAL)
+    return this.store.all<GitHubUser>(`SELECT id, login FROM github_members gm
+      WHERE suspended = 0 AND checked_at <= ? AND EXISTS (
+        SELECT 1 FROM github_computers gc JOIN computers c ON c.id = gc.computer_id
+        WHERE gc.github_id = gm.id AND c.token_hash IS NOT NULL
+      ) ORDER BY checked_at, id LIMIT 8`, now - MEMBERSHIP_INTERVAL)
   }
 
   checked(user: GitHubUser, now: number): void {
@@ -83,7 +99,11 @@ export class GitHubStore {
     })
   }
 
-  signIn(user: GitHubUser, token: string, tokens: GitHubTokens, now: number): number[] {
+  saveCredential(id: number, credential: GitHubCredential, tokens: GitHubTokens): void {
+    this.store.tx(() => tokens.set(id, credential))
+  }
+
+  signIn(user: GitHubUser, credential: GitHubCredential, tokens: GitHubTokens, now: number): number[] {
     return this.store.tx(() => {
       this.store.run(`INSERT INTO github_members (id, login, checked_at) VALUES (?, ?, ?)
         ON CONFLICT (id) DO UPDATE SET login = excluded.login, checked_at = excluded.checked_at, suspended = 0`,
@@ -94,7 +114,7 @@ export class GitHubStore {
         WHERE id IN (SELECT computer_id FROM github_computers WHERE github_id = ? AND suspended_hash IS NOT NULL)
         RETURNING id`, user.id).map(({ id }) => id)
       this.store.run('UPDATE github_computers SET suspended_hash = NULL WHERE github_id = ?', user.id)
-      tokens.set(user.id, token)
+      tokens.set(user.id, credential)
       return restored
     })
   }
@@ -159,12 +179,13 @@ export class GitHubStore {
     })
   }
 
-  changeToken(owner: number, id: number, replace: boolean, confirmed: (computer: Computer) => boolean): string | undefined {
+  changeToken(owner: number, id: number, replace: boolean, confirmed: (computer: Computer) => boolean) {
     return this.store.tx(() => {
       const computer = this.computers(owner).find((row) => row.id === id)
       if (!computer || !confirmed(computer)) throw new Refused('The computer or its token has changed. Check the list again.')
+      if (!replace && !computer.hash) throw new Refused('This token has already been revoked.')
       if (computer.hash) this.store.revokeToken(computer.storeName)
-      return replace ? this.store.issueToken(computer.storeName) : undefined
+      return { token: replace ? this.store.issueToken(computer.storeName) : undefined, hadToken: !!computer.hash }
     })
   }
 

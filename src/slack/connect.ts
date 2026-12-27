@@ -248,8 +248,10 @@ export class SlackConnect {
   private grantOf(computer: number, teamId: string): Grant | undefined {
     const key = `${computer}:${teamId}`
     const grant = this.grants.get(key)
-    if (grant && grant.until > this.now() && this.options.store.tokenEpoch(computer) === grant.epoch) return grant
-    this.grants.delete(key)
+    if (grant && this.options.store.tokenEpoch(computer) === grant.epoch) {
+      return grant.until > this.now() ? grant : undefined
+    }
+    if (grant) this.grants.delete(key)
   }
 
   /** Answers what belongs to connecting a bot from here; undefined leaves the call to the server's own routes.
@@ -592,12 +594,18 @@ export class SlackConnect {
       const may = store.tokenEpoch(computer) === epoch && store.mayConnect(botId, teamId, userId)
       if (may) {
         this.slack.install(computer, botId, userId, { ...app, onlyOwner: false, channels: [] })
-        tokenFile.set(botId, tokens)
       }
       return may
     })
     if (!theirs) {
       return failed('not_owner', `${name} or its computer belongs to another Slack account. Ask whoever runs the connector server to allow yours.`)
+    }
+    // The install was authorized when it committed. Keep the token file's existing crash recovery.
+    try {
+      store.tx(() => tokenFile.set(botId, tokens))
+    } catch (error) {
+      this.slack.removeApp(botId, true)
+      throw error
     }
     this.options.startBot(botId, tokens)
     this.connected(computer, botId)

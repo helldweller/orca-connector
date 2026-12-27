@@ -9,6 +9,10 @@ export const OAUTH_TOKEN = /^[\w.-]{1,512}$/
 
 export type GitHubSettings = { clientId: string; clientSecret: string; orgs: string[]; origin: string }
 export type GitHubUser = { id: number; login: string }
+export type GitHubCredential = {
+  token: string
+  refresh?: { token: string; accessUntil: number; uncertain?: true }
+}
 export type Membership = 'active' | 'inactive' | 'pending' | 'approval' | 'sso' | 'rate_limit' | 'unavailable' | 'unauthorized'
 type Problem = Exclude<Membership, 'active' | 'inactive' | 'pending'> | 'code' | 'scope'
 
@@ -35,8 +39,8 @@ export function githubSettings(
     throw new Refused('GitHub sign-in needs a client ID, a client secret and at least one organization.')
   }
   const distinct = [...new Set(orgs.map((org) => org.trim().toLowerCase()))]
-  if (distinct.length > 10 || distinct.some((org) => !GITHUB_LOGIN.test(org))) {
-    throw new Refused('Provide one to ten GitHub organization names.')
+  if (distinct.some((org) => !GITHUB_LOGIN.test(org))) {
+    throw new Refused('Provide valid GitHub organization names.')
   }
   const url = URL.parse(publicUrl ?? '')
   if (!url || (url.protocol !== 'https:' && !(url.protocol === 'http:' && url.hostname === 'localhost')) ||
@@ -69,7 +73,7 @@ class GitHubApi {
         signal: this.signal ? AbortSignal.any([timeout, this.signal]) : timeout,
         headers: {
           accept: body ? 'application/json' : 'application/vnd.github+json',
-          ...(body ? {} : { 'x-github-api-version': '2022-11-28' }),
+          ...(body ? {} : { 'x-github-api-version': '2026-03-10' }),
           ...(token ? { authorization: `Bearer ${token}` } : {})
         }
       })
@@ -102,6 +106,20 @@ function apiProblem(response: Response, json: Json): ApiProblem {
 
 function includesScope(scopes: unknown): boolean {
   return typeof scopes === 'string' && scopes.split(/[,\s]+/).includes('read:org')
+}
+
+function credential(json: Json, now: number): GitHubCredential {
+  if (typeof json.access_token !== 'string' || !OAUTH_TOKEN.test(json.access_token) || json.token_type !== 'bearer') {
+    throw new GitHubRefusal('unavailable')
+  }
+  if (!includesScope(json.scope)) throw new GitHubRefusal('scope')
+  if (json.expires_in === undefined && json.refresh_token === undefined) return { token: json.access_token }
+  const { expires_in: seconds, refresh_token: refresh } = json
+  if (typeof seconds !== 'number' || !Number.isSafeInteger(seconds) || seconds <= 0 ||
+      typeof refresh !== 'string' || !OAUTH_TOKEN.test(refresh)) {
+    throw new GitHubRefusal('unavailable')
+  }
+  return { token: json.access_token, refresh: { token: refresh, accessUntil: now + seconds * 1000 } }
 }
 
 function identity({ id, login, type }: Json): GitHubUser {
@@ -141,7 +159,7 @@ export class GitHubOAuth {
     return `https://github.com/login/oauth/authorize?${query}`
   }
 
-  async exchange(code: string, verifier: string): Promise<string> {
+  async exchange(code: string, verifier: string, now: number): Promise<GitHubCredential> {
     const { response, json } = await this.api.read('https://github.com/login/oauth/access_token', undefined,
       new URLSearchParams({
         client_id: this.settings.clientId,
@@ -153,11 +171,29 @@ export class GitHubOAuth {
     )
     if (json.error === 'bad_verification_code') throw new GitHubRefusal('code')
     if (!response.ok) throw new GitHubRefusal(apiProblem(response, json))
-    if (typeof json.access_token !== 'string' || !OAUTH_TOKEN.test(json.access_token) || json.token_type !== 'bearer') {
-      throw new GitHubRefusal('unavailable')
+    return credential(json, now)
+  }
+
+  async refresh(token: string, now: number): Promise<GitHubCredential> {
+    const { response, json } = await this.api.read('https://github.com/login/oauth/access_token', undefined,
+      new URLSearchParams({
+        client_id: this.settings.clientId,
+        client_secret: this.settings.clientSecret,
+        grant_type: 'refresh_token',
+        refresh_token: token
+      })
+    )
+    if ((response.ok || response.status === 400) && json.error === 'bad_refresh_token') {
+      throw new GitHubRefusal('unauthorized')
     }
-    if (!includesScope(json.scope)) throw new GitHubRefusal('scope')
-    return json.access_token
+    if (!response.ok) {
+      const problem = apiProblem(response, json)
+      // Here a bare 401 could be an invalid client secret rather than a user's revoked authorization.
+      throw new GitHubRefusal(problem === 'unauthorized' ? 'unavailable' : problem)
+    }
+    const updated = credential(json, now)
+    if (!updated.refresh) throw new GitHubRefusal('unavailable')
+    return updated
   }
 
   async user(token: string): Promise<GitHubUser> {
@@ -177,11 +213,11 @@ export class GitHubOAuth {
       } catch {
         result = 'unavailable'
       }
-      if (result === 'active' || result === 'unauthorized') return result
+      if (result === 'active') return result
       results.add(result)
     }
     // One active membership suffices. An uncertain result means we cannot conclude that all were lost.
-    for (const reason of ['approval', 'sso', 'rate_limit', 'unavailable', 'pending'] as const) {
+    for (const reason of ['approval', 'sso', 'rate_limit', 'unavailable', 'unauthorized', 'pending'] as const) {
       if (results.has(reason)) return reason
     }
     return 'inactive'
@@ -196,6 +232,7 @@ export class GitHubOAuth {
     if (response.status !== 404 || reason !== 'unavailable') {
       return reason
     }
+    if (json.message !== 'Not Found') return 'unavailable'
     // GitHub documents a 404 for nonmembers. Check for an organization access restriction as well:
     // GitHub can hide a resource from an OAuth app that the organization has blocked.
     const probe = await this.api.get(`/orgs/${org}`, token)

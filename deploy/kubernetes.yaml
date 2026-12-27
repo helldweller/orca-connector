@@ -20,7 +20,7 @@ spec:
         - protocol: TCP
           port: 8787
   egress:
-    # DNS, and HTTPS to Slack.
+    # DNS, HTTPS to Slack and, for GitHub sign-in, github.com and api.github.com on 443.
     - ports:
         - { protocol: UDP, port: 53 }
         - { protocol: TCP, port: 53 }
@@ -96,6 +96,16 @@ spec:
           env:
             - name: ORCA_CONNECTOR_DB
               value: /data/private/orca-connector.db
+            # Optional GitHub sign-in. Create this Secret with all three keys to enable it.
+            - name: ORCA_CONNECTOR_GITHUB_CLIENT_ID
+              valueFrom:
+                secretKeyRef: { name: orca-connector-github, key: ORCA_CONNECTOR_GITHUB_CLIENT_ID, optional: true }
+            - name: ORCA_CONNECTOR_GITHUB_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: orca-connector-github, key: ORCA_CONNECTOR_GITHUB_CLIENT_SECRET, optional: true }
+            - name: ORCA_CONNECTOR_GITHUB_ORGS
+              valueFrom:
+                secretKeyRef: { name: orca-connector-github, key: ORCA_CONNECTOR_GITHUB_ORGS, optional: true }
             - name: ORCA_CONNECTOR_METRICS_PORT
               value: "9464"
             - name: SQLITE_TMPDIR
@@ -143,6 +153,8 @@ metadata:
     # Who may connect, as comma-separated CIDRs. 192.0.2.0/32 is a documentation address that nobody
     # has, so as shipped everyone gets 403. Keep it and add your VPN subnets after it.
     nginx.ingress.kubernetes.io/whitelist-source-range: "192.0.2.0/32"
+    # The default access log includes the OAuth callback query string.
+    nginx.ingress.kubernetes.io/enable-access-log: "false"
     nginx.ingress.kubernetes.io/proxy-body-size: 4m
     # Orca's poll is answered after 50 seconds when there is nothing to do.
     nginx.ingress.kubernetes.io/proxy-read-timeout: "90"

@@ -9,7 +9,10 @@ export const GITHUB_SECRET = 'example-secret'
 export const GITHUB_ORG = 'example-org'
 
 type Membership = 'active' | 'pending' | 'absent' | 'approval' | 'hidden' | 'sso' | 'rate_limit' | 'error' | 'network'
-type Person = { id: number; login: string; token: string; revoked: boolean; orgs: Map<string, Membership> }
+type Person = {
+  id: number; login: string; token: string; revoked: boolean; orgs: Map<string, Membership>
+  refresh?: { token: string; sequence: number; loseResponse?: true }
+}
 type Code = { person: Person; challenge: string }
 
 export class FakeGitHub {
@@ -36,10 +39,18 @@ export class FakeGitHub {
     return new Promise<void>((done) => this.server.close(() => done()))
   }
 
+  get origin(): string {
+    return `http://127.0.0.1:${(this.server.address() as AddressInfo).port}`
+  }
+
   add(id: number, login: string, membership: Membership = 'active', org = GITHUB_ORG): Person {
     const person = { id, login, token: `gho_example_${id}`, revoked: false, orgs: new Map([[org, membership]]) }
     this.people.set(id, person)
     return person
+  }
+
+  expiring(person: Person): void {
+    person.refresh = { token: `ghr_example_${person.id}_0`, sequence: 0 }
   }
 
   /** Takes GitHub's authorization URL. Optionally issue a code for a different PKCE challenge. */
@@ -69,8 +80,7 @@ export class FakeGitHub {
     if (url.pathname.startsWith('/user/memberships/orgs/') && person?.orgs.get(url.pathname.split('/').at(-1)!) === 'network') {
       throw new Error('test network failure')
     }
-    const { port } = this.server.address() as AddressInfo
-    return fetch(`http://127.0.0.1:${port}${url.pathname}${url.search}`, init)
+    return fetch(`${this.origin}${url.pathname}${url.search}`, init)
   }
 
   private async answer(request: IncomingMessage): Promise<{
@@ -85,6 +95,18 @@ export class FakeGitHub {
       const fields = new URLSearchParams(Buffer.concat(chunks).toString())
       assert.equal(fields.get('client_id'), GITHUB_ID)
       assert.equal(fields.get('client_secret'), GITHUB_SECRET)
+      const credential = (person: Person) => ({
+        access_token: person.token, scope: 'read:org', token_type: 'bearer',
+        ...(person.refresh ? { expires_in: 28_800, refresh_token: person.refresh.token } : {})
+      })
+      if (fields.get('grant_type') === 'refresh_token') {
+        const person = [...this.people.values()].find((user) => user.refresh?.token === fields.get('refresh_token'))
+        if (!person?.refresh || person.revoked) return json(200, { error: 'bad_refresh_token' })
+        person.refresh.sequence++
+        person.token = `gho_example_${person.id}_${person.refresh.sequence}`
+        person.refresh.token = `ghr_example_${person.id}_${person.refresh.sequence}`
+        return person.refresh.loseResponse ? json(503, {}) : json(200, credential(person))
+      }
       assert.match(fields.get('redirect_uri')!, /^https?:\/\/[^/]+\/github\/oauth\/callback$/)
       const code = fields.get('code')!
       const known = this.codes.get(code)
@@ -94,7 +116,7 @@ export class FakeGitHub {
         return json(200, { error: 'bad_verification_code' })
       }
       known.person.revoked = false
-      return json(200, { access_token: known.person.token, scope: 'read:org', token_type: 'bearer' })
+      return json(200, credential(known.person))
     }
     if (path.startsWith('/users/')) {
       const login = path.slice('/users/'.length).toLowerCase()

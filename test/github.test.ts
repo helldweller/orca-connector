@@ -303,6 +303,14 @@ test('issue, replace and revoke use confirmations, preserve bots and show each s
   const old = issued(issuedPage)
   const { id, storeName } = app.accounts.computers(user.id)[0]!
   app.store.addBot('bot', storeName, 'U0OWNER')
+  const hello = (token: string, hostName: string, bot: string) => app.orca(token, 'hello', {
+    v: 1, orcaVersion: '1.4.0', hostName, bots: [{ id: bot, name: bot, agent: 'example', members: [] }]
+  })
+  app.store.setConnected(id, 'bot', true)
+  assert.equal((await hello(old, 'first-computer', 'bot')).status, 200)
+  const tokenInUse = await hello(old, 'replacement-computer', 'other-bot')
+  assert.equal(tokenInUse.status, 409)
+  assert.equal((await tokenInUse.json() as { error: string }).error, 'token_in_use')
   const { html } = await browser.visit()
   const fields = { csrf: csrf(html), computer: id }
   const first = await browser.post({ ...fields, action: 'confirm-replace' })
@@ -313,6 +321,7 @@ test('issue, replace and revoke use confirmations, preserve bots and show each s
   assert.equal((await browser.post(replacement)).status, 400)
   assert.equal(app.store.authenticate(old), null)
   assert.equal(app.store.authenticate(token), id)
+  assert.equal((await hello(token, 'replacement-computer', 'other-bot')).status, 200)
   const revoke = await browser.post({ ...fields, action: 'confirm-revoke' })
   assert.match(revoke.html, /its bots on this computer will stop receiving messages/)
   assert.equal((await browser.post({ ...fields, action: 'revoke', confirm: confirm(revoke.html) })).status, 303)
@@ -328,7 +337,18 @@ test('administrator assignments resolve the exact account before its first sign-
   const unmanaged = app.store.issueToken('existing')
   const who = await lookupGitHubUser('Original', app.github.fetch)
   assert.equal(who.id, first.id)
-  app.accounts.assign('existing', who)
+  const fakeApi = `data:text/javascript,${encodeURIComponent(`
+    const realFetch = globalThis.fetch
+    globalThis.fetch = (input, options) => {
+      const url = new URL(input)
+      if (url.origin !== 'https://api.github.com' || !url.pathname.startsWith('/users/')) throw new Error('unexpected URL')
+      return realFetch(${JSON.stringify(app.github.origin)} + url.pathname, options)
+    }
+  `)}`
+  const { stdout } = await exec(process.execPath, [
+    '--import', fakeApi, MAIN, 'token', 'assign', 'existing', 'Original', '--db', app.path
+  ])
+  assert.match(stdout, /"githubId":10,"login":"original"/)
   assert.throws(() => app.accounts.assign('existing', who), /already has a GitHub owner/)
   await assert.rejects(lookupGitHubUser('missing', app.github.fetch))
   first.login = 'renamed'
@@ -393,6 +413,45 @@ test('a 401 from GitHub identity suspends and an admin can permanently revoke a 
   app.store.revokeToken(app.accounts.computers(user.id)[0]!.storeName)
   assert.equal((await app.signIn(browser, user)).status, 303)
   assert.equal((await app.orca(token)).status, 401)
+})
+
+test('daily checks refresh rotating GitHub credentials before testing membership', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  app.github.expiring(user)
+  const browser = app.browser()
+  await app.signIn(browser, user)
+  const token = issued((await app.newComputer(browser)).html)
+  app.advance(MEMBERSHIP_INTERVAL)
+  app.github.calls.length = 0
+  await app.computersPage.upkeep()
+  assert.deepEqual(app.github.calls, [
+    'POST /login/oauth/access_token', 'GET /user', 'GET /user/memberships/orgs/example-org'
+  ])
+  assert.ok(app.store.authenticate(token))
+  assert.match(readFileSync(app.tokenPath, 'utf8'), /ghr_example_10_1/)
+  assert.doesNotMatch(app.logs.join('\n'), /gho_example|ghr_example/)
+  user.revoked = true
+  app.advance(MEMBERSHIP_INTERVAL)
+  await app.computersPage.upkeep()
+  assert.equal(app.store.authenticate(token), null)
+})
+
+test('a lost refresh response followed by a rejected old refresh token preserves computer access', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  app.github.expiring(user)
+  const browser = app.browser()
+  await app.signIn(browser, user)
+  const token = issued((await app.newComputer(browser)).html)
+  user.refresh!.loseResponse = true
+  app.advance(MEMBERSHIP_INTERVAL)
+  await app.computersPage.upkeep()
+  assert.ok(app.store.authenticate(token))
+  app.advance(MEMBERSHIP_INTERVAL)
+  await app.computersPage.upkeep()
+  assert.ok(app.store.authenticate(token))
+  assert.match(app.logs.join('\n'), /github-token-refresh-uncertain/)
 })
 
 test('a sign-in check suspends immediately when membership becomes pending', async (t) => {

@@ -183,15 +183,15 @@ export class ComputersPage {
     let user: GitHubUser | undefined
     let locked = false
     try {
-      const token = await this.oauth.exchange(code, flow.verifier)
-      user = await this.oauth.user(token)
+      const credential = await this.oauth.exchange(code, flow.verifier, this.now())
+      user = await this.oauth.user(credential.token)
       if (this.checking.has(user.id)) {
         this.refused(request, response, 'busy', user)
         return
       }
       this.checking.add(user.id)
       locked = true
-      const membership = await this.oauth.membership(token)
+      const membership = await this.oauth.membership(credential.token)
       if (membership !== 'active') {
         if (membership === 'inactive' || membership === 'pending') this.suspend(user, membership)
         this.refused(request, response, membership, user)
@@ -203,7 +203,7 @@ export class ComputersPage {
         this.refused(request, response, 'busy', user)
         return
       }
-      for (const computer of this.accounts.signIn(user, token, this.tokens, this.now())) {
+      for (const computer of this.accounts.signIn(user, credential, this.tokens, this.now())) {
         this.audit('github-token-restored', user, { computer })
       }
       const id = randomId()
@@ -258,8 +258,7 @@ export class ComputersPage {
       this.checking.add(known.id)
       let user = known
       try {
-        const token = this.tokens.read()[known.id]
-        if (!token) throw new GitHubRefusal('unavailable')
+        const token = await this.accessToken(known)
         const actual = await this.oauth.user(token)
         if (actual.id !== known.id) throw new GitHubRefusal('unavailable')
         user = actual
@@ -283,6 +282,31 @@ export class ComputersPage {
       } finally {
         this.checking.delete(known.id)
       }
+    }
+  }
+
+  private async accessToken(user: GitHubUser): Promise<string> {
+    const { id } = user
+    const credential = this.tokens.read()[id]
+    if (!credential) throw new GitHubRefusal('unavailable')
+    const { refresh } = credential
+    if (!refresh || refresh.accessUntil > this.now() + 60_000) return credential.token
+
+    // GitHub rotates the refresh token. If its answer was lost, retrying the old token can look
+    // like revocation. Keep that uncertainty across restarts so an outage cannot suspend a user.
+    if (!refresh.uncertain) {
+      this.accounts.saveCredential(id, { ...credential, refresh: { ...refresh, uncertain: true } }, this.tokens)
+    }
+    try {
+      const updated = await this.oauth.refresh(refresh.token, this.now())
+      this.accounts.saveCredential(id, updated, this.tokens)
+      return updated.token
+    } catch (error) {
+      if (refresh.uncertain && error instanceof GitHubRefusal && error.reason === 'unauthorized') {
+        this.audit('github-token-refresh-uncertain', user)
+        throw new GitHubRefusal('unavailable')
+      }
+      throw error
     }
   }
 
@@ -435,9 +459,10 @@ export class ComputersPage {
         return
       }
       if (action === 'replace' || action === 'revoke') {
-        const token = this.accounts.changeToken(user.id, id, action === 'replace', (computer) =>
+        const { token, hadToken } = this.accounts.changeToken(user.id, id, action === 'replace', (computer) =>
           same(data.get('confirm'), this.confirmation(csrf, action, computer)))
-        this.audit(action === 'replace' ? 'github-token-replaced' : 'github-token-revoked', user, { computer: id })
+        const event = token ? (hadToken ? 'github-token-replaced' : 'github-token-issued') : 'github-token-revoked'
+        this.audit(event, user, { computer: id })
         if (token) this.showToken(response, token)
         else redirect(response, COMPUTERS_PATH)
         return
