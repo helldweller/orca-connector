@@ -8,12 +8,21 @@ const FILE = new URL('../../../slack-manifest.yaml', import.meta.url)
 // Slack's longest names of an app and of its bot user.
 const MAX_APP_NAME = 35
 const MAX_BOT_NAME = 80
+const MAX_SLACK_USERNAME = 21
+
+const CYRILLIC: Readonly<Record<string, string>> = {
+  а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'zh', з: 'z', и: 'i', й: 'y',
+  к: 'k', л: 'l', м: 'm', н: 'n', о: 'o', п: 'p', р: 'r', с: 's', т: 't', у: 'u', ф: 'f',
+  х: 'kh', ц: 'ts', ч: 'ch', ш: 'sh', щ: 'shch', ъ: '', ы: 'y', ь: '', э: 'e', ю: 'yu', я: 'ya',
+  ґ: 'g', є: 'ye', і: 'i', ї: 'yi', ў: 'u', ђ: 'dj', ј: 'j', љ: 'lj', њ: 'nj', ћ: 'c', џ: 'dzh',
+  ѓ: 'gj', ѕ: 'dz', ќ: 'kj'
+}
 
 export type Manifest = {
   /** The permissions to ask for when the app is installed. */
   scopes: string[]
   /** What Slack is given, as JSON. */
-  of: (botName: string, redirectUri: string) => string
+  of: (botName: string, redirectUri: string, displayName?: string) => string
 }
 
 export function readManifest(text = readFileSync(FILE, 'utf8')): Manifest {
@@ -25,18 +34,35 @@ export function readManifest(text = readFileSync(FILE, 'utf8')): Manifest {
   }
   return {
     scopes: oauth.scopes.bot,
-    of: (botName, redirectUri) =>
+    of: (botName, redirectUri, displayName = slackBotName(botName)) =>
       JSON.stringify({
         ...manifest,
         display_information: { ...display, name: shortName(botName, MAX_APP_NAME) },
         features: {
           ...features,
-          bot_user: { ...features.bot_user, display_name: shortName(botName, MAX_BOT_NAME) }
+          bot_user: { ...features.bot_user, display_name: displayName }
         },
         oauth_config: { ...oauth, redirect_urls: [redirectUri] }
       })
   }
 }
+
+export function validSlackBotName(name: string): boolean {
+  return name.length <= MAX_BOT_NAME && /^[a-z0-9 ._-]+$/i.test(name) && hasSlackUsername(name)
+}
+
+export function slackBotName(name: string): string {
+  const latin = name.normalize('NFC').replace(/\p{Script=Cyrillic}/gu, (letter) => {
+    const lower = letter.toLowerCase()
+    const mapped = CYRILLIC[lower] ?? letter
+    return letter === lower ? mapped : mapped.charAt(0).toUpperCase() + mapped.slice(1)
+  })
+  const display = shortName(latin.normalize('NFD').replace(/\p{M}/gu, '').replace(/[^\x00-\x7f]/g, ''), MAX_BOT_NAME)
+  return hasSlackUsername(display) ? display : 'Orca bot'
+}
+
+// Slack replaces unsupported characters and cuts the resulting username to 21 characters.
+const hasSlackUsername = (name: string): boolean => /[a-z0-9]/i.test(name.slice(0, MAX_SLACK_USERNAME))
 
 /** A bot's name on one line, without characters nobody sees, cut between characters. */
 export function shortName(name: string, max: number): string {

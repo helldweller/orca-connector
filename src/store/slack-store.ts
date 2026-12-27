@@ -89,6 +89,15 @@ export class SlackStore {
 
   // --- A bot's app ---
 
+  botName(botId: string): string | undefined {
+    return this.store.get<{ name: string }>('SELECT name FROM slack_bot_names WHERE bot_id = ?', botId)?.name
+  }
+
+  setBotName(botId: string, name: string): void {
+    this.store.run(`INSERT INTO slack_bot_names (bot_id, name) VALUES (?, ?)
+      ON CONFLICT (bot_id) DO UPDATE SET name = excluded.name`, botId, name)
+  }
+
   /** Gives a bot its Slack app. A new one waits for Connect Slack in Orca, which keeps the app's id. */
   setApp(botId: string, app: SlackApp): void {
     this.store.tx(() => {

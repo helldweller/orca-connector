@@ -201,6 +201,8 @@ export class Database {
         // What an agent asked to post and where, hashed; and of a message Slack split off a post, that post's key.
         this.db.exec('ALTER TABLE slack_posts ADD COLUMN request TEXT; ALTER TABLE slack_posts ADD COLUMN part_of TEXT')
       }
+      // A name can be set before the bot is registered. Older versions ignore this table.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS slack_bot_names (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT`)
       // Also whose direct messages a version without that column took in meanwhile.
       this.db.exec(`UPDATE conversations SET person = (SELECT author FROM deliveries d
         WHERE d.external_id = conversations.external_id ORDER BY d.rowid DESC LIMIT 1)

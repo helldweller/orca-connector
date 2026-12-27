@@ -9,7 +9,7 @@ import { SlackStore } from '../store/slack-store.js'
 import { Refused, TEST_TEAM_ID, type Bot, type Store } from '../store/store.js'
 import { slackApi, SlackError } from './api.js'
 import { SLACK_API, type SlackTokens } from './bot.js'
-import { readManifest, shortName } from './manifest.js'
+import { readManifest, shortName, slackBotName } from './manifest.js'
 import { checkTokens, type PendingApp, type TokenFile } from './setup.js'
 
 const GRANTS = '/v1/connector/slack/grants'
@@ -246,11 +246,11 @@ export class SlackConnect {
       return { status: 409, body: { error: 'slack_refused', message: notTheirs(botId, grant.userId) } }
     }
     const call = slackApi(grant.token, { url: this.apiUrl })
-    const manifest = this.manifest.of(listed.name, redirectUri)
     try {
       if (pending?.app) {
         try {
           // This server's address changed, and Slack returns people only to one the app has.
+          const manifest = this.manifest.of(pending.name, redirectUri, pending.displayName ?? pending.name)
           await call('apps.manifest.update', { app_id: pending.app.id, manifest })
           return this.newLink(botId, { ...pending, redirectUri })
         } catch (error) {
@@ -260,7 +260,9 @@ export class SlackConnect {
           }
         }
       }
-      return await this.make(computer, listed, { teamId, userId: grant.userId, redirectUri }, pending, () =>
+      const displayName = this.slack.botName(botId) ?? slackBotName(listed.name)
+      const manifest = this.manifest.of(listed.name, redirectUri, displayName)
+      return await this.make(computer, listed, { teamId, userId: grant.userId, redirectUri, displayName }, pending, () =>
         call('apps.manifest.create', { manifest, generate_app_token: true })
       )
     } catch (error) {
@@ -272,7 +274,7 @@ export class SlackConnect {
         log('slack-error', error.facts)
         return refusal(409, 'grant_expired')
       }
-      if (error.unsure || error.retryMs || !(error.problems.length || /redirect/.test(error.code))) {
+      if (error.unsure || error.retryMs || !(error.problems.length || error.code === 'invalid_manifest' || /redirect/.test(error.code))) {
         throw error
       }
       log('slack-error', error.facts)
@@ -284,7 +286,7 @@ export class SlackConnect {
   private async make(
     computer: number,
     bot: ListedBot,
-    by: Pick<PendingApp, 'teamId' | 'userId' | 'redirectUri'>,
+    by: Pick<PendingApp, 'teamId' | 'userId' | 'redirectUri' | 'displayName'>,
     before: PendingApp | undefined,
     create: () => Promise<unknown>
   ): Promise<Answer> {
@@ -517,6 +519,9 @@ const notTheirs = (botId: string, userId: string): string =>
 
 /** Orca drops words that are too long, so what Slack says is cut before what to do about it. */
 function refusedManifest({ code, problems }: SlackError, redirectUri: string): string {
+  if (code === 'invalid_manifest' && !problems.length) {
+    return 'Slack gave no details about the invalid manifest. Check it using From a manifest at api.slack.com/apps.'
+  }
   const said = problems.join('; ') || code
   return /redirect/.test(said + code)
     ? `it does not accept the return address ${redirectUri.slice(0, 120)} (${said.slice(0, 150)}). ${USE_HTTPS} Then connect Slack again.`
