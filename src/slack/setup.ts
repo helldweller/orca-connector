@@ -141,6 +141,8 @@ async function explained<T>(check: () => Promise<T>): Promise<T> {
 /** A bot's Slack app that Orca had made, until its owner installs it. */
 export type PendingApp = {
   computer: number
+  /** The computer token that authorized this setup. Absent for apps from older servers. */
+  epoch?: number
   teamId: string
   /** Whose configuration token makes the app. Only they may install it, and the bot is theirs. */
   userId: string

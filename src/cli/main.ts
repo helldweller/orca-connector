@@ -2,6 +2,9 @@
 import { chmodSync, existsSync, readFileSync } from 'node:fs'
 import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
+import { githubSettings, GitHubRefusal, lookupGitHubUser, type GitHubSettings } from '../github/client.js'
+import { ComputersPage } from '../github/page.js'
+import { GitHubStore } from '../github/store.js'
 import { createMetricsServer } from '../host/metrics.js'
 import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot, type SlackTokens } from '../slack/bot.js'
@@ -15,8 +18,10 @@ import { Refused, Store, type SlackApp } from '../store/store.js'
 const USAGE = `orca-connector: an unofficial connector server for Orca
 
   serve [--host 127.0.0.1] [--port 8787] [--public-url <url>] [--keep-days 7] [--max-db-mb 500]
+    [--github-client-id <id>] [--github-org <organization> ...]
   token issue <computer>                 make a computer's token; it is shown once, and is for one computer only
   token revoke <computer>                its bots stay on record; issue again to put another computer in its place
+  token assign <computer> <GitHub login>  give a CLI computer to a GitHub account
   slack name <bot id> <name>            set the bot user's name for the next Slack app Orca makes
   slack limit <bot id> [limits]          change who may ask and where, at once; prints the result
     --only-owner                         only the bot's owner may ask
@@ -63,6 +68,8 @@ async function run(): Promise<void> {
       port: { type: 'string', default: '8787' },
       'metrics-port': { type: 'string', default: process.env.ORCA_CONNECTOR_METRICS_PORT || undefined },
       'public-url': { type: 'string' },
+      'github-client-id': { type: 'string', default: process.env.ORCA_CONNECTOR_GITHUB_CLIENT_ID },
+      'github-org': { type: 'string', multiple: true },
       computer: { type: 'string' },
       owner: { type: 'string' },
       test: { type: 'boolean' },
@@ -126,6 +133,13 @@ async function run(): Promise<void> {
   if (wrong) {
     throw new Refused(`--channel is a channel id, such as C0123ABCD, or dm; not ${wrong}`)
   }
+  const github = command === 'serve'
+    ? githubSettings(
+        values['github-client-id'],
+        values['github-org'] ?? process.env.ORCA_CONNECTOR_GITHUB_ORGS?.split(','),
+        values['public-url']
+      )
+    : undefined
 
   // The file holds people's messages: only its owner may read it.
   process.umask(0o077)
@@ -147,6 +161,8 @@ async function run(): Promise<void> {
       port: Number(values.port),
       metricsPort: metrics === undefined ? undefined : Number(metrics),
       publicUrl: values['public-url'],
+      github,
+      githubTokens: `${values.db}.github.json`,
       keepMs: number(values['keep-days'], '--keep-days') * 24 * 60 * 60_000,
       maxBytes: number(values['max-db-mb'], '--max-db-mb') * 1024 * 1024
     })
@@ -160,6 +176,17 @@ async function run(): Promise<void> {
       case 'token revoke':
         store.revokeToken(need(args[0], 'a computer name'))
         break
+      case 'token assign': {
+        if (args.length !== 2) throw new Refused('Use token assign <computer> <GitHub login>.')
+        const [name, login] = args as [string, string]
+        const user = await lookupGitHubUser(login).catch((error: unknown) => {
+          if (error instanceof GitHubRefusal) throw new Refused('GitHub could not resolve that exact login. Check the login and try again.')
+          throw error
+        })
+        const computer = new GitHubStore(store).assign(name, user)
+        log('github-computer-assigned', { computer, githubId: user.id, login: user.login })
+        break
+      }
       case 'bot add':
         store.addBot(
           need(args[0], 'a bot id'),
@@ -263,6 +290,8 @@ type ServeOptions = {
   port: number
   metricsPort: number | undefined
   publicUrl: string | undefined
+  github: GitHubSettings | undefined
+  githubTokens: string
   keepMs: number
   maxBytes: number
 }
@@ -275,6 +304,7 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   const given = publicUrl && URL.parse(publicUrl)!.href.replace(/\/+$/, '')
   const url = (): string =>
     given || `http://${host.includes(':') ? `[${host}]` : host}:${(server.address() as AddressInfo).port}`
+  const computersPage = options.github && new ComputersPage(store, options.githubTokens, options.github, log)
   const bots = new Map<string, SlackBot>()
   let ending = false
   const startBot = (botId: string, tokens: SlackTokens): void => {
@@ -304,7 +334,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     log,
     publicUrl: url,
     slackBot: (botId) => bots.get(botId),
-    connect
+    connect,
+    computersPage
   })
   const slack = new SlackStore(store)
   // Cleaning keeps to the limit; past this, writes fail, and Slack and Orca send again what wasn't kept.
@@ -312,6 +343,8 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   const upkeep = (): void => {
     try {
       const now = Date.now()
+      connect.forgetOldCredentials()
+      void computersPage?.upkeep().catch(() => log('github-membership-check-failed', { reason: 'internal_error' }))
       store.expire(now)
       slack.endLost(now)
       const deleted = slack.clean(now, keepMs, maxBytes)
@@ -350,7 +383,7 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     clearInterval(timer)
     metrics?.close()
     metrics?.closeAllConnections()
-    void Promise.all([stop(), ...[...bots.values()].map((bot) => bot.stop())]).then(() => store.close())
+    void Promise.all([stop(), computersPage?.stop(), ...[...bots.values()].map((bot) => bot.stop())]).then(() => store.close())
   }
   const listenFailed = (failedPort: number, error: NodeJS.ErrnoException): void => {
     console.error(`cannot listen on ${host}:${failedPort}: ${error.code}`)

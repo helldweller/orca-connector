@@ -210,6 +210,42 @@ export class Database {
       this.db.exec(`CREATE TABLE IF NOT EXISTS computer_hosts (computer_id INTEGER PRIMARY KEY, host TEXT NOT NULL,
         bots TEXT NOT NULL, token_hash BLOB) STRICT;
         INSERT OR IGNORE INTO computer_hosts SELECT id, '', '[]', token_hash FROM computers WHERE token_hash IS NOT NULL`)
+      // Keep user_version unchanged so the previous server can open the same file.
+      this.db.exec(`
+        CREATE TABLE IF NOT EXISTS github_members (
+          id INTEGER PRIMARY KEY,
+          login TEXT NOT NULL,
+          checked_at INTEGER,
+          suspended INTEGER NOT NULL DEFAULT 0
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS github_computers (
+          computer_id INTEGER PRIMARY KEY REFERENCES computers(id),
+          github_id INTEGER NOT NULL REFERENCES github_members(id),
+          name TEXT NOT NULL,
+          suspended_hash BLOB,
+          UNIQUE (github_id, name)
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS computer_bot_names (
+          computer_id INTEGER PRIMARY KEY REFERENCES computers(id),
+          bot_names TEXT NOT NULL
+        ) STRICT;
+        CREATE TABLE IF NOT EXISTS computer_token_epochs (
+          computer_id INTEGER PRIMARY KEY REFERENCES computers(id),
+          epoch INTEGER NOT NULL
+        ) STRICT;
+        CREATE TRIGGER IF NOT EXISTS computer_token_changed
+        AFTER UPDATE OF token_hash ON computers WHEN OLD.token_hash IS NOT NEW.token_hash BEGIN
+          INSERT INTO computer_token_epochs (computer_id, epoch) VALUES (NEW.id, 1)
+            ON CONFLICT (computer_id) DO UPDATE SET epoch = epoch + 1;
+        END;
+        CREATE TRIGGER IF NOT EXISTS github_computer_suspended
+        BEFORE UPDATE OF token_hash ON computers WHEN NEW.token_hash IS NOT NULL AND EXISTS (
+          SELECT 1 FROM github_computers gc JOIN github_members gm ON gm.id = gc.github_id
+          WHERE gc.computer_id = NEW.id AND gm.suspended = 1
+        ) BEGIN
+          SELECT RAISE(ABORT, 'This computer belongs to a suspended GitHub account');
+        END;
+      `)
       // Also whose direct messages a version without that column took in meanwhile.
       this.db.exec(`UPDATE conversations SET person = (SELECT author FROM deliveries d
         WHERE d.external_id = conversations.external_id ORDER BY d.rowid DESC LIMIT 1)

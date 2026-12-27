@@ -141,6 +141,10 @@ export class Store extends Database {
         'SELECT id, token_hash FROM computers WHERE name = ?',
         computer
       )!
+      if (this.get(`SELECT 1 FROM github_computers gc JOIN github_members gm ON gm.id = gc.github_id
+        WHERE gc.computer_id = ? AND gm.suspended = 1`, row.id)) {
+        throw new Refused('This computer belongs to a suspended GitHub account')
+      }
       if (row.token_hash) {
         throw new Refused(`${computer} already has a token; revoke it first`)
       }
@@ -153,14 +157,18 @@ export class Store extends Database {
   /** The new revision ends a poll the computer already holds. The bots stay as they are, and whichever
    *  computer uses the next token first takes the place of this one. */
   revokeToken(computer: string): void {
-    const revoked = this.run(
-      `UPDATE computers SET token_hash = NULL, hello_rev = hello_rev + 1
-       WHERE name = ? AND token_hash IS NOT NULL`,
-      computer
-    )
-    if (!revoked) {
-      throw new Refused(`${computer} has no token`)
-    }
+    this.tx(() => {
+      const revoked = this.run(
+        `UPDATE computers SET token_hash = NULL, hello_rev = hello_rev + 1
+         WHERE name = ? AND token_hash IS NOT NULL`,
+        computer
+      )
+      const suspended = this.run(`UPDATE github_computers SET suspended_hash = NULL
+        WHERE computer_id = (SELECT id FROM computers WHERE name = ?) AND suspended_hash IS NOT NULL`, computer)
+      if (!revoked && !suspended) {
+        throw new Refused(`${computer} has no token`)
+      }
+    })
   }
 
   /** Adds a bot, or changes its owner or computer. Its owner may then connect it to any
@@ -233,14 +241,26 @@ export class Store extends Database {
 
   /** The computer a token belongs to, or null. */
   authenticate(token: string): number | null {
+    return this.credential(token)?.computer ?? null
+  }
+
+  credential(token: string): { computer: number; epoch: number } | null {
     const id = /^oc_(\d{1,15})_[\w-]{43}$/.exec(token)?.[1]
-    const row = id && this.get<{ token_hash: Uint8Array | null }>(
-      'SELECT token_hash FROM computers WHERE id = ?',
+    const row = id ? this.get<{ token_hash: Uint8Array | null; epoch: number }>(
+      `SELECT token_hash, coalesce(epoch, 0) AS epoch FROM computers
+       LEFT JOIN computer_token_epochs ON computer_id = id WHERE id = ?`,
       Number(id)
-    )
-    const hash = (row && row.token_hash) || null
+    ) : undefined
+    const hash = row?.token_hash ?? null
     const same = timingSafeEqual(sha256(token), hash ?? NO_HASH)
-    return same && hash ? Number(id) : null
+    return same && row && hash ? { computer: Number(id), epoch: row.epoch } : null
+  }
+
+  tokenEpoch(computer: number): number | undefined {
+    return this.get<{ epoch: number }>(
+      `SELECT coalesce(epoch, 0) AS epoch FROM computers LEFT JOIN computer_token_epochs ON computer_id = id
+       WHERE id = ? AND token_hash IS NOT NULL`, computer
+    )?.epoch
   }
 
   private readBot(row: Row | undefined): Bot | null {

@@ -11,6 +11,8 @@ import { ConnectorReplyRequestSchema } from '../contract/event-messages.js'
 import { ConnectorBotSchema } from '../contract/hello-messages.js'
 import { ConnectorBotSlackAppRequestSchema } from '../contract/slack-bot-messages.js'
 import { SequenceSchema } from '../contract/wire-scalars.js'
+import { COMPUTERS_PATH, GITHUB_CALLBACK } from '../github/client.js'
+import type { ComputersPage } from '../github/page.js'
 import { act, findMembers } from '../slack/actions.js'
 import { SlackError } from '../slack/api.js'
 import { AVATAR_REQUEST_BYTES, readAvatar } from '../slack/avatar.js'
@@ -69,6 +71,7 @@ export type ConnectorServerOptions = {
   slackBot?: (botId: string) => SlackBot | undefined
   /** Connect Slack in Orca, from the configuration token to the installed app. */
   connect?: SlackConnect
+  computersPage?: ComputersPage
   holdMs?: number
   tickMs?: number
   now?: () => number
@@ -102,7 +105,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   /** Answers held polls and stops taking requests, dropping any still unfinished after 3 seconds. */
   stop: () => Promise<void>
 } {
-  const { store, log, publicUrl, slackBot, connect, now = Date.now, tickMs = 250 } = options
+  const { store, log, publicUrl, slackBot, connect, computersPage, now = Date.now, tickMs = 250 } = options
   const holdMs = options.holdMs ?? CONNECTOR_LIMITS.initialPollHoldMs
   let stopping = false
   // Orca holds one poll at a time, so a computer's newer poll means it gave the older one up.
@@ -110,7 +113,8 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   // Hellos refused since another computer uses the token, by computer and host: what was said, and of which bots.
   const inUse = new Map<string, { by: string; bots: Set<string>; answer: Answer }>()
 
-  const hello = (computer: number, body: unknown): Answer => {
+  const hello = (computer: number, epoch: number, body: unknown): Answer => store.tx(() => {
+    if (store.tokenEpoch(computer) !== epoch) return INVALID_TOKEN
     const said = Hello.safeParse(body)
     if (!said.success) {
       return INVALID
@@ -120,7 +124,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     // An unreadable bot counts as not listed, so no one can wake it.
     const read = bots?.flatMap((bot) => HelloBot.safeParse(bot).data ?? [])
     const other = store.otherHost(computer, read, now(), host)
-    const key = `${computer} ${host}`
+    const key = `${computer} ${epoch} ${host}`
     if (other) {
       const answer = tokenInUse(other)
       // Orca tries again every 30 seconds.
@@ -142,11 +146,12 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     }
     const helloRev = store.hello(computer, read, now(), host)
     if (read) {
+      computersPage?.listed(computer, read)
       connect?.listed(computer, read)
     }
     log('hello', { computer, helloRev, orcaVersion, bots: read?.length })
     return { status: 200, body: { helloRev, features: FEATURES } }
-  }
+  })
 
   // ponytail: each held poll asks the database every 250 ms, which also sees messages the CLI queued,
   // ended leases and new hellos. Wake polls directly if this ever serves hundreds of computers.
@@ -342,10 +347,11 @@ export function createConnectorServer(options: ConnectorServerOptions): {
 
   const answerTo = async (request: IncomingMessage, response: ServerResponse): Promise<Answer> => {
     const token = /^Bearer (\S+)$/.exec(request.headers.authorization ?? '')?.[1]
-    const computer = token ? store.authenticate(token) : null
-    if (!token || computer === null) {
+    const credential = token ? store.credential(token) : null
+    if (!token || !credential) {
       return INVALID_TOKEN
     }
+    const { computer, epoch } = credential
     const url = new URL(request.url ?? '/', 'http://connector')
     const route = `${request.method} ${url.pathname}`
     const [, botPart, rest = ''] = /^\/v1\/connector\/bots\/([^/]+)\/(.+)$/.exec(url.pathname) ?? []
@@ -361,7 +367,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     }
     const body = await readBody(request, avatar ? AVATAR_REQUEST_BYTES : CONNECTOR_LIMITS.maxRequestBytes)
     // A body can take minutes to arrive, and the token may have been revoked meanwhile.
-    if (store.authenticate(token) !== computer) {
+    if (store.credential(token)?.epoch !== epoch) {
       return INVALID_TOKEN
     }
     if (body === OVERSIZED) {
@@ -384,12 +390,12 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     const asked = `${request.method} ${botId === undefined ? url.pathname : rest}`
     // Orca has words of its own for a bot this server doesn't know, and they don't help here.
     if (asked === 'POST slack/apps' && !bot?.agent) {
-      const refused = [...inUse].find(([key, { bots }]) => key.startsWith(`${computer} `) && bots.has(botId!))
+      const refused = [...inUse].find(([key, { bots }]) => key.startsWith(`${computer} ${epoch} `) && bots.has(botId!))
       if (refused) {
         return refused[1].answer
       }
     }
-    const connecting = await connect?.answer(computer, botId, asked, url.searchParams, body)
+    const connecting = await connect?.answer(computer, epoch, botId, asked, url.searchParams, body)
     if (connecting) {
       return connecting
     }
@@ -401,7 +407,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     }
     switch (route) {
       case 'PUT /v1/connector/hello':
-        return hello(computer, body)
+        return hello(computer, epoch, body)
       case 'POST /v1/connector/poll':
         return poll(computer, body, response)
       case 'POST /v1/connector/acks':
@@ -421,6 +427,15 @@ export function createConnectorServer(options: ConnectorServerOptions): {
   }
 
   const server = createServer(async (request, response) => {
+    const url = URL.parse(request.url ?? '/', 'http://connector')
+    if (url && (url.pathname === COMPUTERS_PATH || url.pathname === GITHUB_CALLBACK)) {
+      if (computersPage) {
+        await computersPage.answer(request, response, url)
+      } else {
+        response.writeHead(404).end()
+      }
+      return
+    }
     if (request.method === 'GET' && request.url === '/connected') {
       response.setHeader('content-type', 'text/html; charset=utf-8')
       response.end(CONNECTED_PAGE)
