@@ -23,6 +23,10 @@ TCP 9464 as well.
 
 # Back up, restore and roll back on Kubernetes
 
+The image is published for `linux/amd64` and `linux/arm64`. If you pin a release such as `v0.1.0` in
+`kubernetes.yaml`, use the same tag in the pod below. See [Releases](../README.md#releases) for the
+tags.
+
 The volume is copied while the server is stopped. The archive holds Slack tokens, GitHub tokens
 and messages. Keep it private. These commands start a temporary pod on the volume.
 

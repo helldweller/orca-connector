@@ -1,4 +1,5 @@
 # orca-connector for a cluster with ingress-nginx. See "On Kubernetes" in README.md.
+# `latest` is the newest release. To pin one, put its tag, such as v0.1.0, in both image: lines.
 # Before applying: replace connector.example.com and check ingressClassName.
 # The server stays closed to everyone until you also list your VPN subnets in the Ingress.
 apiVersion: networking.k8s.io/v1

@@ -55,8 +55,8 @@ Keep the published port on loopback. Run an HTTPS proxy, for example
 
 ### On Kubernetes
 
-[deploy/kubernetes.yaml](deploy/kubernetes.yaml) runs `ghcr.io/helldweller/orca-connector` (amd64)
-behind ingress-nginx, for use inside your VPN only. You need a CNI that enforces NetworkPolicy and a
+[deploy/kubernetes.yaml](deploy/kubernetes.yaml) runs `ghcr.io/helldweller/orca-connector`
+(`linux/amd64` and `linux/arm64`) behind ingress-nginx, for use inside your VPN only. You need a CNI that enforces NetworkPolicy and a
 `ReadWriteOnce` volume. The included Ingress allows 4 MB requests so Orca's avatar uploads fit. If you
 use a different controller or proxy, allow 4 MB requests there too.
 
@@ -120,9 +120,10 @@ Whoever can `exec` into the pod or read the volume can read the Slack and GitHub
 messages.
 
 **Update.** [Back up](deploy/README.md) first: a newer version can change the database so that the
-older one refuses it. `latest` follows `master`, and
-`kubectl -n orca-connector rollout restart deploy/orca-connector` pulls it. To pin a version, put its
-tag in both `image:` lines and apply the file again.
+older one refuses it. `latest` is the newest release, and
+`kubectl -n orca-connector rollout restart deploy/orca-connector` pulls it. To pin a release, put its
+tag, such as `v0.1.0`, in both `image:` lines and apply the file again.
+[Releases](https://github.com/helldweller/orca-connector/releases) say what changed.
 
 ## GitHub sign-in for computer tokens
 
@@ -518,6 +519,21 @@ In a bot's chat, `orca bot connectors` lists the bot's workspace, its channels a
   workspace the first search may be incomplete. Search again to read further. For a bot added by hand the
   list has no effect until `orca-connector slack limit "$bot_id" --allow-listed`, which needs no tokens and
   no restart.
+
+## Releases
+
+Images are at `ghcr.io/helldweller/orca-connector`, for `linux/amd64` and `linux/arm64`.
+[The releases page](https://github.com/helldweller/orca-connector/releases) says what changed.
+
+- `v0.1.0`: that release.
+- `latest`: the newest release.
+- `master` and a commit SHA: builds of the default branch, not releases.
+
+To release, set the version in `package.json` and `package-lock.json`
+(`npm version 0.2.0 --no-git-tag-version`), merge that, then run
+`gh release create v0.2.0 --target master --generate-notes`. The image appears when the Image
+workflow ends. If the tag and the version differ, nothing is published: delete the release with
+`gh release delete v0.2.0 --cleanup-tag` and create it again.
 
 ## Develop
 
