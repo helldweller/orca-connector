@@ -5,9 +5,7 @@ English · [Русский](README.ru.md)
 Self-host the Slack connector for [Orca](https://github.com/stablyai/orca). This unofficial server
 receives Slack messages over Socket Mode and delivers them to bots running in
 [the Orca fork](https://github.com/helldweller/orca). The fork's v1.4.324 release works with the server.
-The server accepts protocol v1 for hello and v1 or v2 for events. The Orca release string is only
-used for logging. The internal
-protocol can change in any Orca release.
+The internal protocol can change in any Orca release.
 
 ## Get your first reply in Slack
 
@@ -234,12 +232,14 @@ use a different controller or proxy, allow 4 MB requests there too.
 
 Edit these in the file:
 
-- `connector.example.com`: your domain, in the Ingress and in `--public-url`.
+- Your domain, in the Ingress and in `--public-url`. Replace `connector.your.domain` in the
+  first command below to update both places.
 - `ingressClassName`, and the controller's namespace in the NetworkPolicy if it is not
   `ingress-nginx`.
 - `whitelist-source-range`: your VPN subnets.
 
 ```sh
+sed -i 's/connector\.example\.com/connector.your.domain/g' deploy/kubernetes.yaml
 kubectl create namespace orca-connector
 kubectl -n orca-connector create secret tls orca-connector-tls --cert=fullchain.pem --key=privkey.pem
 kubectl -n orca-connector apply -f deploy/kubernetes.yaml
@@ -294,8 +294,6 @@ tag, such as `v0.1.0`, in both `image:` lines and apply the file again.
 
 GitHub sign-in is optional. With no GitHub settings, `/computers` and `/github/oauth/callback` return
 404. CLI-issued tokens still work.
-With Docker Compose, pass the GitHub settings into the service container. The supplied
-`compose.yaml` does not forward these variables from `.env`.
 
 1. In GitHub, go to **Settings → Developer settings → OAuth Apps → New OAuth App**. For the homepage
    use `https://connector.example.com/computers` and for the authorization callback use
@@ -307,6 +305,17 @@ With Docker Compose, pass the GitHub settings into the service container. The su
    flags or a comma-separated `ORCA_CONNECTOR_GITHUB_ORGS`, such as `example-org,example-other`.
    The command-line flags take precedence over their environment equivalents. A partial GitHub
    configuration stops startup.
+
+   With Docker Compose, set `ORCA_CONNECTOR_GITHUB_CLIENT_ID`,
+   `ORCA_CONNECTOR_GITHUB_CLIENT_SECRET` and `ORCA_CONNECTOR_GITHUB_ORGS` in `.env` next to
+   `compose.yaml`. Set `ORCA_CONNECTOR_PUBLIC_URL` to the origin you used in step 1. Restrict
+   access to `.env` and apply the settings from that directory:
+
+   ```sh
+   chmod 600 .env
+   docker compose up --wait
+   ```
+
 3. If an organization restricts OAuth apps, have an owner approve this app in the organization's
    **Settings → Third-party access → OAuth app policy**. Members can request approval from GitHub
    under **Settings → Applications → Authorized OAuth Apps**. The app requests `read:org`.
@@ -694,6 +703,9 @@ workflow ends. If the tag and the version differ, nothing is published: delete t
 ## Develop
 
 Update `README.md` and `README.ru.md` together.
+
+The server accepts protocol v1 for hello and v1 or v2 for events. It uses the Orca release string
+only for logging.
 
 ```sh
 npm ci

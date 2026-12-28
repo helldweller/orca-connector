@@ -5,8 +5,7 @@
 Запустите собственный коннектор Slack для [Orca](https://github.com/stablyai/orca). Этот неофициальный
 сервер получает сообщения Slack через Socket Mode и передаёт их ботам в
 [форке Orca](https://github.com/helldweller/orca). Версия форка v1.4.324 работает с сервером.
-Для запроса hello сервер принимает версию протокола v1, для событий — v1 или v2. Строку с версией
-Orca он использует только для журнала. Внутренний протокол может измениться в любом выпуске Orca.
+Внутренний протокол может измениться в любом выпуске Orca.
 
 ## Первый ответ в Slack
 
@@ -247,11 +246,13 @@ orca-connector() {
 
 Измените в файле следующие значения.
 
-- `connector.example.com` на ваш домен в Ingress и в `--public-url`.
+- Домен в Ingress и в `--public-url`. Подставьте свой домен вместо `connector.your.domain`
+  в первой команде ниже, чтобы заменить его в обоих местах.
 - `ingressClassName` и пространство имён контроллера в NetworkPolicy, если это не `ingress-nginx`.
 - `whitelist-source-range` на подсети вашего VPN.
 
 ```sh
+sed -i 's/connector\.example\.com/connector.your.domain/g' deploy/kubernetes.yaml
 kubectl create namespace orca-connector
 kubectl -n orca-connector create secret tls orca-connector-tls --cert=fullchain.pem --key=privkey.pem
 kubectl -n orca-connector apply -f deploy/kubernetes.yaml
@@ -311,8 +312,6 @@ orca-connector() {
 Вход через GitHub можно включить по необходимости. Без настроек GitHub пути `/computers`
 и `/github/oauth/callback` возвращают 404. Токены, выпущенные из командной строки,
 продолжают работать.
-При запуске через Docker Compose передайте настройки GitHub в контейнер. Готовый
-`compose.yaml` не передаёт эти переменные из `.env`.
 
 1. В GitHub откройте **Settings → Developer settings → OAuth Apps → New OAuth App**. В качестве
    домашней страницы укажите `https://connector.example.com/computers`, а для возврата после
@@ -326,6 +325,17 @@ orca-connector() {
    или перечислив их через запятую в `ORCA_CONNECTOR_GITHUB_ORGS`, например
    `example-org,example-other`. Флаги имеют приоритет над переменными окружения. Если задать
    только часть параметров GitHub, сервер не запустится.
+
+   При запуске через Docker Compose задайте `ORCA_CONNECTOR_GITHUB_CLIENT_ID`,
+   `ORCA_CONNECTOR_GITHUB_CLIENT_SECRET` и `ORCA_CONNECTOR_GITHUB_ORGS` в файле `.env` рядом с
+   `compose.yaml`. В `ORCA_CONNECTOR_PUBLIC_URL` укажите адрес сервера из шага 1 без пути.
+   Закройте доступ к `.env` для других пользователей и примените настройки из той же папки.
+
+   ```sh
+   chmod 600 .env
+   docker compose up --wait
+   ```
+
 3. Если организация ограничивает доступ OAuth-приложений, попросите её владельца одобрить
    приложение в **Settings → Third-party access → OAuth app policy**. Участники могут запросить
    одобрение через **Settings → Applications → Authorized OAuth Apps**. Приложение запрашивает
@@ -751,6 +761,9 @@ ssh -o BatchMode=yes -o ConnectTimeout=5 connector-admin@connector.example.com t
 ## Разработка
 
 Обновляйте `README.md` и `README.ru.md` вместе.
+
+Для запроса hello сервер принимает версию протокола v1, для событий — v1 или v2. Строку с версией
+Orca он использует только для журнала.
 
 ```sh
 npm ci

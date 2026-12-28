@@ -7,6 +7,10 @@ services:
       - 0.0.0.0
       - --public-url
       - ${ORCA_CONNECTOR_PUBLIC_URL:-http://127.0.0.1:${ORCA_CONNECTOR_PORT:-8787}}
+    environment:
+      - ORCA_CONNECTOR_GITHUB_CLIENT_ID
+      - ORCA_CONNECTOR_GITHUB_CLIENT_SECRET
+      - ORCA_CONNECTOR_GITHUB_ORGS
     ports:
       - "127.0.0.1:${ORCA_CONNECTOR_PORT:-8787}:8787"
     volumes:
