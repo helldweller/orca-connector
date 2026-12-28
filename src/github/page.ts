@@ -43,7 +43,7 @@ const messages = {
   pending: 'Your GitHub organization membership is pending. Accept the invitation to sign in.',
   inactive: 'You need an active membership in an allowed GitHub organization.',
   role: 'Only owners and members of an allowed GitHub organization can sign in. Your account has another role there, such as billing manager.',
-  organization: 'The GitHub organization named in the settings of this server is not the one it knew before, so nobody can sign in. Computers keep working. Ask whoever runs this server to check the setting.',
+  organization: 'The GitHub organization named in the settings of this server is not the one it knew before. Sign-in through that name is blocked. Ask the server administrator to check the setting.',
   rate_limit: 'GitHub is limiting requests. Try again later.',
   unavailable: 'GitHub could not verify your account or membership. If your organization restricts OAuth apps, ask an owner to check approval.',
   unauthorized: 'GitHub no longer accepts this authorization. Sign in again to authorize the app.',
@@ -190,11 +190,11 @@ export class ComputersPage {
 
   private async finish(request: IncomingMessage, response: ServerResponse, query: URLSearchParams): Promise<void> {
     const flow = this.flow(request)
-    this.setCookie(response, 'github_flow', '', 0)
     if (!flow || query.getAll('state').length !== 1 || !same(query.get('state'), flow.state)) {
       this.refused(request, response, 'state')
       return
     }
+    this.setCookie(response, 'github_flow', '', 0)
     if (query.has('error')) {
       this.refused(request, response, 'declined')
       return
@@ -226,7 +226,7 @@ export class ComputersPage {
       }
       this.checking.add(user.id)
       locked = true
-      const answer = await this.oauth.membership(credential.token, this.accounts.orgs(), this.accounts.member(user.id)?.orgId)
+      const answer = await this.oauth.membership(credential.token, this.accounts.orgs())
       if (answer.result !== 'active') {
         if (DENIED.has(answer.result)) this.suspend(user, answer.result)
         this.refused(request, response, answer.result, user, answer)
@@ -283,11 +283,14 @@ export class ComputersPage {
 
   private async checkDue(): Promise<void> {
     const turnedAway: Member[] = []
+    let confirmed = false
     for (const member of this.accounts.due(this.now())) {
       if (this.checking.has(member.id)) continue
       this.checking.add(member.id)
       try {
-        if (await this.check(member) === 'unauthorized') turnedAway.push(member)
+        const result = await this.check(member)
+        if (result === 'active') confirmed = true
+        if (result === 'unauthorized') turnedAway.push(member)
       } finally {
         this.checking.delete(member.id)
       }
@@ -299,7 +302,7 @@ export class ComputersPage {
     for (const member of turnedAway) {
       // They may have signed in since.
       if (this.accounts.member(member.id)?.confirmedAt !== member.confirmedAt) continue
-      if (!several && member.unauthorized === 1) {
+      if (confirmed && !several && member.unauthorized === 1) {
         this.suspend(member, 'unauthorized')
         this.audit('github-authorization-revoked', member)
       } else {
@@ -309,17 +312,17 @@ export class ComputersPage {
   }
 
   /** Acts on GitHub's answer about one person, but for a 401: that depends on what the others get. */
-  private async check(member: Member): Promise<'unauthorized' | void> {
+  private async check(member: Member): Promise<'active' | 'unauthorized' | void> {
     let answer: Membership | undefined
     let reason: string
     try {
       const token = await this.accessToken(member)
       const user = await this.oauth.user(token)
       if (user.id !== member.id) throw new GitHubRefusal('unavailable')
-      answer = await this.oauth.membership(token, this.accounts.orgs(), member.orgId)
+      answer = await this.oauth.membership(token, this.accounts.orgs())
       if (answer.result === 'active') {
         this.accounts.confirmed(user, { login: answer.org, id: answer.id! }, this.now())
-        return
+        return 'active'
       }
       if (DENIED.has(answer.result)) {
         this.suspend(user, answer.result)
@@ -328,8 +331,8 @@ export class ComputersPage {
       reason = answer.result
     } catch (error) {
       reason = error instanceof GitHubRefusal ? error.reason : 'unavailable'
-      if (reason === 'unauthorized') return reason
     }
+    if (reason === 'unauthorized') return reason
     if (!this.abort.signal.aborted) this.unconfirmed(member, { reason, ...organizations(answer) })
   }
 
@@ -343,10 +346,7 @@ export class ComputersPage {
     const confirmedAt = member.confirmedAt ?? now
     this.audit('github-membership-check-failed', member, facts)
     let { warnedAt } = member
-    if (facts.reason === 'organization') {
-      // The setting is wrong, which says nothing about the person.
-      warnedAt = null
-    } else if (warnedAt === null && now >= confirmedAt + UNCONFIRMED_MS - WARNING_MS) {
+    if (warnedAt === null && now >= confirmedAt + UNCONFIRMED_MS - WARNING_MS) {
       warnedAt = now
     } else if (warnedAt !== null && now >= suspendAt(confirmedAt, warnedAt)) {
       this.suspend(member, 'unconfirmed')
@@ -354,6 +354,8 @@ export class ComputersPage {
     }
     if (warnedAt !== null && warnedAt !== member.warnedAt) {
       this.audit('github-suspension-ahead', member, {
+        ...facts,
+        command: facts.reason === 'organization' ? `orca-connector org accept ${facts.organization ?? '<organization>'}` : undefined,
         confirmedAt: new Date(confirmedAt).toISOString(), suspendAt: new Date(suspendAt(confirmedAt, warnedAt)).toISOString()
       })
     }

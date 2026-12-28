@@ -230,11 +230,8 @@ export class GitHubOAuth {
     return identity(json)
   }
 
-  /**
-   * `known`: the organizations' numeric ids, by name. `admittedBy`: the one that let this person in. Its own
-   * answer counts, whatever the others say: one that can't be asked must not hide that the person left.
-   */
-  async membership(token: string, known: ReadonlyMap<string, number>, admittedBy?: number | null): Promise<Membership> {
+  /** One active membership admits the person. A denial requires a clear answer from every organization. */
+  async membership(token: string, known: ReadonlyMap<string, number>): Promise<Membership> {
     const answers: Membership[] = []
     for (const org of this.settings.orgs) {
       const id = known.get(org)
@@ -242,8 +239,6 @@ export class GitHubOAuth {
       if (answer.result === 'active') return answer
       answers.push(answer)
     }
-    const theirs = answers.find(({ id }) => id !== undefined && id === admittedBy)
-    if (theirs) return theirs
     // An uncertain answer means we cannot conclude that the person is in none of them.
     const order = ['organization', 'approval', 'sso', 'rate_limit', 'unavailable', 'unauthorized', 'pending', 'role', 'inactive']
     return answers.sort((left, right) => order.indexOf(left.result) - order.indexOf(right.result))[0]!

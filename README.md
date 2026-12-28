@@ -162,44 +162,46 @@ after signing in. The existing token works in the meantime, and the first sign-i
 periodic membership checks. Only administrators can assign CLI computers. In CLI commands,
 web-created computers are named `github:<numeric GitHub id>:<computer name>`.
 
-**People who leave.** The server checks membership at sign-in and about daily thereafter. If no
-allowed organization still has the person as an active owner or member, their browser sessions end and
-their computer tokens are suspended. Orca stops receiving deliveries for those bots. Signing in again
-as an active member restores the suspended tokens. With several allowed organizations, the one that
-let the person in decides once it gives a clear answer, unless another one confirms them.
+**People who leave.** The server checks membership at sign-in and about daily thereafter. One allowed
+organization can confirm the person as an active owner or member. If every allowed organization clearly
+denies membership, the person's browser sessions end and their computer tokens are suspended. Orca
+stops receiving deliveries for those bots. Signing in again as an active member restores the suspended
+tokens.
 
-**When GitHub gives no clear answer**, such as after a network error, a GitHub failure, a rate limit
-or an organization's app access restriction, the server logs it and asks again every hour. This
-suspends nobody for up to seven days. A person whose membership stays unconfirmed for longer is
-suspended, and signing in as an active member brings their computers back. The log says
-`github-suspension-ahead` a day before, with the time. The limit is there because someone who left can
-cause such failures themselves, for example by using up their GitHub rate limit.
+**When GitHub gives no clear answer**, such as after a network error, a rate limit or an organization's
+app access restriction, the server logs it and retries every hour. An unclear answer from any allowed
+organization counts if none confirms the person. The server suspends access after seven days from the
+last confirmation, with a `github-suspension-ahead` warning in the log at least a day before suspension.
+Signing in as an active member brings the person's computers back. The limit also covers failures
+a former member can cause, for example by using up their GitHub rate limit.
 
-**When GitHub no longer accepts a person's authorization** (`401`, or a rejected refresh token), the
-server asks again after an hour and suspends their tokens if it gets the same answer. If GitHub turns
-away several people in one check, something happened to the OAuth app or to GitHub: the log says
-`github-app-unauthorized`, and those people have the seven days above to sign in again. The same goes
-for a person whose refreshed authorization was lost on its way from GitHub.
+**When GitHub no longer accepts a person's authorization** (`401` from the account or membership
+endpoint, or a rejected refresh token), the server retries after an hour. A repeat refusal suspends
+the person's tokens early only when another person's membership is confirmed in the same pass.
+Without that confirmation, the seven-day limit applies. If several people are refused in the same
+pass, the server logs `github-app-unauthorized` and applies the same limit to them. The limit also
+applies when GitHub refreshed a token but the response was lost.
 
 **When the organization changes.** The server remembers the numeric ID of each organization when its
-first member signs in, since a name can pass to someone else after a rename or a deletion. If the name
-belongs to a different organization later, nobody can sign in through it and nobody is suspended
-because of it, for as long as it stays so. The log says `"reason":"organization"` with both IDs. If you
-renamed yours, put its new name in the settings and restart the server. To accept the organization
-that has the name now, run `orca-connector org accept <organization>`. It looks up the public ID on
-GitHub and prints it; compare it with `https://api.github.com/orgs/<organization>`. People who aren't
-in that organization are then suspended at their next check. The command also works before the first
-sign-in. A name that no organization has any more counts as no clear answer.
+first member signs in, since a name can pass to someone else after a rename or deletion. A mismatched
+ID blocks sign-in through that name and counts as an unconfirmed membership. The same seven-day
+limit applies. The warning records the organization name, both IDs and the `orca-connector org accept`
+command. If you renamed your organization, put its new name in the settings and restart the server.
+To accept the organization that now has the name, verify its identity and run
+`orca-connector org accept <organization>`. The command looks up and prints its public ID and also
+works before the first sign-in. An organization name that no longer exists also leaves membership
+unconfirmed.
 
 GitHub access and refresh tokens are kept in `<db>.github.json` next to `<db>.slack.json`, with mode
 `0600`. Keep both files and backups private.
 
-A few sign-ins from one address can wait for GitHub at once. The server takes the address from the end
-of `X-Forwarded-For`, so have the proxy in front of it set that header; without it everyone shares one
-address. Refused callbacks of unknown people are one line a minute in the log,
-`github-callbacks-refused`, with their number and reasons.
+A few sign-ins from one address can wait for GitHub at once. The server trusts the last address in
+`X-Forwarded-For`. Restrict access to the backend port to your trusted reverse proxy. Configure the
+proxy to set the header to the actual client's address or to append that address as its final entry.
+Without the header, clients behind the same proxy share its connection address. Refused callbacks
+from unknown people are counted in a single `github-callbacks-refused` log entry per minute.
 
-The previous server version can open the same database. On rollback, active tokens keep
+The previous server version without GitHub sign-in can open the same database. On rollback, active tokens keep
 working and suspended tokens stay rejected. A rollback or disabling sign-in stops membership
 checks. To restore suspended tokens, run this version with GitHub sign-in enabled and have the
 owner sign in again. An administrator can permanently revoke a suspended token with this

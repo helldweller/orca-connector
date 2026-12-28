@@ -223,6 +223,17 @@ test('OAuth rejects state and PKCE mismatches, replay and callbacks in another b
   assert.doesNotMatch(app.logs.join('\n'), /gho_example|example-secret|code_verifier/)
 })
 
+test('a late callback from an older tab leaves the current sign-in cookie intact', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  const browser = app.browser()
+  const older = app.github.approve((await browser.begin()).headers.get('location')!, user)
+  const current = app.github.approve((await browser.begin()).headers.get('location')!, user)
+  assert.equal((await browser.visit(older)).status, 403)
+  assert.equal(app.github.calls.length, 0)
+  assert.equal((await browser.visit(current)).status, 303)
+})
+
 test('browser forms require CSRF and same Origin, with distinct browser and Orca credentials', async (t) => {
   const app = await setup(t)
   const browser = app.browser()
@@ -413,26 +424,59 @@ test('daily checks leave credentials alone on outages, then suspend held polls a
   assert.match(app.logs.join('\n'), /github-token-restored/)
 })
 
-test('a second 401 from GitHub identity suspends and an admin can permanently revoke a suspended token', async (t) => {
+test('a second 401 from either GitHub endpoint suspends with another active member and can be made permanent', async (t) => {
+  const app = await setup(t)
+  const user = app.github.add(10, 'member')
+  const browser = app.browser()
+  await app.signIn(browser, user)
+  const token = issued((await app.newComputer(browser)).html)
+  app.advance(3 * RETRY_INTERVAL)
+  const other = app.browser()
+  await app.signIn(other, app.github.add(11, 'other'))
+  await app.newComputer(other)
+  user.revoked = true
+  app.advance(MEMBERSHIP_INTERVAL - 3 * RETRY_INTERVAL)
+  await app.computersPage.upkeep()
+  assert.equal((await app.orca(token)).status, 200)
+  app.advance(RETRY_INTERVAL - 1)
+  await app.computersPage.upkeep()
+  assert.equal((await app.orca(token)).status, 200)
+  user.revoked = false
+  user.orgs.set(GITHUB_ORG, 'unauthorized')
+  app.advance(1)
+  await app.computersPage.upkeep()
+  assert.equal((await app.orca(token)).status, 401)
+  assert.match(app.logs.join('\n'), /github-token-suspended.*"reason":"unauthorized"/)
+  app.store.revokeToken(app.accounts.computers(user.id)[0]!.storeName)
+  user.orgs.set(GITHUB_ORG, 'active')
+  assert.equal((await app.signIn(browser, user)).status, 303)
+  assert.equal((await app.orca(token)).status, 401)
+})
+
+test('repeated 401s without an active comparison use the seven-day limit', async (t) => {
   const app = await setup(t)
   const user = app.github.add(10, 'member')
   const browser = app.browser()
   await app.signIn(browser, user)
   const token = issued((await app.newComputer(browser)).html)
   user.revoked = true
-  app.advance(MEMBERSHIP_INTERVAL)
-  await app.computersPage.upkeep()
-  assert.equal((await app.orca(token)).status, 200)
-  app.advance(RETRY_INTERVAL - 1)
-  await app.computersPage.upkeep()
-  assert.equal((await app.orca(token)).status, 200)
-  app.advance(1)
-  await app.computersPage.upkeep()
-  assert.equal((await app.orca(token)).status, 401)
-  assert.match(app.logs.join('\n'), /github-token-suspended.*"reason":"unauthorized"/)
-  app.store.revokeToken(app.accounts.computers(user.id)[0]!.storeName)
-  assert.equal((await app.signIn(browser, user)).status, 303)
-  assert.equal((await app.orca(token)).status, 401)
+  await app.hourly(25)
+  assert.ok(app.store.authenticate(token))
+
+  const other = app.github.add(11, 'other')
+  const otherBrowser = app.browser()
+  await app.signIn(otherBrowser, other)
+  await app.newComputer(otherBrowser)
+  for (const problem of ['rate_limit', 'error'] as const) {
+    other.orgs.set(GITHUB_ORG, problem)
+    await app.hourly(1)
+    assert.ok(app.store.authenticate(token))
+  }
+  await app.hourly(7 * 24 - 28)
+  assert.ok(app.store.authenticate(token))
+  await app.hourly(1)
+  assert.equal(app.store.authenticate(token), null)
+  assert.equal(app.logged('github-token-suspended')[0]?.reason, 'unconfirmed')
 })
 
 test('daily checks refresh rotating GitHub credentials before testing membership', async (t) => {
@@ -451,8 +495,12 @@ test('daily checks refresh rotating GitHub credentials before testing membership
   assert.ok(app.store.authenticate(token))
   assert.match(readFileSync(app.tokenPath, 'utf8'), /ghr_example_10_1/)
   assert.doesNotMatch(app.logs.join('\n'), /gho_example|ghr_example/)
+  const other = app.browser()
+  app.advance(3 * RETRY_INTERVAL)
+  await app.signIn(other, app.github.add(11, 'other'))
+  await app.newComputer(other)
   user.revoked = true
-  app.advance(MEMBERSHIP_INTERVAL)
+  app.advance(MEMBERSHIP_INTERVAL - 3 * RETRY_INTERVAL)
   await app.computersPage.upkeep()
   assert.ok(app.store.authenticate(token))
   app.advance(RETRY_INTERVAL)
@@ -530,7 +578,7 @@ test('a server that was off for longer than the limit warns a day before it susp
   assert.equal(app.store.authenticate(token), null)
 })
 
-test('the organization that let a person in decides, also when another one gives no clear answer', async (t) => {
+test('leaving an organization suspends only when every allowed organization gives a clear denial', async (t) => {
   const app = await setup(t, { ...SETUP, orgs: [GITHUB_ORG, 'example-other'] })
   const people = [app.github.add(10, 'left'), app.github.add(11, 'unclear', 'active', 'example-other')] as const
   people[0].orgs.set('example-other', 'approval')
@@ -544,11 +592,16 @@ test('the organization that let a person in decides, also when another one gives
   people[1].orgs.set('example-other', 'approval')
   app.advance(MEMBERSHIP_INTERVAL)
   await app.computersPage.upkeep()
-  assert.equal(app.store.authenticate(tokens[0]!), null)
+  assert.ok(app.store.authenticate(tokens[0]!))
   assert.ok(app.store.authenticate(tokens[1]!))
+  assert.equal((await app.signIn(app.browser(), people[0])).status, 403)
+  assert.ok(app.store.authenticate(tokens[0]!))
+  people[0].orgs.set('example-other', 'absent')
+  await app.hourly(1)
+  assert.equal(app.store.authenticate(tokens[0]!), null)
 })
 
-test('another organization under the same name suspends nobody and lets nobody in until it is accepted', async (t) => {
+test('an organization ID mismatch blocks sign-in and suspends unconfirmed tokens after a warning', async (t) => {
   const app = await setup(t)
   const [member, stranger] = [app.github.add(10, 'member'), app.github.add(11, 'stranger', 'absent')]
   const browser = app.browser()
@@ -562,17 +615,29 @@ test('another organization under the same name suspends nobody and lets nobody i
   assert.match(refused.html, /not the one it knew before/)
   assert.equal(app.accounts.member(stranger.id), undefined)
   assert.equal((await app.signIn(app.browser(), member)).status, 503)
-  await app.hourly(10 * 24)
+  await app.hourly(6 * 24 - 1)
   assert.ok(app.store.authenticate(token))
   assert.equal(app.logged('github-suspension-ahead').length, 0)
+  await app.hourly(1)
+  const [warning] = app.logged('github-suspension-ahead')
+  assert.deepEqual(warning, {
+    event: 'github-suspension-ahead', githubId: 10, login: 'member',
+    reason: 'organization', organization: GITHUB_ORG, knownId: 1000, foundId: 2000,
+    command: `orca-connector org accept ${GITHUB_ORG}`,
+    confirmedAt: new Date(app.now() - 6 * MEMBERSHIP_INTERVAL).toISOString(),
+    suspendAt: new Date(app.now() + MEMBERSHIP_INTERVAL).toISOString()
+  })
   assert.deepEqual(app.logged('github-membership-check-failed')[0], {
     event: 'github-membership-check-failed', githubId: 10, login: 'member',
     reason: 'organization', organization: GITHUB_ORG, knownId: 1000, foundId: 2000
   })
+  await app.hourly(23)
+  assert.ok(app.store.authenticate(token))
+  await app.hourly(1)
+  assert.equal(app.store.authenticate(token), null)
   const { stdout } = await exec(process.execPath, ['--import', app.github.asModule('/orgs/'), MAIN, 'org', 'accept', 'Example-Org', '--db', app.path])
   assert.match(stdout, /"organization":"example-org","id":2000/)
   assert.equal((await app.signIn(app.browser(), stranger)).status, 303)
-  await app.hourly(1)
   assert.equal(app.store.authenticate(token), null)
 })
 

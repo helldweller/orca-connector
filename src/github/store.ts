@@ -11,15 +11,14 @@ export const COMPUTER_NAME = /^[\p{L}\p{M}\p{N} ._-]{1,64}$/u
 
 export type Member = GitHubUser & {
   suspended: number
-  /** The organization that let them in, and when GitHub last confirmed it. Null before the first sign-in. */
-  orgId: number | null
+  /** When GitHub last confirmed their membership. Null before the first sign-in. */
   confirmedAt: number | null
   /** When the log said that they are about to be suspended for want of a confirmation. */
   warnedAt: number | null
   /** What a 401 means so far: 0 there was none, 1 one of their own, 2 one that others got as well. */
   unauthorized: number
 }
-const MEMBER = `gm.id, gm.login, gm.suspended, gm.org_id AS orgId, gm.confirmed_at AS confirmedAt,
+const MEMBER = `gm.id, gm.login, gm.suspended, gm.confirmed_at AS confirmedAt,
   gm.warned_at AS warnedAt, gm.unauthorized`
 const LIVE = `gm.suspended = 0 AND EXISTS (SELECT 1 FROM github_computers gc JOIN computers c ON c.id = gc.computer_id
   WHERE gc.github_id = gm.id AND c.token_hash IS NOT NULL)`
@@ -91,8 +90,7 @@ export class GitHubStore {
   due(now: number): Member[] {
     const due = this.store.all<Member>(`SELECT ${MEMBER} FROM github_members gm
       WHERE gm.check_at <= ? AND ${LIVE} ORDER BY gm.check_at, gm.id LIMIT 8`, now)
-    // A second 401 suspends. People are checked at different times, so someone else is asked with them:
-    // when GitHub turns away everyone, it is about the app and not about the person.
+    // A second 401 needs a successful comparison. People are checked at different times, so ask someone else too.
     const [only] = due
     if (due.length === 1 && only?.unauthorized === 1) {
       due.push(...this.store.all<Member>(`SELECT ${MEMBER} FROM github_members gm
@@ -116,10 +114,10 @@ export class GitHubStore {
       this.store.run('INSERT INTO github_orgs (login, id) VALUES (?, ?) ON CONFLICT DO NOTHING', org.login, org.id)
       // Someone else may have been the first to come in meanwhile.
       if (this.orgs().get(org.login) !== org.id) throw new GitHubRefusal('organization')
-      this.store.run(`INSERT INTO github_members (id, login, org_id, confirmed_at, check_at) VALUES (?, ?, ?, ?, ?)
-        ON CONFLICT (id) DO UPDATE SET login = excluded.login, org_id = excluded.org_id,
+      this.store.run(`INSERT INTO github_members (id, login, confirmed_at, check_at) VALUES (?, ?, ?, ?)
+        ON CONFLICT (id) DO UPDATE SET login = excluded.login,
           confirmed_at = excluded.confirmed_at, check_at = excluded.check_at, warned_at = NULL, unauthorized = 0`,
-        id, login, org.id, now, now + MEMBERSHIP_INTERVAL)
+        id, login, now, now + MEMBERSHIP_INTERVAL)
     })
   }
 

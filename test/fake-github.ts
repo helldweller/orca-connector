@@ -8,7 +8,7 @@ export const GITHUB_ID = 'example-client'
 export const GITHUB_SECRET = 'example-secret'
 export const GITHUB_ORG = 'example-org'
 
-type Membership = 'active' | 'billing' | 'pending' | 'absent' | 'approval' | 'hidden' | 'sso' | 'rate_limit' | 'error' | 'network'
+type Membership = 'active' | 'billing' | 'pending' | 'absent' | 'approval' | 'hidden' | 'sso' | 'unauthorized' | 'rate_limit' | 'error' | 'network'
 type Person = {
   id: number; login: string; token: string; revoked: boolean; orgs: Map<string, Membership>
   refresh?: { token: string; sequence: number; loseResponse?: true }
@@ -152,6 +152,7 @@ export class FakeGitHub {
       return json(403, { message: 'The organization has enabled OAuth App access restrictions.' })
     }
     if (membership === 'sso') return { ...json(403, {}), headers: { 'x-github-sso': 'required' } }
+    if (membership === 'unauthorized') return json(401, {})
     if (membership === 'rate_limit') return { ...json(403, {}), headers: { 'x-ratelimit-remaining': '0' } }
     if (membership === 'error') return json(503, {})
     if (path.startsWith('/orgs/')) return json(200, organization)
