@@ -1,41 +1,209 @@
 # orca-connector
 
+English · [Русский](README.ru.md)
+
 Self-host the Slack connector for [Orca](https://github.com/stablyai/orca). This unofficial server
-supports Orca v1.4.323 and v1.4.322. The internal protocol can change in any release. Build
-[the Orca fork](https://github.com/helldweller/orca) using its build instructions. The fork lets you
-set the connector address and token under Settings → Bots.
+receives Slack messages over Socket Mode and delivers them to bots running in
+[the Orca fork](https://github.com/helldweller/orca). The fork's v1.4.324 release works with the server.
+The internal protocol can change in any Orca release.
 
-## Run it
+## Get your first reply in Slack
 
-### With Docker
+You will run a connector, add your Orca bot to a Slack channel and get a reply there. You need Docker
+with Compose for the main path, a computer that can run the fork and an Orca bot with a working agent.
+You also need a Slack account that can generate an app configuration token and install an app in
+your Slack workspace, or an administrator who can approve the installation. You can use the fork
+with this connector without an Orca account.
 
-Install Docker with the Compose plugin. On the connector host, run these commands in Bash.
+While the custom connector is on, Orca Cloud sign-in, its GitHub, Linear, Discord and webhook
+connectors, and account-based phone access are unavailable. Phone notifications from that computer
+stop even with a direct connection. If the connector fails, Orca shows the error and does not fall
+back to Orca Cloud. Slack approval and Stop buttons require the fork. In-app updates are off and
+installing or updating Orca over SSH is unavailable in this build. Existing SSH servers keep
+working. Install new fork releases manually as upstream changes are merged.
+
+### 1. Choose where to run the connector
+
+- **Same computer as Orca and your browser.** Follow the Docker steps below. The connector is
+  reachable on loopback.
+- **Separate computer, or several Orca computers.** Set up an [HTTPS proxy](#reach-it-from-another-computer).
+  Orca and your browser must be able to reach it, including through the VPN if it is required.
+- **Kubernetes.** Use the [VPN-only deployment](#on-kubernetes).
+
+Anyone with access to the connector's data can read bot messages and Slack tokens. If agents can
+read those files or administer Docker on the host, follow [Keep it away from the agents](#keep-it-away-from-the-agents)
+before connecting a bot with real Slack credentials.
+
+### 2. Start the server and check it
+
+**On the connector host.** Install Git, curl and Docker with the Compose plugin. Run these commands
+in Bash and keep the terminal open for commands that use the `orca-connector` function.
 
 ```sh
 git clone https://github.com/helldweller/orca-connector.git
 cd orca-connector
 docker compose up --build --wait
+curl -fsS http://127.0.0.1:8787/connected
 
 orca-connector() {
   docker compose exec -T connector orca-connector "$@"
 }
 ```
 
-The service publishes `http://127.0.0.1:8787`. In `.env` next to `compose.yaml`, set
-`ORCA_CONNECTOR_PORT` to change the host port and `ORCA_CONNECTOR_PUBLIC_URL` for a proxy.
+Compose waits for a healthy container. The HTTP check should return an HTML page titled
+**Connected**. At this point you have verified that the server answers. The Slack setup comes later.
+For a native installation, use [Without Docker](#without-docker), then continue below.
+
+### 3. Get a computer token
+
+**On the connector host.** In the same terminal, issue a token for the computer that runs the bot
+and save it when printed. The example uses `desk` as its name on the server.
+
+```sh
+orca-connector token issue desk </dev/null
+```
+
+**If someone else runs the connector**, get the server address and a dedicated token from the
+operator. If they enabled [GitHub sign-in](#github-sign-in-for-computer-tokens), open
+`https://connector.example.com/computers` in your browser, sign in, enter a **Computer name** and
+click **Add computer**. Copy the token from the **Computer token** page. Keep it private and use it
+on [one computer](#one-token-per-computer).
+
+### 4. Back up your data and install the Orca fork
+
+**On the Orca computer.** Open the [latest fork release](https://github.com/helldweller/orca/releases/latest).
+If your Orca is newer than the fork, wait for a matching or newer build. The fork replaces the regular
+app and uses the same data folders. Quit Orca before copying existing data. The commands below print
+the backup folder so you can find it when switching back. If only one of the source folders exists,
+omit the missing one. On a fresh install, skip the backup.
+
+**Linux (Ubuntu or Debian, x64).** Quit using **File › Exit**. Copy your data:
+
+```sh
+backup=$(mktemp -d "$HOME/orca-backup.XXXXXXXX") &&
+cp -a ~/.config/orca ~/.orca "$backup/" &&
+printf '%s\n' "$backup"
+```
+
+Download the `amd64-fork.deb` package and `SHA256SUMS`. Run the check and install from the download
+folder with just the selected fork package:
+
+```sh
+sha256sum --check --ignore-missing SHA256SUMS &&
+(sudo dpkg -i orca-ide_*_amd64-fork.deb || sudo apt-get install -f)
+```
+
+**macOS (13.4 or later).** Quit Orca and copy your data:
+
+```sh
+backup=$(mktemp -d "$HOME/orca-backup.XXXXXXXX") &&
+cp -pR "$HOME/Library/Application Support/orca" ~/.orca "$backup/" &&
+printf '%s\n' "$backup"
+```
+
+Download the Intel (`macos-x64-fork.dmg`) or Apple silicon (`macos-arm64-fork.dmg`) build and
+`SHA256SUMS`. From the download folder, verify the disk image:
+
+```sh
+shasum -a 256 --ignore-missing -c SHA256SUMS
+```
+
+Open the verified image, drag Orca into Applications and choose **Replace** if asked. Open Orca.
+For the warning about the unnotarized build, click **Done**, then go to **System Settings ›
+Privacy & Security › Security** and use **Open Anyway** as described on the release page. A managed
+Mac may block this. Permission and keychain prompts can recur on each update.
+
+In v1.4.324 the Intel app started, but the release's app check stopped at the connector configuration
+step. A full minute of uptime and connection to a custom connector server remain unverified there.
+On Apple silicon, app launch, signature verification, `orca status`, in-app updates and connection
+to a custom connector server remain unverified. On both, the System Settings steps, keychain and
+permission prompts, replacing regular Orca and going back are unverified. Windows is untested and
+has no package. For other systems, see the fork's [build instructions](https://github.com/helldweller/orca/blob/self-hosted-connectors/docs/development.md).
+
+### 5. Point Orca at your connector
+
+**In Orca on the bot's computer.** Open the fork and make sure bots are enabled and you have a bot.
+Go to **Settings › Bots › Your own connector server**, turn it on and enter the server address
+(`http://127.0.0.1:8787` for the local Docker setup, or the HTTPS address you set up or received)
+and the computer token. Choose **Check** and look for `The server answered and took the token.`
+Choose **Save**, then **Restart Orca**. The switch should still be on when Orca reopens. Orca starts
+its delivery connection once a bot has Slack.
+
+### 6. Install the Slack app and say hello
+
+1. **In Orca.** Open the bot's Slack connector. Choose **Add to Slack** to open **Connect Slack**,
+   then click **Get config token**.
+2. **In your browser.** On [Slack's app settings page](https://api.slack.com/apps), find **Your App
+   Configuration Tokens**, click **Generate Token** and choose the workspace where the bot will run.
+   Copy the **Refresh Token** (`xoxe-…`) and paste it into Orca.
+3. **In Orca and your browser.** Click **Create Slack app**, then **Approve in Slack**. Approve with the
+   same Slack account you used to generate the token. If Slack requires an administrator's approval,
+   get it and return to finish the installation. Your browser returns to the connector with a
+   confirmation. See [the return address](#from-orca) if the browser cannot get back.
+4. **In Slack.** In a channel, enter `/invite @Researcher` using your bot's Slack name, then send
+   `@Researcher Reply with hello`. You can also send the bot a direct message. Look for its reply
+   in the channel thread or in the DM.
+
+### 7. Control who can ask and where
+
+**In Orca.** You own the bot you connected. Add people under **Who can ask** in its Slack connector
+settings. They can ask in the channels the bot has joined and in DMs, subject to the server's
+[access rules](#in-slack). Everyone in a channel can read the bot's replies.
+
+**On the connector host.** To limit a bot to particular channels or DMs, get the bot ID with
+`orca-ide bot list --json` on Linux and copy the channel ID in Slack. For example, the following
+keeps one channel and DMs. The command prints the new limits and applies them immediately.
+
+```sh
+bot_id='your-orca-bot-id'
+orca-connector slack limit "$bot_id" --channel C0123ABCD --channel dm
+```
+
+### If something goes wrong
+
+| What you see | What to do |
+| --- | --- |
+| The connector setting is missing | Check that you opened the fork on the computer that hosts the bot. |
+| Orca asks for Orca Cloud sign-in during Slack setup | Check that the custom connector is on and restart Orca after saving. |
+| The server is unreachable | Try `/connected` at the configured address in your browser. Check the server, address and VPN. |
+| Orca refuses the computer token | Check that you pasted the token for this computer. Ask the operator for a replacement or use `/computers` if enabled. |
+| Another computer uses the same token | See [One token per computer](#one-token-per-computer). |
+| Slack refuses the configuration token | Generate a fresh **Refresh Token** for the correct workspace. A refresh token is exchanged once. |
+| Slack waits for an administrator | Ask a workspace administrator to approve the app, then finish the installation. |
+| The browser cannot return from Slack | Check the [callback address and network access](#from-orca). |
+| Orca shows the bot connected but it stays silent | Check Orca is running, both services can reach the network they need, the bot is in the channel, and the sender and channel are allowed. Check the [server logs](#operate-the-server). If you need a fresh setup, use **Remove from …** in Orca, delete the old app at [api.slack.com/apps](https://api.slack.com/apps) and connect again. |
+
+### Return to regular Orca
+
+**On the Orca computer.** Turn off **Your own connector server** and quit Orca. Install the regular
+package for your previous version from [upstream releases](https://github.com/stablyai/orca/releases).
+To restore the pre-fork profile, keep Orca closed, move the current data folders aside and copy the
+saved folders back to their original locations from step 4. On macOS, the regular app may ask for
+keychain access and permissions again. With the switch off, packaged fork builds can also use Orca
+Cloud.
+
+## Run it
+
+### With Docker
+
+Run `docker compose` in the checkout from [step 2](#2-start-the-server-and-check-it). In `.env`
+next to `compose.yaml`, set `ORCA_CONNECTOR_PORT` to change the host port and
+`ORCA_CONNECTOR_PUBLIC_URL` for a proxy.
 The named volume at `/data` holds the database and Slack tokens across container replacements.
 Docker restarts a running service after a reboot, unless you stopped it.
 
 ### Without Docker
 
-Install Node.js 24 and clone as above. Start the server in a terminal in the checkout.
+Install Node.js 24 and clone the repository as in [step 2](#2-start-the-server-and-check-it).
+Start the server in a terminal in the checkout.
 
 ```sh
 npm ci && npm run build
 node --disable-warning=ExperimentalWarning dist/src/cli/main.js serve
 ```
 
-The server does not restart automatically. In a second terminal in the checkout, define the CLI.
+Look for the `listening` log entry, then run the same HTTP check as in step 2. The server does
+not restart automatically. In a second terminal in the checkout, define the CLI.
 
 ```sh
 orca-connector() {
@@ -49,9 +217,11 @@ Use the same database path for the server and CLI via `ORCA_CONNECTOR_DB` or `--
 ### Reach it from another computer
 
 Keep the published port on loopback. Run an HTTPS proxy, for example
-`caddy reverse-proxy --from connector.example.net --to 127.0.0.1:8787`. Set the public URL to
-`https://connector.example.net` (`--public-url` without Docker). Allow 4 MB requests and at least
-60 seconds without a response. Orca and your browser need access to the proxy.
+`caddy reverse-proxy --from connector.example.com --to 127.0.0.1:8787`. Set the public URL to
+`https://connector.example.com`. With Docker, set `ORCA_CONNECTOR_PUBLIC_URL` and apply it with
+`docker compose up --wait`. Without Docker, relaunch `serve` with `--public-url`. Allow 4 MB
+requests and at least 60 seconds without a response. From the Orca computer and browser, check that
+the proxy serves `/connected`.
 
 ### On Kubernetes
 
@@ -62,7 +232,8 @@ use a different controller or proxy, allow 4 MB requests there too.
 
 Edit these in the file:
 
-- `connector.example.com`: your domain, in the Ingress and in `--public-url`.
+- Your domain, in the Ingress and in `--public-url`. Replace `connector.your.domain` in the
+  first command below to update both places.
 - `ingressClassName`, and the controller's namespace in the NetworkPolicy if it is not
   `ingress-nginx`.
 - `whitelist-source-range`: your VPN subnets.
@@ -74,6 +245,8 @@ kubectl -n orca-connector create secret tls orca-connector-tls --cert=fullchain.
 kubectl -n orca-connector apply -f deploy/kubernetes.yaml
 kubectl -n orca-connector rollout status deploy/orca-connector
 ```
+
+After the rollout succeeds, open `/connected` at the Ingress address from inside the VPN.
 
 **VPN only.** As shipped, the list holds only `192.0.2.0/32`, which nobody has, so everyone gets 403.
 Keep it and add your subnets: `"192.0.2.0/32,10.8.0.0/16"`.
@@ -95,31 +268,23 @@ cannot reach a server inside a VPN, so use the DNS-01 challenge. With your own C
 computer must trust it, for Orca's desktop app and for the browser. On Linux Orca reads
 `~/.pki/nssdb`: `certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n my-ca -i ca.crt`.
 
-**Colleagues.** Members can get their own computer tokens with [GitHub sign-in](#github-sign-in-for-computer-tokens).
-You can also issue a token for each computer yourself. A token works on [one computer](#one-token-per-computer).
+**CLI on Kubernetes.** Define the wrapper below, then follow [step 3](#3-get-a-computer-token).
+To revoke a computer's access, use `orca-connector token revoke desk`.
 
 ```sh
 orca-connector() {
   kubectl -n orca-connector exec -i deploy/orca-connector -c connector -- orca-connector "$@"
 }
-orca-connector token issue anna </dev/null
 ```
 
-Revoke it when they leave.
-
-```sh
-orca-connector token revoke anna
-```
-
-Then follow [Connect a bot to Slack](#connect-a-bot-to-slack). If you connect **By hand**, restart
-with `kubectl -n orca-connector rollout restart deploy/orca-connector`. Slack needs no inbound
-connection: events arrive over Socket Mode, and after **Allow** your own browser opens
-`https://connector.your.domain/slack/oauth/callback`.
+If you connect [by hand](#by-hand), restart with
+`kubectl -n orca-connector rollout restart deploy/orca-connector`. Slack needs no inbound
+connection. After **Allow** your browser reaches the [callback](#from-orca) through the Ingress.
 
 Whoever can `exec` into the pod or read the volume can read the Slack and GitHub tokens and everyone's
 messages.
 
-**Update.** [Back up](deploy/README.md) first: a newer version can change the database so that the
+**Update.** [Back up](deploy/README.md) first. A newer version can change the database so that the
 older one refuses it. `latest` is the newest release, and
 `kubectl -n orca-connector rollout restart deploy/orca-connector` pulls it. To pin a release, put its
 tag, such as `v0.1.0`, in both `image:` lines and apply the file again.
@@ -140,6 +305,17 @@ GitHub sign-in is optional. With no GitHub settings, `/computers` and `/github/o
    flags or a comma-separated `ORCA_CONNECTOR_GITHUB_ORGS`, such as `example-org,example-other`.
    The command-line flags take precedence over their environment equivalents. A partial GitHub
    configuration stops startup.
+
+   With Docker Compose, set `ORCA_CONNECTOR_GITHUB_CLIENT_ID`,
+   `ORCA_CONNECTOR_GITHUB_CLIENT_SECRET` and `ORCA_CONNECTOR_GITHUB_ORGS` in `.env` next to
+   `compose.yaml`. Set `ORCA_CONNECTOR_PUBLIC_URL` to the origin you used in step 1. Restrict
+   access to `.env` and apply the settings from that directory:
+
+   ```sh
+   chmod 600 .env
+   docker compose up --wait
+   ```
+
 3. If an organization restricts OAuth apps, have an owner approve this app in the organization's
    **Settings → Third-party access → OAuth app policy**. Members can request approval from GitHub
    under **Settings → Applications → Authorized OAuth Apps**. The app requests `read:org`.
@@ -214,18 +390,11 @@ authorization headers and referrers. See the [Kubernetes secret setup](deploy/RE
 
 ## Connect a bot to Slack
 
-First connect the Orca computer that hosts the bot. Issue its token and save it when printed.
-
-```sh
-orca-connector token issue desk </dev/null
-```
-
-In Orca under **Settings → Bots → Your own connector server** for that computer, enable the server, enter
-its URL and the token, save and restart Orca.
+For the full setup, start at [Get your first reply in Slack](#get-your-first-reply-in-slack).
 
 ### One token per computer
 
-Issue a token for every computer. If a second computer uses a token whose computer has connected bots, the
+If a second computer uses a token whose computer has connected bots, the
 server refuses it, also while the first one is off. The first keeps working. The second shows why under
 **Your own connector server** and when you connect a bot to Slack, and the server logs `token-in-use` with
 both computers' names. **Check** tests only the address and the token, so it still says
@@ -247,15 +416,11 @@ old one they also get the bots of whoever had it before.
 
 ### From Orca
 
-1. Open the bot in Orca and choose **Connect Slack**. On [api.slack.com/apps](https://api.slack.com/apps),
-   under **Your App Configuration Tokens**, generate a token for your workspace. Paste its refresh token
-   (`xoxe-…`) in Orca and press **Create Slack app**. The server makes the bot's Slack app from
-   [slack-manifest.yaml](slack-manifest.yaml).
-2. Approve the app in Slack with the account whose token you pasted. That account owns the bot. The
-   browser comes back to the connector server, and the bot starts without a restart.
-3. Invite the bot to a channel (`/invite @Your bot`) or send it a direct message.
+In [the guided Slack setup](#6-install-the-slack-app-and-say-hello), the server creates the bot's app
+from [slack-manifest.yaml](slack-manifest.yaml) and starts it after approval, without a restart.
 
-The bot's Slack @name uses Latin letters and can include digits. To rename it after installation, open
+The bot's Slack @name uses Latin letters and can include digits. The connector transliterates Cyrillic.
+To rename it after installation, open
 the app's settings under **Tools & settings → Manage apps** in Slack and edit the [bot user](https://docs.slack.dev/concepts/app-design/#bot-names).
 Run `orca-connector slack name <bot-id> Researcher` on the connector host to set the name for the next
 Slack app Orca creates for that bot.
@@ -286,12 +451,9 @@ To allow another person or workspace, the server operator names the person's Sla
 orca-connector bot add 'the-bot-id' --computer desk --owner 'U0OWNER'
 ```
 
-You and the people under **Who can ask** can use the bot in every channel it was invited to and in direct
-messages. `orca-connector slack limit` narrows that at once.
-
 **The way back from Slack.** By default Slack returns the browser to
 `http://localhost:<port>/slack/oauth/callback`, with the port of the public URL. So the browser must run on
-the connector host or reach it through a tunnel, for example `ssh -L 8787:127.0.0.1:8787 connector-host`.
+the connector host or reach it through a tunnel, for example `ssh -L 8787:127.0.0.1:8787 connector.example.com`.
 With an `https://` public URL Slack returns to that address instead. Slack's
 [PKCE page](https://docs.slack.dev/authentication/using-pkce) allows `http://localhost` and its
 [install page](https://docs.slack.dev/authentication/installing-with-oauth) asks for HTTPS. If Orca or
@@ -320,7 +482,7 @@ a bot connected by hand. The app stays in Slack until you delete it on api.slack
    Paste [slack-manifest.yaml](slack-manifest.yaml), change the names and install the app. Copy the
    **Bot User OAuth Token** (`xoxb-…`) from **OAuth & Permissions**. In **Basic Information →
    App-Level Tokens**, generate an `xapp-…` token with `connections:write`. Invite the app to its
-   channel (`/invite @My Orca bot`) and copy the channel ID.
+   channel and copy the channel ID.
 
 3. Paste each token when prompted. Keep Slack tokens out of `.env` and command arguments.
 
@@ -430,7 +592,8 @@ docker compose up --no-build --wait
 
 The project name in `.env` applies in new terminals. Define the CLI wrapper again as needed.
 Without Docker, stop `serve` and CLI writes, note `git rev-parse HEAD`, and back up the database,
-any WAL and SHM files, and `orca-connector.db.slack.json`. Then `git pull --ff-only` and rebuild.
+any WAL and SHM files, and `orca-connector.db.slack.json` and `orca-connector.db.github.json` if
+present. Then `git pull --ff-only` and rebuild.
 To roll back, check out the saved revision, restore into an empty data directory and rebuild.
 An earlier version run on the current database instead forgets what `orca slack post` sent after
 `--keep-days`, so `edit` and `delete` refuse those posts.
@@ -455,7 +618,7 @@ docker context ls
 docker info --format '{{.ServerVersion}}'
 sudo -n -l
 ls /proc/12345/root/data
-ssh -o BatchMode=yes -o ConnectTimeout=5 connector-admin@connector.example.net true
+ssh -o BatchMode=yes -o ConnectTimeout=5 connector-admin@connector.example.com true
 ```
 
 Check for no privileged groups (`docker`, `libvirt`, `lxd`, `disk`), no passwordless admin
@@ -478,8 +641,8 @@ leaks, run `token revoke`, issue a replacement and update Orca.
 
 ## In Slack
 
-- Mention the bot to start a thread, then continue there without mentions. DMs need no mention.
-  The bot sees thread history with each author's access marked. Everyone in the channel can read replies.
+- After you mention the bot in a channel, continue in its thread without mentions. DMs need no mention.
+  The bot sees thread history with each author's access marked.
 - **Stop** targets the displayed turn. Only the owner can use it or answer a question with buttons.
   Slack supports **Allow once** and **Reject** when Orca sends the full command and suitable options.
   Answer in Orca when the card cannot show the full question or command, and give lasting permission there.
@@ -488,11 +651,13 @@ leaks, run `token revoke`, issue a replacement and update Orca.
 - After reconnecting, the server reads missed messages in the bot's channels, known DMs and threads
   from the last 7 days. Orca gets at most 24 hours of missed messages. Press missed buttons again.
   Look for `slack-caught-up` and `slack-catch-up-limited` in the log.
-- The owner can ask. So can the people listed in Orca, unless the bot was added by hand: then use
-  `--allow-listed` to include them. `--only-owner` refuses everyone but the owner.
+- For a bot added by hand, enable its **Who can ask** list with
+  `orca-connector slack limit "$bot_id" --allow-listed`. The command needs no tokens.
+  `--only-owner` limits access to the owner.
   Guests, bots, deactivated accounts and external users are refused. Shared external channels and group
-  DMs are refused. `slack limit` changes these limits without a restart. `--channel` replaces the whole
-  list, so name every place at once: `--channel C0123ABCD --channel dm` keeps the channel and DMs.
+  DMs are refused. `--channel` replaces the whole list, so name every place at once as in
+  [step 7](#7-control-who-can-ask-and-where). `--all-channels` restores access in all channels the
+  bot has joined and in DMs.
 - Logs hold IDs and outcomes, and computers' names when two use one token. Messages and replies are
   kept for 7 days (`--keep-days`) and old data is pruned to stay within the database budget
   (`--max-db-mb`, default 500).
@@ -517,10 +682,8 @@ In a bot's chat, `orca bot connectors` lists the bot's workspace, its channels a
   conversation from here would take `im:write`.
 - Files, search by words, cards, reply buttons, scheduled posts, pins, canvases and lists are not
   supported. Orca turns most of them down itself and calls this server "Orca Cloud" when it does.
-- **Who can ask** in Orca finds full members only, since the server refuses everyone else. In a large
-  workspace the first search may be incomplete. Search again to read further. For a bot added by hand the
-  list has no effect until `orca-connector slack limit "$bot_id" --allow-listed`, which needs no tokens and
-  no restart.
+- **Who can ask** in Orca finds full members only. In a large workspace the first search may be
+  incomplete. Search again to read further.
 
 ## Releases
 
@@ -538,6 +701,11 @@ workflow ends. If the tag and the version differ, nothing is published: delete t
 `gh release delete v0.2.0 --cleanup-tag` and create it again.
 
 ## Develop
+
+Update `README.md` and `README.ru.md` together.
+
+The server accepts protocol v1 for hello and v1 or v2 for events. It uses the Orca release string
+only for logging.
 
 ```sh
 npm ci
