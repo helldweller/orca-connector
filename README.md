@@ -83,8 +83,8 @@ answer.
 
 The list works only if the controller sees the client's real address. Behind a load balancer or NAT
 you may need `externalTrafficPolicy: Local`, the PROXY protocol or forwarded headers trusted from the
-balancer alone. Otherwise listing the balancer's address lets everyone in. The controller's access
-log shows what it sees.
+balancer alone. Otherwise listing the balancer's address lets everyone in. If you enable controller
+access logs, omit query strings and referrers so they cannot record OAuth callback codes.
 
 Instead of subnets you can use an Ingress class that only the VPN reaches: set it in
 `ingressClassName`, and with ingress-nginx put `0.0.0.0/0` in the list. Other controllers ignore the
@@ -95,8 +95,8 @@ cannot reach a server inside a VPN, so use the DNS-01 challenge. With your own C
 computer must trust it, for Orca's desktop app and for the browser. On Linux Orca reads
 `~/.pki/nssdb`: `certutil -d sql:$HOME/.pki/nssdb -A -t C,, -n my-ca -i ca.crt`.
 
-**Colleagues.** Give each their own token, and one for each computer they use. A token works on
-[one computer](#one-token-per-computer).
+**Colleagues.** Members can get their own computer tokens with [GitHub sign-in](#github-sign-in-for-computer-tokens).
+You can also issue a token for each computer yourself. A token works on [one computer](#one-token-per-computer).
 
 ```sh
 orca-connector() {
@@ -116,13 +116,101 @@ with `kubectl -n orca-connector rollout restart deploy/orca-connector`. Slack ne
 connection: events arrive over Socket Mode, and after **Allow** your own browser opens
 `https://connector.your.domain/slack/oauth/callback`.
 
-Whoever can `exec` into the pod or read the volume can read the Slack tokens and everyone's messages.
+Whoever can `exec` into the pod or read the volume can read the Slack and GitHub tokens and everyone's
+messages.
 
 **Update.** [Back up](deploy/README.md) first: a newer version can change the database so that the
 older one refuses it. `latest` is the newest release, and
 `kubectl -n orca-connector rollout restart deploy/orca-connector` pulls it. To pin a release, put its
 tag, such as `v0.1.0`, in both `image:` lines and apply the file again.
 [Releases](https://github.com/helldweller/orca-connector/releases) say what changed.
+
+## GitHub sign-in for computer tokens
+
+GitHub sign-in is optional. With no GitHub settings, `/computers` and `/github/oauth/callback` return
+404. CLI-issued tokens still work.
+
+1. In GitHub, go to **Settings → Developer settings → OAuth Apps → New OAuth App**. For the homepage
+   use `https://connector.example.com/computers` and for the authorization callback use
+   `https://connector.example.com/github/oauth/callback`. Replace the origin with your connector's
+   `--public-url`. Use HTTPS, or an `http://localhost` origin for local testing.
+2. Set the client ID with `--github-client-id` or `ORCA_CONNECTOR_GITHUB_CLIENT_ID`. Set the client
+   secret with `ORCA_CONNECTOR_GITHUB_CLIENT_SECRET` or set `ORCA_CONNECTOR_GITHUB_CLIENT_SECRET_FILE`
+   to a private file containing it. Set one or more allowed organizations with repeated `--github-org`
+   flags or a comma-separated `ORCA_CONNECTOR_GITHUB_ORGS`, such as `example-org,example-other`.
+   The command-line flags take precedence over their environment equivalents. A partial GitHub
+   configuration stops startup.
+3. If an organization restricts OAuth apps, have an owner approve this app in the organization's
+   **Settings → Third-party access → OAuth app policy**. Members can request approval from GitHub
+   under **Settings → Applications → Authorized OAuth Apps**. The app requests `read:org`.
+   [GitHub's OAuth app approval instructions](https://docs.github.com/en/organizations/managing-oauth-access-to-your-organizations-data/approving-oauth-apps-for-your-organization)
+
+Owners and members of any allowed organization can visit `/computers` and manage up to ten computers each,
+including revoked entries. Each computer has its own token. On issue or replacement the page
+shows it once, along with what to enter in **Settings → Bots → Your own connector server** in Orca.
+Replacing or revoking a token disconnects the computer using it. The page shows the last reported
+host name when available, last seen time and registered bots. Members can set the Latin display
+name of their bots for the next Slack app Orca makes, with the same rules as `slack name`.
+Existing Slack apps and bot records stay on the server. An unfinished Slack setup must start
+again after replacement, revocation or suspension, because its configuration grant and install
+link are tied to the old token.
+
+An administrator can give a CLI-issued computer to a member with
+`orca-connector token assign existing-computer example-user`. The command looks up that exact
+login on GitHub and records its numeric account ID immediately. The member sees the computer
+after signing in. The existing token works in the meantime, and the first sign-in starts
+periodic membership checks. Only administrators can assign CLI computers. In CLI commands,
+web-created computers are named `github:<numeric GitHub id>:<computer name>`.
+
+**People who leave.** The server checks membership at sign-in and about daily thereafter. One allowed
+organization can confirm the person as an active owner or member. If every allowed organization clearly
+denies membership, the person's browser sessions end and their computer tokens are suspended. Orca
+stops receiving deliveries for those bots. Signing in again as an active member restores the suspended
+tokens.
+
+**When GitHub gives no clear answer**, such as after a network error, a rate limit or an organization's
+app access restriction, the server logs it and retries every hour. An unclear answer from any allowed
+organization counts if none confirms the person. The server suspends access after seven days from the
+last confirmation, with a `github-suspension-ahead` warning in the log at least a day before suspension.
+Signing in as an active member brings the person's computers back. The limit also covers failures
+a former member can cause, for example by using up their GitHub rate limit.
+
+**When GitHub no longer accepts a person's authorization** (`401` from the account or membership
+endpoint, or a rejected refresh token), the server retries after an hour. A repeat refusal suspends
+the person's tokens early only when another person's membership is confirmed in the same pass.
+Without that confirmation, the seven-day limit applies. If several people are refused in the same
+pass, the server logs `github-app-unauthorized` and applies the same limit to them. The limit also
+applies when GitHub refreshed a token but the response was lost.
+
+**When the organization changes.** The server remembers the numeric ID of each organization when its
+first member signs in, since a name can pass to someone else after a rename or deletion. A mismatched
+ID blocks sign-in through that name and counts as an unconfirmed membership. The same seven-day
+limit applies. The warning records the organization name, both IDs and the `orca-connector org accept`
+command. If you renamed your organization, put its new name in the settings and restart the server.
+To accept the organization that now has the name, verify its identity and run
+`orca-connector org accept <organization>`. The command looks up and prints its public ID and also
+works before the first sign-in. An organization name that no longer exists also leaves membership
+unconfirmed.
+
+GitHub access and refresh tokens are kept in `<db>.github.json` next to `<db>.slack.json`, with mode
+`0600`. Keep both files and backups private.
+
+A few sign-ins from one address can wait for GitHub at once. The server trusts the last address in
+`X-Forwarded-For`. Restrict access to the backend port to your trusted reverse proxy. Configure the
+proxy to set the header to the actual client's address or to append that address as its final entry.
+Without the header, clients behind the same proxy share its connection address. Refused callbacks
+from unknown people are counted in a single `github-callbacks-refused` log entry per minute.
+
+The previous server version without GitHub sign-in can open the same database. On rollback, active tokens keep
+working and suspended tokens stay rejected. A rollback or disabling sign-in stops membership
+checks. To restore suspended tokens, run this version with GitHub sign-in enabled and have the
+owner sign in again. An administrator can permanently revoke a suspended token with this
+version's `token revoke`.
+
+If GitHub sign-in is enabled, the server needs outbound HTTPS on port 443 to `github.com` and
+`api.github.com`. The user's browser follows the callback to the connector, including over the
+VPN. Keep OAuth codes and tokens out of proxy logs by omitting request query strings, cookies,
+authorization headers and referrers. See the [Kubernetes secret setup](deploy/README.md#github-sign-in).
 
 ## Connect a bot to Slack
 

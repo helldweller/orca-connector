@@ -51,7 +51,8 @@ const Installed = z.object({
 
 type ListedBot = Pick<ConnectorBot, 'id' | 'agent' | 'members' | 'name'>
 type Page = { status: number; html: string }
-type Grant = { token: string; userId: string; until: number }
+type Grant = { computer: number; epoch: number; token: string; userId: string; until: number }
+const TOKEN_CHANGED = refusal(401, 'invalid_token')
 /** `attempts` were made with `grant`; null: none was live at the last look. */
 type Avatar = AvatarUpload & { computer: number; attempts: number; grant?: Grant | null }
 
@@ -152,6 +153,7 @@ export class SlackConnect {
           avatar.attempts++
           await slackApi(grant.token, { url: this.apiUrl, signal })(SET_ICON, form)
           if (signal.aborted) return
+          if (this.options.store.tokenEpoch(grant.computer) !== grant.epoch) continue
           this.slack.setIconVersion(appId, avatar.version)
           log('slack-icon-set', { computer: avatar.computer, bot: botId, app: appId })
         } catch (error) {
@@ -187,8 +189,7 @@ export class SlackConnect {
       if (!bot?.connected || bot.slack?.teamId !== teamId || this.slack.iconVersion(bot.slack.appId) === version) {
         continue
       }
-      const kept = this.grants.get(`${computer}:${teamId}`)
-      const grant = kept && kept.until > this.now() ? kept : null
+      const grant = this.grantOf(computer, teamId) ?? null
       if (avatar.grant !== grant) {
         avatar.grant = grant
         avatar.attempts = 0
@@ -227,10 +228,37 @@ export class SlackConnect {
     })
   }
 
+  /** Credential lookups reject stale entries immediately, including while a separate CLI runs.
+   *  Upkeep also removes obsolete grants and pending app credentials nobody asked for again. */
+  forgetOldCredentials(): void {
+    const { store, tokenFile } = this.options
+    for (const [key, grant] of this.grants) {
+      if (store.tokenEpoch(grant.computer) !== grant.epoch) this.grants.delete(key)
+    }
+    for (const avatar of this.avatars.values()) {
+      if (avatar.grant && store.tokenEpoch(avatar.computer) !== avatar.grant.epoch) delete avatar.grant
+    }
+    store.tx(() => {
+      for (const [botId, pending] of Object.entries(tokenFile.pending())) {
+        if (!this.pendingCurrent(pending)) tokenFile.set(botId, undefined)
+      }
+    })
+  }
+
+  private grantOf(computer: number, teamId: string): Grant | undefined {
+    const key = `${computer}:${teamId}`
+    const grant = this.grants.get(key)
+    if (grant && this.options.store.tokenEpoch(computer) === grant.epoch) {
+      return grant.until > this.now() ? grant : undefined
+    }
+    if (grant) this.grants.delete(key)
+  }
+
   /** Answers what belongs to connecting a bot from here; undefined leaves the call to the server's own routes.
    *  `botId` is never another computer's bot. */
   async answer(
     computer: number,
+    epoch: number,
     botId: string | undefined,
     route: string,
     query: URLSearchParams,
@@ -238,7 +266,7 @@ export class SlackConnect {
   ): Promise<Answer | undefined> {
     if (botId === undefined) {
       if (route === `POST ${GRANTS}`) {
-        return this.saveGrant(computer, body)
+        return this.saveGrant(computer, epoch, body)
       }
       if (route.startsWith(`DELETE ${GRANTS}/`)) {
         this.grants.delete(`${computer}:${route.slice(`DELETE ${GRANTS}/`.length)}`)
@@ -251,16 +279,16 @@ export class SlackConnect {
         return this.state(computer, botId, query.get('team'))
       case 'POST slack/apps': {
         const asked = ConnectorBotSlackAppRequestSchema.safeParse(body)
-        return asked.success ? this.setUpOnce(computer, botId, asked.data.teamId) : INVALID
+        return asked.success ? this.setUpOnce(computer, epoch, botId, asked.data.teamId) : INVALID
       }
       case 'DELETE slack':
-        return this.inTurn(botId, () => this.remove(computer, botId, query.get('team')))
+        return this.inTurn(botId, () => this.remove(computer, epoch, botId, query.get('team')))
       default:
         return undefined
     }
   }
 
-  private async saveGrant(computer: number, body: unknown): Promise<Answer> {
+  private async saveGrant(computer: number, epoch: number, body: unknown): Promise<Answer> {
     const asked = GrantRequest.safeParse(body)
     if (!asked.success) {
       return INVALID
@@ -275,9 +303,10 @@ export class SlackConnect {
       }
       const { token, team_id: teamId, user_id: userId } = rotated.data
       const key = `${computer}:${teamId}`
-      const grant = { token, userId, until: this.now() + GRANT_MS }
-      this.grants.set(key, grant)
-      setTimeout(() => this.grants.get(key) === grant && this.grants.delete(key), GRANT_MS).unref()
+      if (this.options.store.tokenEpoch(computer) !== epoch) return TOKEN_CHANGED
+      const until = this.now() + GRANT_MS
+      this.grants.set(key, { computer, epoch, token, userId, until })
+      setTimeout(() => this.grants.get(key)?.until === until && this.grants.delete(key), GRANT_MS).unref()
       log('slack-grant', { computer, team: teamId })
       void this.setIcons(teamId)
       return { status: 200, body: { teamId } }
@@ -293,7 +322,11 @@ export class SlackConnect {
   /** The app that waits for its install, if this computer began it. */
   private pendingOf(computer: number, botId: string): PendingApp | undefined {
     const pending = this.options.tokenFile.pending()[botId]
-    return pending?.computer === computer ? pending : undefined
+    return pending?.computer === computer && this.pendingCurrent(pending) ? pending : undefined
+  }
+
+  private pendingCurrent(pending: PendingApp): boolean {
+    return this.options.store.tokenEpoch(pending.computer) === (pending.epoch ?? 0)
   }
 
   private state(computer: number, botId: string, team: string | null): Answer | undefined {
@@ -316,19 +349,20 @@ export class SlackConnect {
 
   /** One that comes while another is under way gets the same answer. It was sent before the owner could learn
    *  that Slack may have made an app already, so it must not make the next one. */
-  private setUpOnce(computer: number, botId: string, teamId: string): Promise<Answer | undefined> {
-    const key = JSON.stringify([computer, botId, teamId])
+  private setUpOnce(computer: number, epoch: number, botId: string, teamId: string): Promise<Answer | undefined> {
+    const key = JSON.stringify([computer, epoch, botId, teamId])
     const before = this.asked.get(key)
     if (before) {
       return before
     }
-    const mine = this.inTurn(botId, () => this.setUp(computer, botId, teamId)).finally(() => this.asked.delete(key))
+    const mine = this.inTurn(botId, () => this.setUp(computer, epoch, botId, teamId)).finally(() => this.asked.delete(key))
     this.asked.set(key, mine)
     return mine
   }
 
-  private async setUp(computer: number, botId: string, teamId: string): Promise<Answer | undefined> {
+  private async setUp(computer: number, epoch: number, botId: string, teamId: string): Promise<Answer | undefined> {
     const { store, log } = this.options
+    if (store.tokenEpoch(computer) !== epoch) return TOKEN_CHANGED
     const bot = store.bot(botId)
     let pending = this.pendingOf(computer, botId)
     if (bot?.slack || (bot && inTest(bot) && !pending) || teamId === TEST_TEAM_ID) {
@@ -343,14 +377,14 @@ export class SlackConnect {
     }
     const redirectUri = this.redirectUri()
     if (pending?.app && pending.redirectUri === redirectUri) {
-      return this.newLink(botId, pending)
+      return this.newLink(botId, pending, epoch)
     }
     const listed = this.lists.get(computer)?.find(({ id }) => id === botId)
     if (!listed) {
       return UNKNOWN_BOT
     }
-    const grant = this.grants.get(`${computer}:${teamId}`)
-    if (!grant || grant.until <= this.now()) {
+    const grant = this.grantOf(computer, teamId)
+    if (!grant || grant.epoch !== epoch) {
       return refusal(409, 'grant_expired')
     }
     // Also one that is refused: once `bot add` allows it, Orca goes straight to the token.
@@ -370,7 +404,7 @@ export class SlackConnect {
           // This server's address changed, and Slack returns people only to one the app has.
           const manifest = this.manifest.of(pending.name, redirectUri, pending.displayName ?? pending.name)
           await call('apps.manifest.update', { app_id: pending.app.id, manifest })
-          return this.newLink(botId, { ...pending, redirectUri })
+          return this.newLink(botId, { ...pending, redirectUri }, epoch)
         } catch (error) {
           const gone = error instanceof SlackError && error.code === 'app_not_found' && grant.userId === pending.userId
           if (!gone) {
@@ -380,7 +414,7 @@ export class SlackConnect {
       }
       const displayName = this.slack.botName(botId) ?? slackBotName(listed.name)
       const manifest = this.manifest.of(listed.name, redirectUri, displayName)
-      return await this.make(computer, listed, { teamId, userId: grant.userId, redirectUri, displayName }, pending, () =>
+      return await this.make(computer, epoch, listed, { teamId, userId: grant.userId, redirectUri, displayName }, pending, () =>
         call('apps.manifest.create', { manifest, generate_app_token: true })
       )
     } catch (error) {
@@ -403,6 +437,7 @@ export class SlackConnect {
   /** `before`: what is kept again when Slack makes no app. */
   private async make(
     computer: number,
+    epoch: number,
     bot: ListedBot,
     by: Pick<PendingApp, 'teamId' | 'userId' | 'redirectUri' | 'displayName'>,
     before: PendingApp | undefined,
@@ -410,8 +445,8 @@ export class SlackConnect {
   ): Promise<Answer> {
     const { log } = this.options
     // Kept before Slack is asked: whatever happens from here on, the owner is told there may be an app already.
-    const pending: PendingApp = { ...by, computer, name: shortName(bot.name, 80), app: null }
-    this.keep(bot.id, pending)
+    const pending: PendingApp = { ...by, computer, epoch, name: shortName(bot.name, 80), app: null }
+    if (!this.keep(computer, epoch, bot.id, pending)) return TOKEN_CHANGED
     this.making.add(bot.id)
     try {
       const made = MadeApp.safeParse(await create())
@@ -424,13 +459,13 @@ export class SlackConnect {
       const { app_id: id, app_token: token, credentials } = made.data
       log('slack-app-made', { computer, bot: bot.id, app: id })
       const app = { id, token, clientId: credentials.client_id, clientSecret: credentials.client_secret }
-      return this.newLink(bot.id, { ...pending, app })
+      return this.newLink(bot.id, { ...pending, app }, epoch)
     } catch (error) {
       if (error instanceof SlackError && !error.unsure) {
         if (MADE_IN_PART.has(error.code)) {
           throw new SlackError(error.method, error.code, true)
         }
-        this.keep(bot.id, before)
+        this.keep(computer, epoch, bot.id, before)
       }
       throw error
     } finally {
@@ -439,11 +474,11 @@ export class SlackConnect {
   }
 
   /** The one link that installs the app from now on. */
-  private newLink(botId: string, { otherUser: _, ...pending }: PendingApp): Answer {
+  private newLink(botId: string, { otherUser: _, ...pending }: PendingApp, epoch: number): Answer {
     const { id: appId, clientId } = pending.app!
     const state = randomBytes(32).toString('base64url')
     const until = this.now() + LINK_MS
-    this.keep(botId, { ...pending, link: { hash: hashOf(state), until } })
+    if (!this.keep(pending.computer, epoch, botId, { ...pending, link: { hash: hashOf(state), until } })) return TOKEN_CHANGED
     const link = new URL('https://slack.com/oauth/v2/authorize')
     link.search = new URLSearchParams({
       client_id: clientId,
@@ -489,7 +524,7 @@ export class SlackConnect {
     }
     const hash = hashOf(state)
     return Object.entries(this.options.tokenFile.pending()).find(
-      ([, { link }]) => link?.hash === hash && link.until > this.now()
+      ([, pending]) => pending.link?.hash === hash && pending.link.until > this.now() && this.pendingCurrent(pending)
     )
   }
 
@@ -502,6 +537,7 @@ export class SlackConnect {
     }
     const { link: _, ...pending } = linked
     const { app: made, computer, teamId, userId, redirectUri, name } = { ...pending, app: linked.app }
+    const epoch = pending.epoch ?? 0
     const failed = (reason: string, why: string): Page => {
       log('slack-install-failed', { bot: botId, reason })
       return page(400, `${why} Go back to Orca and connect Slack again.`)
@@ -518,7 +554,7 @@ export class SlackConnect {
       )
     }
     // Used up before it is tried, so it can't be tried twice.
-    this.keep(botId, pending)
+    if (!this.keep(computer, epoch, botId, pending)) return undefined
     let tokens: SlackTokens
     let app: Awaited<ReturnType<typeof checkTokens>>['app']
     try {
@@ -533,7 +569,7 @@ export class SlackConnect {
         return failed('wrong_workspace', 'This was approved for a different workspace from the one chosen in Orca.')
       }
       if (authed_user.id !== userId) {
-        this.keep(botId, { ...pending, otherUser: true })
+        this.keep(computer, epoch, botId, { ...pending, otherUser: true })
         return failed('other_user', 'This was approved by a different Slack account from the one whose token was pasted in Orca.')
       }
       tokens = { bot: access_token, app: made.token }
@@ -555,7 +591,7 @@ export class SlackConnect {
     // As in Orca Cloud: wherever the bot was invited, for its owner and the people Orca lists.
     const theirs = store.tx(() => {
       // Asked again: since the app was made, someone else may have become the owner of this bot or computer.
-      const may = store.mayConnect(botId, teamId, userId)
+      const may = store.tokenEpoch(computer) === epoch && store.mayConnect(botId, teamId, userId)
       if (may) {
         this.slack.install(computer, botId, userId, { ...app, onlyOwner: false, channels: [] })
       }
@@ -564,6 +600,7 @@ export class SlackConnect {
     if (!theirs) {
       return failed('not_owner', `${name} or its computer belongs to another Slack account. Ask whoever runs the connector server to allow yours.`)
     }
+    // The install was authorized when it committed. Keep the token file's existing crash recovery.
     try {
       store.tx(() => tokenFile.set(botId, tokens))
     } catch (error) {
@@ -576,14 +613,15 @@ export class SlackConnect {
     return page(200, `${name} is connected to Slack. You can close this page and go back to Orca.`)
   }
 
-  private async remove(computer: number, botId: string, team: string | null): Promise<Answer> {
+  private async remove(computer: number, epoch: number, botId: string, team: string | null): Promise<Answer> {
     const { store, tokenFile, log } = this.options
+    if (store.tokenEpoch(computer) !== epoch) return TOKEN_CHANGED
     const bot = store.botOf(computer, botId)
     const teamId = bot?.slack?.teamId ?? tokenFile.pending()[botId]?.teamId ?? TEST_TEAM_ID
     if (bot && (!team || team === teamId)) {
       this.slack.removeApp(botId, true)
       try {
-        this.keep(botId, undefined)
+        this.keep(computer, epoch, botId, undefined)
       } finally {
         await this.options.stopBot(botId)
       }
@@ -592,8 +630,13 @@ export class SlackConnect {
     return NO_CONTENT
   }
 
-  private keep(botId: string, pending: PendingApp | undefined): void {
-    this.options.store.tx(() => this.options.tokenFile.set(botId, pending && { pending }))
+  private keep(computer: number, epoch: number, botId: string, pending: PendingApp | undefined): boolean {
+    const { store, tokenFile } = this.options
+    return store.tx(() => {
+      if (store.tokenEpoch(computer) !== epoch) return false
+      tokenFile.set(botId, pending && { pending })
+      return true
+    })
   }
 
   /** Slack takes plain HTTP only on the computer the browser runs on. */
