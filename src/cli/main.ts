@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import { parseArgs } from 'node:util'
 import { githubSettings, GitHubRefusal, lookupGitHubOrg, lookupGitHubUser, type GitHubSettings } from '../github/client.js'
 import { ComputersPage } from '../github/page.js'
-import { GitHubStore } from '../github/store.js'
+import { GitHubStore, GitHubTokens } from '../github/store.js'
 import { createMetricsServer } from '../host/metrics.js'
 import { createConnectorServer, type Log } from '../host/server.js'
 import { SlackBot, type SlackTokens } from '../slack/bot.js'
@@ -13,6 +13,7 @@ import { validSlackBotName } from '../slack/manifest.js'
 import { checkChannels, checkTokens, readTokenText, TokenFile } from '../slack/setup.js'
 import { SlackStore } from '../store/slack-store.js'
 import { NewerDatabase } from '../store/database.js'
+import { encryptionKeys } from '../store/secret-file.js'
 import { Refused, Store, type SlackApp } from '../store/store.js'
 
 const USAGE = `orca-connector: an unofficial connector server for Orca
@@ -50,6 +51,10 @@ To try a bot without Slack:
   answer <conversation> --as <owner's id> --option=<id> [--prompt <id>]
   stop <conversation> --as <owner's id>
   show <bot id> [--conversation <id>]    deliveries, open prompts and replies
+
+To keep the Slack and GitHub tokens encrypted, set $ORCA_CONNECTOR_ENCRYPTION_KEY, or
+$ORCA_CONNECTOR_ENCRYPTION_KEY_FILE, for every command, and restart the server. The README says how to change the key.
+  decrypt                                write them in the open again, to go on without the key
 
 For "serve", --metrics-port <port> (or $ORCA_CONNECTOR_METRICS_PORT) enables /metrics on a separate port.
 Every command takes --db <file> (default orca-connector.db, or $ORCA_CONNECTOR_DB). Slack tokens are kept
@@ -143,6 +148,7 @@ async function run(): Promise<void> {
         values['public-url']
       )
     : undefined
+  const keys = encryptionKeys()
 
   // The file holds people's messages: only its owner may read it.
   process.umask(0o077)
@@ -153,7 +159,8 @@ async function run(): Promise<void> {
   }
   const store = new Store(values.db)
   const slack = new SlackStore(store)
-  const tokenFile = new TokenFile(`${values.db}.slack.json`)
+  const tokenFile = new TokenFile(`${values.db}.slack.json`, keys)
+  const githubTokens = new GitHubTokens(`${values.db}.github.json`, keys)
   if (command === 'serve') {
     const metrics = values['metrics-port']
     if (metrics !== undefined && (!/^\d+$/.test(metrics) || Number(metrics) > 65535)) {
@@ -165,12 +172,16 @@ async function run(): Promise<void> {
       metricsPort: metrics === undefined ? undefined : Number(metrics),
       publicUrl: values['public-url'],
       github,
-      githubTokens: `${values.db}.github.json`,
+      githubTokens,
+      encryption: keys.length > 0,
       keepMs: number(values['keep-days'], '--keep-days') * 24 * 60 * 60_000,
       maxBytes: number(values['max-db-mb'], '--max-db-mb') * 1024 * 1024
     })
     return
   }
+  const files = [tokenFile, githubTokens]
+  // With no key, or the wrong one, for either file nothing may be written.
+  const checkFiles = (): void => files.forEach((file) => file.check())
   const accounts = new GitHubStore(store)
   const auditToken = (event: string, computer: string): void => {
     const owner = accounts.ownerOf(computer)
@@ -230,12 +241,15 @@ async function run(): Promise<void> {
           throw new Refused(`no bot ${botId}; add it with: bot add`)
         }
         limitsOver(bot.slack)
+        checkFiles()
         const tokens = readTokenText(readFileSync(values.tokens ?? 0, 'utf8'))
         const { app, missing } = await checkTokens(tokens, bot.owner, SLACK_API)
         // Channels of another workspace say nothing about this one's.
         const limits = limitsOver(bot.slack?.teamId === app.teamId ? bot.slack : null)
         warn(await checkChannels(tokens.bot, limits.channels, SLACK_API))
         store.tx(() => {
+          // Again: the server may have started with a key since.
+          checkFiles()
           slack.setApp(botId, { ...app, ...limits })
           tokenFile.set(botId, tokens)
         })
@@ -274,9 +288,21 @@ async function run(): Promise<void> {
       }
       case 'slack remove': {
         const botId = need(args[0], 'a bot id')
-        // In this order, so that the server's next start finishes it if this dies in between.
-        slack.removeApp(botId)
-        store.tx(() => tokenFile.set(botId, undefined))
+        // All or nothing. If this dies right after the file is written, the same command again finishes it.
+        store.tx(() => {
+          checkFiles()
+          slack.removeApp(botId)
+          tokenFile.set(botId, undefined)
+        })
+        break
+      }
+      case 'decrypt': {
+        const decrypted = store.tx(() => {
+          checkFiles()
+          return files.filter((file) => file.decrypt()).map((file) => file.path)
+        })
+        print({ decrypted })
+        console.error('Take the encryption key out of the settings before the server starts: with it, it encrypts them again.')
         break
       }
       case 'send': {
@@ -319,7 +345,8 @@ type ServeOptions = {
   metricsPort: number | undefined
   publicUrl: string | undefined
   github: GitHubSettings | undefined
-  githubTokens: string
+  githubTokens: GitHubTokens
+  encryption: boolean
   keepMs: number
   maxBytes: number
 }
@@ -372,20 +399,22 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     try {
       const now = Date.now()
       void computersPage?.upkeep().catch(() => log('github-membership-check-failed', { reason: 'internal_error' }))
-      connect.forgetOldCredentials()
       store.expire(now)
       slack.endLost(now)
       const deleted = slack.clean(now, keepMs, maxBytes)
       if (deleted) {
         log('cleaned', { deleted, bytes: store.size() })
       }
+      // Last: a token file that can't be read must not hold up the rest.
+      connect.forgetOldCredentials()
     } catch (error) {
       const { name, code } = error as NodeJS.ErrnoException
       log('error', { name, code })
     }
   }
-  // A damaged file stops the server here.
+  // A damaged file stops the server here, and so does one that needs another key.
   tokenFile.read()
+  options.githubTokens.check()
   const metrics = metricsPort === undefined ? undefined : createMetricsServer(store, bots, !!computersPage)
   let timer: NodeJS.Timeout | undefined
   const start = (): void => {
@@ -398,6 +427,22 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     log('listening', { host, port: (server.address() as AddressInfo).port })
     // Only now: a second server on this port must not take the bots' messages.
     store.askHellos()
+    try {
+      store.tx(() => {
+        for (const file of [tokenFile, options.githubTokens]) {
+          if (file.encrypt()) {
+            log('token-file-encrypted', { file: file.path })
+          }
+        }
+      })
+    } catch (error) {
+      // The files are as they were, or done: the next start goes on from there.
+      fail(error instanceof Refused ? error.message : `cannot encrypt the token files: ${(error as NodeJS.ErrnoException).code}`)
+      return
+    }
+    if (options.encryption) {
+      log('token-encryption-on', {})
+    }
     connect.settle()
     upkeep()
     timer = setInterval(upkeep, 60_000)
@@ -413,11 +458,13 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     metrics?.closeAllConnections()
     void Promise.all([stop(), computersPage?.stop(), ...[...bots.values()].map((bot) => bot.stop())]).then(() => store.close())
   }
-  const listenFailed = (failedPort: number, error: NodeJS.ErrnoException): void => {
-    console.error(`cannot listen on ${host}:${failedPort}: ${error.code}`)
+  const fail = (why: string): void => {
+    console.error(why)
     process.exitCode = 1
     end()
   }
+  const listenFailed = (failedPort: number, error: NodeJS.ErrnoException): void =>
+    fail(`cannot listen on ${host}:${failedPort}: ${error.code}`)
   metrics?.on('error', (error: NodeJS.ErrnoException) => listenFailed(metricsPort!, error))
   server.on('error', (error: NodeJS.ErrnoException) => listenFailed(port, error))
   process.once('SIGTERM', end)

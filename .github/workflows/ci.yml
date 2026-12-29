@@ -52,6 +52,8 @@ jobs:
               throw new Error("The recreated container did not accept the saved token")
             }
           '
+      - name: Encrypt, decrypt and go back to v0.3.0
+        run: scripts/check-encryption.sh
       - if: failure()
         run: docker compose logs
       - if: always()

@@ -30,7 +30,8 @@ working. Install new fork releases manually as upstream changes are merged.
   Orca and your browser must be able to reach it, including through the VPN if it is required.
 - **Kubernetes.** Use the [VPN-only deployment](#on-kubernetes).
 
-Anyone with access to the connector's data can read bot messages and Slack tokens. If agents can
+Anyone with access to the connector's data can read bot messages and, unless you
+[encrypt them](#encrypt-the-tokens), Slack tokens. If agents can
 read those files or administer Docker on the host, follow [Keep it away from the agents](#keep-it-away-from-the-agents)
 before connecting a bot with real Slack credentials.
 
@@ -282,7 +283,8 @@ If you connect [by hand](#by-hand), restart with
 connection. After **Allow** your browser reaches the [callback](#from-orca) through the Ingress.
 
 Whoever can `exec` into the pod or read the volume can read the Slack and GitHub tokens and everyone's
-messages.
+messages. [Encryption](deploy/README.md#encrypt-the-tokens) keeps the tokens, but not the messages, from
+those who can only read the volume.
 
 **Update.** [Back up](deploy/README.md) first. A newer version can change the database so that the
 older one refuses it. `latest` is the newest release, and
@@ -386,7 +388,7 @@ works before the first sign-in. An organization name that no longer exists also 
 unconfirmed.
 
 GitHub access and refresh tokens are kept in `<db>.github.json` next to `<db>.slack.json`, with mode
-`0600`. Keep both files and backups private.
+`0600`. Keep both files and backups private. You can [encrypt both](#encrypt-the-tokens).
 
 A few sign-ins from one address can wait for GitHub at once. The server trusts the last address in
 `X-Forwarded-For`. Restrict access to the backend port to your trusted reverse proxy. Configure the
@@ -574,9 +576,80 @@ groups:
         for: 15m
 ```
 
+### Encrypt the tokens
+
+Slack tokens, the secrets of unfinished Slack setups and GitHub tokens are in two files next to the
+database, `<db>.slack.json` and `<db>.github.json`, which only the server's user may read. Encryption
+is off by default. With a key of your own the server keeps both files encrypted with AES-256-GCM, so a
+copy of the volume alone holds no usable Slack or GitHub token. Computer tokens are stored only as
+hashes either way. **Messages in the database stay readable.**
+
+**Turn it on.** [Back up](#update) first. Then make a key, in the folder with `compose.yaml`:
+
+```sh
+printf '\nORCA_CONNECTOR_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> .env &&
+chmod 600 .env &&
+docker compose up --wait
+```
+
+Save a copy of the key, for example in a password manager. Never keep the key or `.env` with the
+archives of the volume. The server encrypts the files once, logs `token-file-encrypted` for each, and
+logs `token-encryption-on` at every start. Without that line it runs with no key.
+
+- **Without Docker**, run the server as a user that no agent runs as. Keep the key in a private file
+  outside the data folder and set `ORCA_CONNECTOR_ENCRYPTION_KEY_FILE` to its path, for `serve` and for
+  every command. Other programs inherit a key exported in a shell profile. Restart the server first: one
+  that has no key can't read what a command with a key wrote.
+- **With Compose**, a key file works too if you mount it into the container.
+- **On Kubernetes**, [use a Secret](deploy/README.md#encrypt-the-tokens).
+
+**Change the key.** In `.env`, rename the current variable to `ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS`
+and set `ORCA_CONNECTOR_ENCRYPTION_KEY` to a new key. Run `docker compose up --wait`. Once the server is
+up, both files are under the new key: delete the `_PREVIOUS` line and run the command again. If anything
+interrupts this, start with both keys again. The previous key can be in a file as well, named by
+`ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS_FILE`. Backups made before the change still need the old key.
+
+**Turn it off or go back to v0.3.0.** Decrypt the files with the server stopped:
+
+```sh
+docker compose stop &&
+docker compose run --rm --no-deps connector decrypt
+```
+
+Then delete the key from `.env` and run `docker compose up --wait`. To go back, check out `v0.3.0` and
+run `docker compose up --build --wait` instead. On an encrypted file v0.3.0 does not start and leaves
+it as it is, but calls it damaged and tells you to delete it. **Do not delete it.** Run `decrypt` with
+this version.
+
+**If the key is wrong or missing**, the server and the commands that use the files stop, say so and
+change nothing. If the key is lost, the tokens are too. Delete both files:
+
+```sh
+docker compose stop &&
+docker compose run --rm --no-deps --entrypoint rm connector \
+  -f /data/orca-connector.db.slack.json /data/orca-connector.db.github.json
+```
+
+Set a new key and start the server. In Orca, remove each bot from Slack and connect it again, then
+delete its old app at [api.slack.com/apps](https://api.slack.com/apps). With GitHub sign-in, everyone
+signs in at `/computers` again within seven days. Computers, bots, owners and messages stay.
+
+**What it does not protect from.** It protects a copy of the volume, not of the whole disk. With Compose
+the key is on that disk too, in `.env` and in Docker's own data, so a snapshot of the disk or of the
+virtual machine has both. Whoever can use Docker on the host, enter the container or read its variables
+has the key and with it the tokens. Whoever can write to the volume can put in an older file, or an open
+one, and the server takes it.
+
+Copies made before you turned encryption on still hold the open tokens, and so may freed blocks of the
+disk. A new key does not help against those, nor against copies made under a key that leaked. If others
+may have one, replace the tokens: connect the bots again, delete their old apps in Slack, and revoke the
+GitHub app's access to the accounts.
+
 ### Update
 
-The stopped volume's archive contains private Slack tokens and messages. Keep it private.
+The stopped volume's archive contains private Slack tokens and messages. Keep it private. With
+[encryption](#encrypt-the-tokens) on, the messages in it stay readable, and the tokens need the key
+the server had then.
 Run the whole chain so a backup failure stops the update.
 
 ```sh
@@ -597,7 +670,8 @@ If the copy fails, the server stays stopped. Run `docker compose start` to bring
 
 Use the timestamp of the chosen archive and its matching image. The fresh project gets its own
 volume and keeps the original port and public URL. Use a new project name if retrying a failed
-restore.
+restore. If the archive was made under another [encryption key](#encrypt-the-tokens), put that key in
+`.env` first.
 
 ```sh
 stamp='20261227T120000Z' &&

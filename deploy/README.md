@@ -28,7 +28,9 @@ The image is published for `linux/amd64` and `linux/arm64`. If you pin a release
 tags.
 
 The volume is copied while the server is stopped. The archive holds Slack tokens, GitHub tokens
-and messages. Keep it private. These commands start a temporary pod on the volume.
+and messages. Keep it private. With [encryption](#encrypt-the-tokens) on, the messages in it stay
+readable, and the tokens need the key the server had then. These commands start a temporary pod on the
+volume.
 
 ```sh
 kubectl -n orca-connector scale deploy/orca-connector --replicas=0 &&
@@ -134,3 +136,68 @@ If you restrict egress by destination, allow TCP 443 to `github.com` and `api.gi
 the Slack destinations. The included ingress-nginx configuration disables access logs to keep
 OAuth callback codes out of them. A custom proxy log format must omit request query strings,
 referrers, cookies and authorization headers.
+
+## Encrypt the tokens
+
+Encryption of the Slack and GitHub token files is optional and off without this Secret. See
+[Encrypt the tokens](../README.md#encrypt-the-tokens) for what it covers and what it does not. Whoever
+can read Secrets in the namespace or `exec` into the pod can still get the tokens.
+
+[Back up](#back-up-restore-and-roll-back-on-kubernetes) first. Make a key in a private file and keep
+that file out of Git:
+
+```sh
+(umask 077; printf 'ORCA_CONNECTOR_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" > encryption.env) &&
+kubectl -n orca-connector create secret generic orca-connector-encryption --from-env-file=encryption.env &&
+kubectl -n orca-connector rollout restart deploy/orca-connector &&
+kubectl -n orca-connector rollout status deploy/orca-connector
+```
+
+The server encrypts the files once and logs `token-file-encrypted` for each. Check that the log also has
+`token-encryption-on`: without it the pod did not get the key, for example because the name of the Secret
+is wrong. Save a copy of the key, for example in a password manager, apart from the backups of the
+volume, and delete `encryption.env`.
+
+An earlier restore leaves `/data/private-before-<time>` on the volume with the tokens as they were then,
+open. Once the server works, delete it:
+
+```sh
+kubectl -n orca-connector exec deploy/orca-connector -c connector -- sh -c 'rm -rf /data/private-before-*'
+```
+
+**Change the key.** Write `encryption.env` again, with the current key in
+`ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS` and a new one in `ORCA_CONNECTOR_ENCRYPTION_KEY`. Then run:
+
+```sh
+kubectl -n orca-connector create secret generic orca-connector-encryption --from-env-file=encryption.env \
+  --dry-run=client -o yaml | kubectl -n orca-connector replace -f - &&
+kubectl -n orca-connector rollout restart deploy/orca-connector &&
+kubectl -n orca-connector rollout status deploy/orca-connector
+```
+
+Once the rollout succeeds, delete the `_PREVIOUS` line and run the same commands again. If anything
+interrupts this, start with both keys again.
+
+**Turn it off.**
+
+```sh
+kubectl -n orca-connector exec deploy/orca-connector -c connector -- orca-connector decrypt &&
+kubectl -n orca-connector delete secret orca-connector-encryption &&
+kubectl -n orca-connector rollout restart deploy/orca-connector
+```
+
+To go back to v0.3.0, put its tag in both `image:` lines and apply the file in place of the last command.
+If someone connected a bot or signed in with GitHub in between, the running server encrypted a file again
+and the new pod does not start. v0.3.0 then calls the file damaged and tells you to delete it. Do not:
+create the Secret again with the same key, start this version and repeat.
+
+**If the key is lost**, the server does not start. Scale it down and start the pod from
+[the backup instructions](#back-up-restore-and-roll-back-on-kubernetes), then delete the two files:
+
+```sh
+kubectl -n orca-connector exec orca-connector-backup -- rm -f \
+  /data/private/orca-connector.db.slack.json /data/private/orca-connector.db.github.json
+```
+
+Replace the Secret with a new key, delete the pod and start the server as above. Then connect the bots
+to Slack again, as [the README](../README.md#encrypt-the-tokens) says.
