@@ -14,10 +14,15 @@ import { githubSettings, lookupGitHubUser, type GitHubSettings } from '../src/gi
 import { ComputersPage } from '../src/github/page.js'
 import { GitHubStore, MAX_COMPUTERS, MEMBERSHIP_INTERVAL, RETRY_INTERVAL } from '../src/github/store.js'
 import { createConnectorServer } from '../src/host/server.js'
+import { SlackBot } from '../src/slack/bot.js'
+import { SlackConnect } from '../src/slack/connect.js'
+import { TokenFile } from '../src/slack/setup.js'
 import { SlackStore } from '../src/store/slack-store.js'
 import { Store } from '../src/store/store.js'
 import { FakeGitHub, GITHUB_ID, GITHUB_ORG, GITHUB_ORIGIN, GITHUB_SECRET } from './fake-github.js'
+import { APP, BOT, FakeSlack, TEAM } from './fake-slack.js'
 import { startServer } from './harness.js'
+import { TOKENS, until } from './slack-harness.js'
 
 const MAIN = fileURLToPath(new URL('../src/cli/main.js', import.meta.url))
 const exec = promisify(execFile)
@@ -85,7 +90,10 @@ class Browser {
   }
 }
 
-async function setup(t: TestContext, settings: GitHubSettings = SETUP, before?: (path: string) => void) {
+async function setup(
+  t: TestContext, settings: GitHubSettings = SETUP, before?: (path: string) => void,
+  makeConnect?: (store: Store, path: string) => SlackConnect
+) {
   const dir = mkdtempSync(join(tmpdir(), 'orca-connector-github-'))
   const path = join(dir, 'connector.db')
   const tokenPath = path + '.github.json'
@@ -99,7 +107,7 @@ async function setup(t: TestContext, settings: GitHubSettings = SETUP, before?: 
   const log = (event: string, facts: object) => { logs.push(JSON.stringify({ event, ...facts })) }
   const computersPage = new ComputersPage(store, tokenPath, settings, log, now, github.fetch)
   const { server, stop } = createConnectorServer({
-    store, publicUrl: () => settings.origin, log, computersPage, now, tickMs: 5, holdMs: 2000
+    store, publicUrl: () => settings.origin, log, computersPage, connect: makeConnect?.(store, path), now, tickMs: 5, holdMs: 2000
   })
   await new Promise<void>((done) => server.listen(0, '127.0.0.1', done))
   const origin = `http://127.0.0.1:${(server.address() as AddressInfo).port}`
@@ -426,7 +434,7 @@ test('deleting a revoked computer cleans up its free bots and releases the name 
   assert.equal(app.accounts.member(user.id)?.confirmedAt, app.now())
   assert.equal((await held).status, 200)
   assert.deepEqual(app.logged('github-computer-deleted'), [
-    { event: 'github-computer-deleted', githubId: user.id, login: user.login, computer: id }
+    { event: 'github-computer-deleted', githubId: user.id, login: user.login, computer: id, name: storeName }
   ])
   assert.equal(app.store.bot(exampleBot.id), null)
   assert.equal(new SlackStore(app.store).botName(exampleBot.id), undefined)
@@ -461,8 +469,18 @@ test('deleting a revoked computer cleans up its free bots and releases the name 
   assert.notEqual(app.store.authenticate(app.store.issueToken('desk')), assignedId)
 })
 
-test('deletion rechecks token epochs and Slack or owned bots after confirmation', async (t) => {
-  const app = await setup(t)
+test('deletion rechecks token epochs and Slack connections, then deletes disconnected bots with owners', async (t) => {
+  const slack = await new FakeSlack().start()
+  let bot: SlackBot | undefined
+  t.after(async () => {
+    await bot?.stop()
+    slack.stop()
+  })
+  const app = await setup(t, SETUP, undefined, (store, path) => new SlackConnect({
+    store, tokenFile: new TokenFile(`${path}.slack.json`), publicUrl: () => GITHUB_ORIGIN, apiUrl: slack.url,
+    log: () => {}, startBot: () => assert.fail('unexpected Slack installation'),
+    stopBot: async (id) => { if (id === bot?.id) await bot.stop() }
+  }))
   const user = app.github.add(10, 'example-user')
   const browser = app.browser()
   await app.signIn(browser, user)
@@ -481,26 +499,45 @@ test('deletion rechecks token epochs and Slack or owned bots after confirmation'
   assert.match((await remove(first.html)).html, /computer or its token has changed/)
 
   const second = await review()
-  const slack = new SlackStore(app.store)
-  app.store.takeIn(id, { id: 'slack-bot', agent: 'example', members: [] })
-  slack.setApp('slack-bot', {
-    appId: 'AEXAMPLE', botUserId: 'UEXAMPLE', teamId: 'TEXAMPLE', teamName: 'Example Workspace', onlyOwner: true, channels: []
+  app.store.addBot('slack-bot', storeName, 'U0OWNER')
+  new SlackStore(app.store).setApp('slack-bot', {
+    appId: APP, botUserId: BOT, teamId: TEAM, teamName: 'Example Workspace', onlyOwner: true, channels: []
   })
   app.store.setConnected(id, 'slack-bot', true)
+  const tokens = new TokenFile(`${app.path}.slack.json`)
+  tokens.set('slack-bot', TOKENS)
+  bot = new SlackBot({ store: app.store, botId: 'slack-bot', tokens: TOKENS, log: () => {}, apiUrl: slack.url })
+  bot.start()
+  await until('Slack socket connected', () => slack.sockets.size === 1)
+
   app.store.addBot('owned-bot', storeName, 'U0OWNER', true)
+  app.store.setConnected(id, 'owned-bot', true)
   const declined = await remove(second.html)
   assert.equal(declined.status, 400)
-  assert.match(declined.html, /owned-bot, slack-bot/)
-  assert.match(declined.html, /bot add .* --computer .* --owner/)
+  assert.match(declined.html, /Disconnect these bots from Slack before deleting the computer: owned-bot, slack-bot/)
+  assert.match(declined.html, /Issue a new computer token.*disconnect the bots.*revoke the token/)
   assert.match(declined.html, /slack remove/)
-  assert.equal((await review()).status, 400)
+  app.store.setConnected(id, 'owned-bot', false)
+  app.store.setConnected(id, 'slack-bot', false)
+  const blocked = await review()
+  assert.equal(blocked.status, 400)
+  assert.match(blocked.html, /before deleting the computer: slack-bot\./)
+
+  app.store.setConnected(id, 'slack-bot', true)
   await cli('slack', 'remove', 'slack-bot')
-  app.store.issueToken('laptop')
-  await cli('bot', 'add', 'owned-bot', '--computer', 'laptop', '--owner', 'U0OWNER', '--test')
+  assert.equal(app.store.bot('slack-bot')?.owner, 'U0OWNER')
+  assert.equal(app.store.bot('slack-bot')?.connected, false)
+  assert.equal(app.store.bot('slack-bot')?.slack, null)
+  assert.deepEqual(tokens.read(), {})
+  assert.equal(slack.sockets.size, 1)
+  await slack.say('U0OWNER', `<@${BOT}> A late message`)
+  assert.deepEqual(app.store.all('SELECT * FROM slack_inbox'), [])
   const final = await review()
   assert.equal((await remove(final.html)).status, 303)
+  await until('old Slack socket closed', () => slack.sockets.size === 0)
   assert.equal(app.store.bot('slack-bot'), null)
-  assert.equal(app.store.bot('owned-bot')?.owner, 'U0OWNER')
+  assert.equal(app.store.bot('owned-bot'), null)
+  assert.deepEqual(app.store.all('PRAGMA foreign_key_check'), [])
 })
 
 test('administrator assignments resolve the exact account before its first sign-in', async (t) => {

@@ -332,10 +332,9 @@ again after replacement, revocation or suspension, because its configuration gra
 link are tied to the old token.
 
 After revoking a token, use **Delete computer** to free the name and a slot. Deletion also removes
-the computer's unowned, disconnected bots and their data. If a bot has a Slack app or an owner,
-ask the administrator to move it to another computer with `bot add <bot-id> --computer <other-computer> --owner <Slack-user-id>`.
-The move disconnects the bot from the old computer and works with its token already revoked.
-The administrator can use `slack remove <bot-id>` first to remove the bot's Slack app.
+the computer's disconnected bots and their data, including saved ownership. To disconnect a bot
+from Slack before deletion, issue a new token, use it in Orca to disconnect the bot, then revoke
+the token. An administrator can also run `slack remove <bot-id>` while the computer token is revoked.
 
 An administrator can give a CLI-issued computer to a member with
 `orca-connector token assign desk example-user`. The command looks up that exact
@@ -344,8 +343,10 @@ after signing in. The existing token works in the meantime, and the first sign-i
 periodic membership checks. Use `orca-connector token unassign desk` to take an assigned CLI
 computer back. It leaves the member's list and membership checks cease to apply to it. Its active
 token and connection keep working. If membership checks suspended its token, the command restores
-the same token and reports that it is active again. In CLI commands, web-created computers are
-named `github:<numeric GitHub id>:<computer name>`. Manage those computers from `/computers`.
+the same token and reports that it is active again. When taking back a computer from someone who
+has left, run `token revoke` before `token unassign` so the suspended token stays revoked.
+In CLI commands, web-created computers are named `github:<numeric GitHub id>:<computer name>`.
+Manage those computers from `/computers`.
 
 **People who leave.** The server checks membership at sign-in and about daily thereafter. One allowed
 organization can confirm the person as an active owner or member. If every allowed organization clearly
@@ -363,11 +364,9 @@ a former member can cause, for example by using up their GitHub rate limit.
 With GitHub sign-in and `/metrics` enabled, `orca_connector_github_suspension_timestamp_seconds`
 reports the earliest confirmation deadline for members with active tokens and a prior confirmation.
 The gauge has no labels and is absent when there are no eligible members. A late warning can move
-the deadline later. This PromQL expression alerts when less than three days remain:
-
-```promql
-orca_connector_github_suspension_timestamp_seconds - time() < 3 * 24 * 60 * 60
-```
+the deadline later. Use `github-token-suspended` in the logs to detect suspensions, since the gauge
+drops a member's deadline once their tokens are suspended and cannot predict early suspension after
+a `401`.
 
 **When GitHub no longer accepts a person's authorization** (`401` from the account or membership
 endpoint, or a rejected refresh token), the server retries after an hour. A repeat refusal suspends
@@ -550,11 +549,13 @@ can use the local test commands, which trust the supplied `--as` ID.
 Follow `docker compose logs -f connector`, or read the native server's terminal. If `slack-error`
 reports `missing_scope`, add the scope named in `needed` and reinstall the Slack app.
 
-### Slack connection metrics
+### Metrics
 
 Metrics are off by default and can be enabled with `serve --metrics-port 9464` or
 `ORCA_CONNECTOR_METRICS_PORT=9464`, which serves unauthenticated `/metrics` on a separate port at the same bind address.
 Each bot with an installed Slack app reports 1 while its socket is alive and 0 otherwise.
+The GitHub alert fires when the nearest membership confirmation deadline has been less than three
+days away for 15 minutes.
 To allow scraping on Kubernetes, follow the [deployment guide](deploy/README.md#scrape-metrics-on-kubernetes).
 
 ```yaml
@@ -567,6 +568,10 @@ groups:
           or up{job="orca-connector"} == 0
           or absent(up{job="orca-connector"})
         for: 5m
+      - alert: OrcaConnectorGitHubSuspensionAhead
+        expr: >-
+          orca_connector_github_suspension_timestamp_seconds - time() < 3 * 24 * 60 * 60
+        for: 15m
 ```
 
 ### Update

@@ -29,6 +29,7 @@ const escape = (value: string | number) => String(value)
 type Session = { owner: number; csrf: string; until: number }
 type Flow = { state: string; verifier: string; until: number }
 type Computer = ReturnType<GitHubStore['computers']>[number]
+type DeletedComputer = ReturnType<GitHubStore['deleteComputer']>
 
 const messages = {
   state: 'This sign-in attempt expired or belongs to a different browser. Start again here.',
@@ -401,7 +402,7 @@ export class ComputersPage {
     await this.recheck?.catch(() => undefined)
   }
 
-  async answer(request: IncomingMessage, response: ServerResponse, url: URL): Promise<number | void> {
+  async answer(request: IncomingMessage, response: ServerResponse, url: URL): Promise<DeletedComputer | void> {
     response.setHeader('content-security-policy',
       "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://github.com")
     response.setHeader('x-frame-options', 'DENY')
@@ -512,7 +513,7 @@ export class ComputersPage {
 
   private change(
     response: ServerResponse, session: Session, user: GitHubUser, action: string | null, data: URLSearchParams
-  ): number | void {
+  ): DeletedComputer | void {
     const { csrf } = session
     try {
       if (action === 'add') {
@@ -545,10 +546,11 @@ export class ComputersPage {
         return
       }
       if (action === 'delete') {
-        this.accounts.deleteComputer(user.id, id, (computer) => same(data.get('confirm'), this.confirmation(csrf, action, computer)))
-        this.audit('github-computer-deleted', user, { computer: id })
+        const deleted = this.accounts.deleteComputer(user.id, id, (computer) =>
+          same(data.get('confirm'), this.confirmation(csrf, action, computer)))
+        this.audit('github-computer-deleted', user, { computer: id, name: deleted.storeName })
         redirect(response, COMPUTERS_PATH)
-        return id
+        return deleted
       }
       if (action === 'confirm-replace' || action === 'confirm-revoke') {
         const computer = this.accounts.computers(user.id).find((row) => row.id === id)

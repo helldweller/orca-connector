@@ -265,21 +265,23 @@ export class GitHubStore {
     if (!computer) throw new Refused('That computer is not in your list.')
     if (computer.hash || computer.suspendedHash) throw new Refused('Revoke this computer’s token before deleting it.')
     const blockers = this.store.all<{ id: string }>(`SELECT id FROM bots WHERE computer_id = ?
-      AND (owner <> '' OR connected <> 0 OR slack IS NOT NULL) ORDER BY id`, id)
+      AND (connected <> 0 OR slack IS NOT NULL) ORDER BY id`, id)
     if (blockers.length) {
-      throw new Refused(`Ask the server administrator to move these bots to another computer: ${blockers.map((bot) => bot.id).join(', ')}. ` +
-        'Use bot add <bot-id> --computer <other-computer> --owner <Slack-user-id> for each bot. ' +
-        'To remove its Slack app first, use slack remove <bot-id>.')
+      throw new Refused(`Disconnect these bots from Slack before deleting the computer: ${blockers.map((bot) => bot.id).join(', ')}. ` +
+        'Issue a new computer token, use it in Orca to disconnect the bots, then revoke the token. ' +
+        'You can also ask the server administrator to run slack remove <bot-id> for each bot.')
     }
     return computer
   }
 
-  deleteComputer(owner: number, id: number, confirmed: (computer: Computer) => boolean): void {
-    this.store.tx(() => {
-      if (!confirmed(this.deletableComputer(owner, id))) {
+  deleteComputer(owner: number, id: number, confirmed: (computer: Computer) => boolean) {
+    return this.store.tx(() => {
+      const computer = this.deletableComputer(owner, id)
+      if (!confirmed(computer)) {
         throw new Refused('The computer or its token has changed. Check the list again.')
       }
       const bots = 'SELECT id FROM bots WHERE computer_id = ?'
+      const botIds = this.store.all<{ id: string }>(bots, id).map((bot) => bot.id)
       const conversations = `SELECT external_id FROM conversations WHERE bot_id IN (${bots})`
       for (const table of ['slack_posts', 'replies', 'deliveries', 'prompts']) {
         this.store.run(`DELETE FROM ${table} WHERE external_id IN (${conversations})`, id)
@@ -291,6 +293,7 @@ export class GitHubStore {
         this.store.run(`DELETE FROM ${table} WHERE computer_id = ?`, id)
       }
       this.store.run('DELETE FROM computers WHERE id = ?', id)
+      return { id, storeName: computer.storeName, botIds }
     })
   }
 

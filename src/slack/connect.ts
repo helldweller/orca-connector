@@ -106,9 +106,11 @@ export class SlackConnect {
     }
   }
 
-  unlist(computer: number): void {
+  async unlist(computer: number, botIds: readonly string[]): Promise<void> {
     this.listed(computer, [])
     this.lists.delete(computer)
+    // The CLI clears the app in SQLite but the running server can still have its socket.
+    await Promise.all(botIds.map((id) => this.options.stopBot(id)))
   }
 
   /** Takes the picture at once. Slack and grant renewal can take longer than Orca's request. */

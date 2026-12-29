@@ -432,11 +432,11 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     if (url && (url.pathname === COMPUTERS_PATH || url.pathname === GITHUB_CALLBACK)) {
       if (computersPage) {
         const deleted = await computersPage.answer(request, response, url)
-        if (deleted !== undefined) {
-          connect?.unlist(deleted)
+        if (deleted) {
           for (const key of inUse.keys()) {
-            if (key.startsWith(`${deleted} `)) inUse.delete(key)
+            if (key.startsWith(`${deleted.id} `)) inUse.delete(key)
           }
+          await connect?.unlist(deleted.id, deleted.botIds)
         }
       } else {
         response.writeHead(404).end()
