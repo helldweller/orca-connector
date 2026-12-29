@@ -105,6 +105,19 @@ export class SlackStore {
       ON CONFLICT (app_id) DO UPDATE SET version = excluded.version`, appId, version)
   }
 
+  /** The descriptions this server may have left an app with: two while Slack's answer to the last is unknown. */
+  descriptions(appId: string): string[] {
+    const row = this.store.get<{ texts: string }>('SELECT texts FROM slack_app_descriptions WHERE app_id = ?', appId)
+    return row ? (JSON.parse(row.texts) as string[]) : []
+  }
+
+  /** Of an app that is still a bot's. */
+  setDescriptions(appId: string, texts: string[]): void {
+    this.store.run(`INSERT INTO slack_app_descriptions (app_id, texts)
+      SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM bots WHERE slack ->> 'appId' = ?1)
+      ON CONFLICT (app_id) DO UPDATE SET texts = excluded.texts`, appId, JSON.stringify(texts))
+  }
+
   /** Gives a bot its Slack app. A new one waits for Connect Slack in Orca, which keeps the app's id. */
   setApp(botId: string, app: SlackApp): void {
     this.store.tx(() => {

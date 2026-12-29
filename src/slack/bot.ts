@@ -1373,7 +1373,7 @@ export function isMember(user: SlackAnswer, teamId: string, userId: string): boo
 const lackingOf = (needed: string[], scopes: string[]): string[] => needed.filter((scope) => !scopes.includes(scope))
 
 /** What someone is called in Slack, the name shown there first. */
-const namesOf = (user: SlackAnswer): string[] =>
+export const namesOf = (user: SlackAnswer): string[] =>
   [user.profile?.display_name, user.profile?.real_name, user.real_name, user.name]
     .map((each) => (typeof each === 'string' ? clean(each).slice(0, 80) : ''))
     .filter(Boolean)

@@ -337,13 +337,19 @@ export class FakeSlack {
         const credentials = { client_id: app.clientId, client_secret: app.secret, signing_secret: 'secret-signing' }
         return { ok: true, app_id: id, credentials, ...(args.generate_app_token === 'true' ? { app_token: 'xapp-secret-app' } : {}) }
       }
+      case 'apps.manifest.export': {
+        const app = this.made.find(({ id }) => id === args.app_id)
+        return app && this.configTokens.has(authorization)
+          ? { ok: true, manifest: { ...app.manifest, _metadata: { major_version: 2, minor_version: 1 } } }
+          : no(app ? 'invalid_auth' : 'app_not_found')
+      }
       case 'apps.manifest.update': {
         const app = this.made.find(({ id }) => id === args.app_id)
         if (!app || !this.configTokens.has(authorization)) {
           return no(app ? 'invalid_auth' : 'app_not_found')
         }
         app.manifest = JSON.parse(args.manifest!)
-        return { ok: true, app_id: app.id }
+        return { ok: true, app_id: app.id, permissions_updated: false }
       }
       case 'apps.icon.set': {
         const appId = args.app_id ?? ''

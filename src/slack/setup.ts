@@ -1,6 +1,6 @@
 import { SecretFile } from '../store/secret-file.js'
 import { Refused, type SlackApp } from '../store/store.js'
-import { slackApi, SlackError } from './api.js'
+import { slackApi, SlackError, type SlackAnswer } from './api.js'
 import { channelTrouble, isMember, SLACK_API, type SlackTokens } from './bot.js'
 import { appOfSocket } from './socket.js'
 
@@ -33,7 +33,7 @@ export async function checkTokens(
   tokens: SlackTokens,
   owner: string,
   apiUrl = SLACK_API
-): Promise<{ app: Omit<SlackApp, 'onlyOwner' | 'channels'>; missing: string[] }> {
+): Promise<{ app: Omit<SlackApp, 'onlyOwner' | 'channels'>; missing: string[]; profile: SlackAnswer }> {
   return explained(async () => {
     const call = slackApi(tokens.bot, { url: apiUrl })
     const self = await call('auth.test')
@@ -59,7 +59,8 @@ export async function checkTokens(
       app: { teamId, teamName: String(self.team), appId, botUserId: String(self.user_id) },
       missing: Object.entries(PER_PLACE)
         .filter(([, each]) => !each.every((scope) => scopes.includes(scope)))
-        .map(([place, each]) => `${place}: ${each.filter((s) => !scopes.includes(s)).join(', ')}`)
+        .map(([place, each]) => `${place}: ${each.filter((s) => !scopes.includes(s)).join(', ')}`),
+      profile: user
     }
   })
 }
