@@ -22,7 +22,8 @@ import { TOKENS, until } from './slack-harness.js'
 const MAIN = fileURLToPath(new URL('../src/cli/main.js', import.meta.url))
 const KEY = randomBytes(32).toString('base64')
 const OTHER_KEY = randomBytes(32).toString('base64')
-const SECRETS = /xox[a-z]|xapp|secret|gh[or]_/
+// Each with a character that base64 doesn't have, or ciphertext would match now and then.
+const SECRETS = /xox[a-z]-|xapp-|-secret|secret-|gh[or]_/
 const PENDING = { id: 'A0PENDING', clientId: 'client', clientSecret: 'client-secret', token: 'xapp-secret-pending' }
 const GITHUB = { token: 'gho_first', refresh: { token: 'ghr_first', accessUntil: 1 } }
 const withKey = (key: string, previous?: string) => ({
@@ -102,8 +103,12 @@ async function volume(t: TestContext) {
   /** Runs a command, or a server that ends by itself, to its end. */
   const run = async (args: string[], env: Record<string, string> = {}, { input = '', fault = '' } = {}) => {
     const { child, said } = start(args, env, fault)
+    // A server that should have refused to start must fail the test, not hold it.
+    const late = setTimeout(() => child.kill('SIGTERM'), 15_000)
+    t.after(() => clearTimeout(late))
     child.stdin.end(input)
     const [code, signal] = await once(child, 'close')
+    clearTimeout(late)
     return { ...said, code: code as number | null, signal: signal as string | null }
   }
   const serve = async (env: Record<string, string> = {}, ...flags: string[]) => {
@@ -468,7 +473,8 @@ test('with GitHub sign-in and Connect Slack from start to end, no file, log or m
   noneOpen()
   const back = new URL(slack.approve(made.value.authorizeUrl))
   assert.equal((await visit(back.pathname + back.search)).status, 200)
-  await until('connected', () => slack.sockets.size === 1)
+  // Not only a socket: the install opens one of its own to see whose app it is.
+  await until('connected', () => server.said.out.includes('"slack-connected"'))
   slack.app = slack.socketApp = 'A0HAND'
   const added = await run(['slack', 'add', 'bot-2', '--channel', CHANNEL], withKey(KEY), { input: `${TOKENS.app} ${TOKENS.bot}` })
   assert.equal(added.code, 0, added.err)
