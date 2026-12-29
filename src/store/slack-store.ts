@@ -111,8 +111,10 @@ export class SlackStore {
     return row ? (JSON.parse(row.texts) as string[]) : []
   }
 
+  /** Of an app that is still a bot's. */
   setDescriptions(appId: string, texts: string[]): void {
-    this.store.run(`INSERT INTO slack_app_descriptions (app_id, texts) VALUES (?, ?)
+    this.store.run(`INSERT INTO slack_app_descriptions (app_id, texts)
+      SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM bots WHERE slack ->> 'appId' = ?1)
       ON CONFLICT (app_id) DO UPDATE SET texts = excluded.texts`, appId, JSON.stringify(texts))
   }
 

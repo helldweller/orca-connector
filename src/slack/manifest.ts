@@ -85,9 +85,10 @@ function cut(line: string, max: number): string {
   return short.trim()
 }
 
-/** Whose a bot is and what for, as its app's short description. Only the purpose is cut. '' without a name. */
-export function appDescription(owner: string, purpose = ''): string {
-  const name = cut(plainLine(owner), MAX_BOT_NAME)
+/** Whose a bot is and what for, as its app's short description. Only the purpose is cut. The owner is called by
+ *  the first of `names` with words in it; '' without one. */
+export function appDescription(names: readonly string[], purpose = ''): string {
+  const name = cut(names.map(plainLine).find(Boolean) ?? '', MAX_BOT_NAME)
   if (!name) {
     return ''
   }
@@ -108,16 +109,23 @@ export function appDescription(owner: string, purpose = ''): string {
 export const unescaped = (text: string): string =>
   text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
 
-/** Words alone: no mentions, links, Markdown or characters nobody sees. */
+const URL_TEXT = /\b(?:[a-z][a-z\d+.-]*:\/\/|www\.|mailto:)(?:[^\s()<>]|\([^\s()<>]*\))+(?<![.,;:!?])/gi
+const EMAIL = /[^\s@()<>]+@[^\s@()<>]+\.[\p{L}\d-]+/gu
+
+/** Words alone: no mentions, links, addresses, Markdown or characters nobody sees. */
 const plainLine = (text: string): string =>
   oneLine(
     unescaped(text)
+      .replace(/[\p{Cf}\p{Cs}\p{Co}\p{Cn}\p{Default_Ignorable_Code_Point}]/gu, '')
       .replace(/<[@!#][^<>|]*(?:\|([^<>]*))?>/g, '$1')
-      .replace(/<([^<>|\s]+)\|([^<>]*)>/g, '$2')
-      .replace(/!?\[([^[\]]*)\]\([^()\s]*\)/g, '$1')
+      .replace(/<[^<>|\s]+\|([^<>]*)>/g, '$1')
+      .replace(/!?\[([^[\]]*)\]\((?:[^()]|\([^()]*\))*\)/g, '$1')
+      .replace(URL_TEXT, '')
+      .replace(EMAIL, '')
       .replace(/^\s*(?:#{1,6}|[-+*>•])\s+/gm, '')
       .replace(/[*~`<>]|(?<![\p{L}\p{N}])[@_]+|_+(?![\p{L}\p{N}_])/gu, '')
-      .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+      // What the removed ones leave behind.
+      .replace(/\s*\(\s*\)|\s+(?=[.,;:!?]+(?:\s|$))/g, '')
   )
 
 // ponytail: only what that file is made of, which is groups, lists of words, single values and comments.

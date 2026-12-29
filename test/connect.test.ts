@@ -54,7 +54,7 @@ function windowOf(orca: FakeOrca, botId: string) {
 }
 
 /** A server like the one `serve` runs, in this process, with new-bot in Orca and nowhere else. */
-async function start(t: TestContext, options: { name?: string } = {}) {
+async function start(t: TestContext, { pauseMs = 50, ...options }: { name?: string; pauseMs?: number } = {}) {
   const slack = await new FakeSlack().start()
   slack.refreshTokens.set('xoxe-1-secret-member', 'U0MEMBER')
   t.after(() => slack.stop())
@@ -72,7 +72,7 @@ async function start(t: TestContext, options: { name?: string } = {}) {
         now,
         publicUrl: () => address.url,
         apiUrl: slack.url,
-        pauseMs: 50,
+        pauseMs,
         startBot: (botId, tokens) => {
           const pace = { tickMs: 5, paceMs: 0, landMs: 50, backoffMs: 20, readMs: 5 }
           const bot = new SlackBot({ store, botId, tokens, log, now, apiUrl: slack.url, ...pace })
@@ -118,8 +118,8 @@ async function start(t: TestContext, options: { name?: string } = {}) {
   }
 }
 
-async function installed(t: TestContext) {
-  const setup = await start(t)
+async function installed(t: TestContext, options: { pauseMs?: number } = {}) {
+  const setup = await start(t, options)
   const { window, slack, land, orca } = setup
   assert.deepEqual(await window.grant(), { teamId: TEAM })
   assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
@@ -469,8 +469,8 @@ const UPDATE = 'apps.manifest.update'
 const MINE = 'Owner: Name of U0OWNER.'
 
 /** A connected bot whose app has its description by now, with what a test needs to change it. */
-async function described(t: TestContext) {
-  const setup = await installed(t)
+async function described(t: TestContext, options: { pauseMs?: number } = {}) {
+  const setup = await installed(t, options)
   const { slack, server, orca, window } = setup
   const app = slack.made[0]!
   const shown = (): string | undefined => app.manifest.display_information.description
@@ -496,7 +496,7 @@ async function described(t: TestContext) {
 }
 
 test('a description names the owner, then the purpose cut between words', () => {
-  const long = appDescription('Jane Doe', 'Reviews pull requests, '.repeat(20))
+  const long = appDescription(['Jane Doe'], 'Reviews pull requests, '.repeat(20))
   assert.match(long, /^Owner: Jane Doe\. Reviews pull requests, .*(Reviews|pull|requests)…$/)
   assert.ok(long.length <= 140 && long.length > 125, String(long.length))
   const exact = 'x'.repeat(140 - 'Owner: Jane Doe. '.length)
@@ -513,12 +513,17 @@ test('a description names the owner, then the purpose cut between words', () => 
     ['Jane Doe', `${'😀'.repeat(100)}`, `Owner: Jane Doe. ${'😀'.repeat(61)}…`],
     ['*Jane* <@U1>', '## Asks\r\n- <!channel> **reviews** `src`\n- <#C1|room>, @here\u202e', 'Owner: Jane. Asks reviews src room, here'],
     ['@jane', 'See [docs](https://a.example/b) or <https://a.example|site>, _now_', 'Owner: jane. See docs or site, now'],
-    ['Jane', '&lt;!here&gt; R&D &amp; my_file, a@b.example', 'Owner: Jane. R&D & my_file, a@b.example'],
+    ['Jane', '&lt;!here&gt; R&D &amp; my_file, a@b.example', 'Owner: Jane. R&D & my_file,'],
+    ['Jane', 'Reads https://a.example/b?c=d. Then (www.a.example), <https://a.example/x>!', 'Owner: Jane. Reads. Then,!'],
+    ['Jane', 'Knows [the docs](https://a.example/a_(b)) and https://a.example/c_(d), too', 'Owner: Jane. Knows the docs and, too'],
+    ['Jane', 'Ask a.b+c@d.example or <mailto:a@b.example|us>; not ht\u200btps://a.example', 'Owner: Jane. Ask or us; not'],
     ['\u200b', 'Reviews code', '']
   ] as const) {
-    assert.equal(appDescription(owner, purpose), text)
+    assert.equal(appDescription([owner], purpose), text)
   }
-  assert.ok(appDescription('W'.repeat(500), 'word '.repeat(200)).length <= 140)
+  assert.equal(appDescription(['@', 'jane@a.example', 'Jane Doe', 'jane']), 'Owner: Jane Doe.')
+  assert.equal(appDescription([]), '')
+  assert.ok(appDescription(['W'.repeat(500)], 'word '.repeat(200)).length <= 140)
 })
 
 test('a new app is described once it is installed, and a hello that changes nothing asks Slack nothing', async (t) => {
@@ -554,7 +559,8 @@ test('a changed purpose, or a new name an hour later, changes the description', 
   await until('new purpose', () => shown() === 'Владелец: Name of U0OWNER. Проверяет код')
   await purpose()
   await until('no purpose', () => shown() === MINE)
-  assert.deepEqual(asked(), before.map((count) => count + 2))
+  const [names, ...manifests] = before as [number, number, number]
+  assert.deepEqual(asked(), [names, ...manifests.map((count) => count + 2)], 'the name is known')
 
   slack.users.get('U0OWNER')!.profile.display_name = 'Jane Doe'
   await orca.hello()
@@ -566,8 +572,7 @@ test('a changed purpose, or a new name an hour later, changes the description', 
   server.clock.ahead += 60 * 60_000
   await orca.hello()
   await sleep(100)
-  const [names, ...manifests] = before as [number, number, number]
-  assert.deepEqual(asked(), [names + 4, ...manifests.map((count) => count + 3)], 'the same name changes nothing')
+  assert.deepEqual(asked(), [names + 2, ...manifests.map((count) => count + 3)], 'the same name changes nothing')
 })
 
 test('apps that are there already are described when a token comes, except where a person wrote something', async (t) => {
@@ -633,7 +638,7 @@ test('a description waits out the limit and failures of Slack; its lost answer i
   slack.failures.delete(UPDATE)
   await purpose('Three')
   await until('three', () => shown() === `${MINE} Three`)
-  // Neither Slack's refusal nor three failures in a row is asked about again.
+  // Three failures in a row are enough for now.
   slack.failNext(EXPORT, ...Array.from({ length: 3 }, () => ({ error: 'internal_error' })))
   await purpose('Four')
   await until('three failures', () => logged('internal_error') === 3)
@@ -648,12 +653,13 @@ test('without the owner’s name, or when Slack refuses, the bot is connected an
   Object.assign(slack.users.get('U0OWNER')!, { name: '', profile: {} })
   await window.grant()
   assert.equal((await land(slack.approve((await window.link()).authorizeUrl))).status, 200)
-  await until('asked for the name again', () => slack.callsTo('users.info').length === 2)
   await sleep(100)
+  assert.equal(slack.callsTo('users.info').length, 1, 'read once, by the install')
   assert.deepEqual([(await window.state()).state, slack.callsTo(EXPORT).length], ['installed', 0])
 
   const bot = orca.bots.at(-1)!
   const refuse = async (method: string, error: string) => {
+    server.clock.ahead += 60 * 60_000
     slack.failNext(method, { error })
     bot.botPurpose = `Knows a secret of ${error}`
     await orca.hello()
@@ -677,6 +683,140 @@ test('without the owner’s name, or when Slack refuses, the bot is connected an
   await orca.hello()
   await sleep(100)
   assert.equal(slack.callsTo('users.info').length, reads)
+})
+
+/** A second bot in Slack, listed before new-bot, with an app somebody made by hand. */
+function byHand({ slack, server }: Pick<Awaited<ReturnType<typeof start>>, 'slack' | 'server'>, owner = 'U0MEMBER') {
+  server.store.addBot('bot-1', 'desk', owner)
+  const app = { teamId: TEAM, teamName: 'Home', appId: 'A0HAND', botUserId: BOT, onlyOwner: true, channels: [] }
+  new SlackStore(server.store).setApp('bot-1', app)
+  server.store.setConnected(1, 'bot-1', true)
+  new TokenFile(`${server.path}.slack.json`).set('bot-1', TOKENS)
+  const made = { id: 'A0HAND', clientId: '', secret: '', manifest: { display_information: { name: 'By hand' } } as any }
+  slack.made.push(made)
+  return () => made.manifest.display_information.description as string | undefined
+}
+
+test('an app just made is described before the others that wait', async (t) => {
+  const { slack, server, orca, window, land } = await start(t)
+  await window.grant()
+  const { authorizeUrl } = await window.link()
+  byHand({ slack, server }, 'U0OWNER')
+  orca.bots.splice(1, 0, { id: 'second-bot', members: [] })
+  server.store.addBot('second-bot', 'desk', 'U0OWNER')
+  new SlackStore(server.store).setApp('second-bot', { ...server.store.bot('bot-1')!.slack!, appId: 'A0SECOND' })
+  server.store.setConnected(1, 'second-bot', true)
+  new TokenFile(`${server.path}.slack.json`).set('second-bot', TOKENS)
+  slack.made.push({ id: 'A0SECOND', clientId: '', secret: '', manifest: { display_information: {} } })
+  const gate = Promise.withResolvers<void>()
+  slack.meanwhile(EXPORT, () => gate.promise)
+  await orca.hello()
+  await until('the first is read', () => slack.callsTo(EXPORT).length === 1)
+  assert.equal((await land(slack.approve(authorizeUrl))).status, 200)
+  gate.resolve()
+  await until('all three', () => slack.callsTo(UPDATE).length === 3)
+  assert.deepEqual(slack.callsTo(UPDATE).map(({ args }) => args.app_id), ['A0HAND', APP, 'A0SECOND'])
+})
+
+test('a refused text is not taken for the connector’s own, and is tried again an hour later or with a new token', async (t) => {
+  const { slack, server, orca, shown, write, purpose, renew, asked, logged } = await described(t)
+  const own = () => new SlackStore(server.store).descriptions(APP)
+  slack.failNext(UPDATE, { error: 'app_edit_disabled' }, { error: 'app_edit_disabled' })
+  await purpose('Reviews code')
+  await until('refused', () => logged('app_edit_disabled') === 1)
+  assert.deepEqual(own(), [MINE])
+  await orca.hello()
+  await renew()
+  await until('refused again', () => logged('app_edit_disabled') === 2)
+  server.clock.ahead += 60 * 60_000
+  await orca.hello()
+  await until('described', () => shown() === `${MINE} Reviews code`)
+  assert.deepEqual(own(), [`${MINE} Reviews code`])
+
+  slack.failNext(UPDATE, { error: 'app_edit_disabled' })
+  await purpose('Writes tests')
+  await until('refused once more', () => logged('app_edit_disabled') === 3)
+  write(`${MINE} Writes tests`)
+  const reads = asked()[1]!
+  await purpose('Fixes the build')
+  await until('read', () => asked()[1] === reads + 1)
+  await sleep(100)
+  assert.equal(shown(), `${MINE} Writes tests`)
+})
+
+for (const [what, change, then] of [
+  ['owner', ({ server }) => server.store.addBot('new-bot', 'desk', 'U0MEMBER'), 'Owner: Name of U0MEMBER. New'],
+  ['purpose', ({ orca }) => ((orca.bots.at(-1)!.botPurpose = 'Newer'), orca.hello()), `${MINE} Newer`],
+  ['connection', ({ server }) => server.store.setConnected(1, 'new-bot', false), undefined]
+] as [string, (setup: Awaited<ReturnType<typeof start>>) => unknown, string | undefined][]) {
+  test(`writes nothing outdated when the ${what} changes while the manifest is read`, async (t) => {
+    const setup = await described(t)
+    const { slack, purpose, asked, shown } = setup
+    const [, reads, updates] = asked()
+    slack.meanwhile(EXPORT, () => change(setup))
+    await purpose('New')
+    await until('read', () => asked()[1]! > reads!)
+    await sleep(200)
+    assert.deepEqual([shown(), asked()[2]], [then ?? MINE, updates! + (then ? 1 : 0)])
+  })
+}
+
+test('an owner’s name is read once an hour, whatever the token, and one bot’s trouble with it holds up no other', async (t) => {
+  const { slack, server, orca, purpose, renew, asked, logged, shown } = await described(t)
+  assert.equal(asked()[0], 1, 'the install read it')
+  await renew()
+  await renew()
+  await sleep(100)
+  assert.equal(asked()[0], 1)
+
+  const other = byHand({ slack, server })
+  slack.failNext('users.info', { status: 429, retryAfter: 30 })
+  await purpose('Reviews code')
+  await until('described', () => shown() === `${MINE} Reviews code`)
+  assert.deepEqual([logged('ratelimited'), other(), asked()[0]], [1, undefined, 2])
+  server.clock.ahead += 60 * 60_000
+  await orca.hello()
+  await until('the other too', () => other() === 'Owner: Name of U0MEMBER.')
+})
+
+test('a description waits after an update for a new return address as well', async (t) => {
+  const { slack, server, orca, address, window } = await start(t, { pauseMs: 400 })
+  await window.grant()
+  await window.link()
+  const shown = byHand({ slack, server }, 'U0OWNER')
+  address.url = 'https://moved.example.net'
+  let updated = 0
+  slack.meanwhile(UPDATE, () => (updated = performance.now()))
+  await window.link()
+  await orca.hello()
+  await until('described', () => shown() !== undefined)
+  assert.ok(performance.now() - updated >= 400)
+})
+
+test('what the connector wrote is forgotten with the app: unlinked, replaced, deleted with its computer', async (t) => {
+  const { slack, server, window, purpose, asked } = await described(t)
+  const rows = () => server.store.all<{ app_id: string }>('SELECT app_id FROM slack_app_descriptions').map((row) => row.app_id)
+  const store = new SlackStore(server.store)
+  byHand({ slack, server })
+  store.setDescriptions('A0HAND', ['Owner: X.'])
+  assert.deepEqual(rows(), [APP, 'A0HAND'])
+  store.setLimits('bot-1', { onlyOwner: false, channels: [] })
+  assert.deepEqual(rows(), [APP, 'A0HAND'])
+  store.setApp('bot-1', { ...server.store.bot('bot-1')!.slack!, appId: 'A0NEXT' })
+  assert.deepEqual(rows(), [APP])
+  // Also when it is unlinked while Slack takes the next one.
+  const updates = asked()[2]!
+  slack.meanwhile(UPDATE, () => window.remove())
+  await purpose('Reviews code')
+  await until('updated', () => asked()[2] === updates + 1)
+  await sleep(100)
+  assert.deepEqual(rows(), [])
+
+  // As deleting its computer does.
+  store.setDescriptions('A0NEXT', ['Owner: X.'])
+  assert.deepEqual(rows(), ['A0NEXT'])
+  server.store.run('DELETE FROM bots WHERE id = ?', 'bot-1')
+  assert.deepEqual(rows(), [])
 })
 
 test('checks computer ownership before an avatar upload and authenticates again after reading it', async (t) => {
