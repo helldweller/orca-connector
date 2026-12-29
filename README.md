@@ -581,8 +581,8 @@ groups:
 Slack tokens, the secrets of unfinished Slack setups and GitHub tokens are in two files next to the
 database, `<db>.slack.json` and `<db>.github.json`, which only the server's user may read. Encryption
 is off by default. With a key of your own the server keeps both files encrypted with AES-256-GCM, so a
-copy of the volume without the key holds no usable Slack or GitHub token. Computer tokens are stored
-only as hashes either way. **Messages in the database stay readable.**
+copy of the volume alone holds no usable Slack or GitHub token. Computer tokens are stored only as
+hashes either way. **Messages in the database stay readable.**
 
 **Turn it on.** [Back up](#update) first. Then make a key, in the folder with `compose.yaml`:
 
@@ -592,16 +592,22 @@ chmod 600 .env &&
 docker compose up --wait
 ```
 
-Save a copy of the key, for example in a password manager, apart from the copies of the volume. The
-server encrypts the files once when it starts and logs `token-file-encrypted` for each. Without Docker,
-set the variable for `serve` and for every command, or set `ORCA_CONNECTOR_ENCRYPTION_KEY_FILE` to a
-private file outside the data folder. With Compose, mount such a file into the container yourself. On
-Kubernetes, [use a Secret](deploy/README.md#encrypt-the-tokens).
+Save a copy of the key, for example in a password manager. Never keep the key or `.env` with the
+archives of the volume. The server encrypts the files once, logs `token-file-encrypted` for each, and
+logs `token-encryption-on` at every start. Without that line it runs with no key.
+
+- **Without Docker**, run the server as a user that no agent runs as. Keep the key in a private file
+  outside the data folder and set `ORCA_CONNECTOR_ENCRYPTION_KEY_FILE` to its path, for `serve` and for
+  every command. Other programs inherit a key exported in a shell profile. Restart the server first: one
+  that has no key can't read what a command with a key wrote.
+- **With Compose**, a key file works too if you mount it into the container.
+- **On Kubernetes**, [use a Secret](deploy/README.md#encrypt-the-tokens).
 
 **Change the key.** In `.env`, rename the current variable to `ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS`
 and set `ORCA_CONNECTOR_ENCRYPTION_KEY` to a new key. Run `docker compose up --wait`. Once the server is
 up, both files are under the new key: delete the `_PREVIOUS` line and run the command again. If anything
-interrupts this, start with both keys again. Backups made before the change still need the old key.
+interrupts this, start with both keys again. The previous key can be in a file as well, named by
+`ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS_FILE`. Backups made before the change still need the old key.
 
 **Turn it off or go back to v0.3.0.** Decrypt the files with the server stopped:
 
@@ -628,11 +634,16 @@ Set a new key and start the server. In Orca, remove each bot from Slack and conn
 delete its old app at [api.slack.com/apps](https://api.slack.com/apps). With GitHub sign-in, everyone
 signs in at `/computers` again within seven days. Computers, bots, owners and messages stay.
 
-**What it does not protect from.** Whoever can enter the container, or read its variables or `.env`,
-has the key and with it the tokens. Whoever can write to the volume can put back an older copy of a
-file. Copies and backups made before you turned encryption on still hold the open tokens, and so may
-freed blocks of the disk. If others may have such a copy, replace the tokens: connect the bots again,
-delete their old apps in Slack, and revoke the GitHub app's access to the accounts.
+**What it does not protect from.** It protects a copy of the volume, not of the whole disk. With Compose
+the key is on that disk too, in `.env` and in Docker's own data, so a snapshot of the disk or of the
+virtual machine has both. Whoever can use Docker on the host, enter the container or read its variables
+has the key and with it the tokens. Whoever can write to the volume can put in an older file, or an open
+one, and the server takes it.
+
+Copies made before you turned encryption on still hold the open tokens, and so may freed blocks of the
+disk. A new key does not help against those, nor against copies made under a key that leaked. If others
+may have one, replace the tokens: connect the bots again, delete their old apps in Slack, and revoke the
+GitHub app's access to the accounts.
 
 ### Update
 

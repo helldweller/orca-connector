@@ -3,10 +3,11 @@ import assert from 'node:assert/strict'
 import { type ChildProcess, spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { once } from 'node:events'
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createInterface } from 'node:readline'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { GitHubStore, GitHubTokens } from '../src/github/store.js'
@@ -32,16 +33,25 @@ const withKey = (key: string, previous?: string) => ({
 })
 
 // Kills the process, or fills the disk, at the nth replacement of a token file: `write` halfway through the
-// new file, `before` it takes the old one's place, `after` that.
+// new file, `before` it takes the old one's place, `after` that. `any locked` lets every write through that is made
+// inside a transaction of the database, and fails the others.
 const FAULT = `data:text/javascript,${encodeURIComponent(`
   import fs from 'node:fs'
   import { syncBuiltinESMExports } from 'node:module'
+  import { DatabaseSync } from 'node:sqlite'
   const [nth, when] = process.env.TEST_FAULT.split(' ')
   const { writeFileSync, renameSync } = fs
   let writes = 0
   const die = () => process.kill(process.pid, 'SIGKILL')
   fs.writeFileSync = (file, text, options) => {
     const hit = String(file).endsWith('.new') && ++writes === Number(nth)
+    if (when === 'locked' && String(file).endsWith('.new')) {
+      const other = new DatabaseSync(file.replace(/\\.(slack|github)\\.json\\.new$/, ''))
+      let locked = false
+      try { other.exec('BEGIN IMMEDIATE') } catch { locked = true }
+      other.close()
+      if (!locked) throw Object.assign(new Error('not in a transaction'), { code: 'UNLOCKED' })
+    }
     if (hit && (when === 'write' || when === 'full')) {
       writeFileSync(file, text.slice(0, text.length / 2), options)
       if (when === 'write') die()
@@ -112,7 +122,8 @@ async function volume(t: TestContext) {
     return { ...said, code: code as number | null, signal: signal as string | null }
   }
   const serve = async (env: Record<string, string> = {}, ...flags: string[]) => {
-    const { child, said } = start(['serve', '--port', '0', ...flags], env)
+    const { child, said } = start(['serve', '--port', '0', ...flags], env, env.TEST_FAULT)
+    const closed = once(child, 'close')
     const lines = createInterface({ input: child.stdout })
     const ports: Record<string, number> = {}
     for await (const line of lines) {
@@ -127,7 +138,7 @@ async function volume(t: TestContext) {
       said,
       stop: async () => {
         child.kill('SIGTERM')
-        await once(child, 'close')
+        await closed
         assert.deepEqual([child.exitCode, said.err], [0, ''])
       }
     }
@@ -181,6 +192,10 @@ test('the key is exactly 32 bytes in base64, from one place, and is never quoted
   refused({ [`${NAME}_FILE`]: join(dir, 'missing') }, /Cannot read the file/)
   refused({ [`${NAME}_FILE`]: '' }, /Cannot read the file/)
   refused({ [`${NAME}_PREVIOUS`]: KEY }, /set the new one too/)
+  assert.deepEqual(encryptionKeys({ [NAME]: OTHER_KEY, [`${NAME}_PREVIOUS_FILE`]: file }), [Buffer.from(OTHER_KEY, 'base64'), bytes])
+  refused({ [`${NAME}_PREVIOUS_FILE`]: file }, /set the new one too/)
+  refused({ [NAME]: OTHER_KEY, [`${NAME}_PREVIOUS`]: KEY, [`${NAME}_PREVIOUS_FILE`]: file }, /_PREVIOUS or .*_PREVIOUS_FILE, not both/)
+  refused({ [NAME]: OTHER_KEY, [`${NAME}_PREVIOUS_FILE`]: join(dir, 'missing') }, /Cannot read the file that .*_PREVIOUS_FILE names/)
   refused({ [NAME]: KEY, [`${NAME}_PREVIOUS`]: 'old password' }, /_PREVIOUS must hold exactly 32 bytes/)
   const wrong = ['', 'correct horse battery staple', bytes.toString('hex'), randomBytes(31).toString('base64'),
     randomBytes(33).toString('base64'), KEY.slice(0, -1), `${KEY.slice(0, 20)} ${KEY.slice(20)}`, Buffer.alloc(32, 255).toString('base64url')]
@@ -238,7 +253,7 @@ test('an encrypted file names its format and key, and is refused when any byte o
   const refused = (why: RegExp) =>
     files.forEach((file, index) => {
       const before = readFileSync(paths[index]!)
-      const attempts = [() => file.read(), () => file.check(), () => file.encrypt(), () => file.decrypt(),
+      const attempts = [() => file.read(), () => file.check(),
         () => (index ? (file as GitHubTokens).set(11, { token: 'gho_new' }) : (file as TokenFile).set('bot-3', TOKENS))]
       for (const attempt of attempts) {
         assert.throws(attempt, ({ message }: Error) => {
@@ -297,6 +312,7 @@ for (const nth of [1, 2]) {
       assert.deepEqual(kept(KEY), whole)
       noneOpen()
       assert.doesNotMatch(server.said.out, SECRETS)
+      assert.match(server.said.out, /"event":"token-encryption-on"/)
       const encrypted = server.said.out.split('\n').filter((line) => line.includes('"token-file-encrypted"'))
       assert.equal(encrypted.length, 3 - nth - Number(when === 'after'), 'what was left to do')
     })
@@ -334,16 +350,135 @@ test('a wrong key, no key or a damaged file stops the server and the commands, a
   const damaged = `${encrypted[0]!.slice(0, 80)}${encrypted[0]![80] === 'A' ? 'B' : 'A'}${encrypted[0]!.slice(81)}`
   writeFileSync(paths[0], damaged)
   await allRefused(withKey(KEY), /slack\.json is encrypted, but it is damaged/)
+  // Not even when it no longer looks encrypted is anyone told to delete it.
+  writeFileSync(paths[0], `x${encrypted[0]!.slice(1)}`)
+  await allRefused(withKey(KEY), /slack\.json is damaged; restore it from a backup\n$/)
 
-  // The GitHub file alone also stops what would write it, with sign-in off.
+  // The GitHub file alone also stops whoever would write either, with sign-in off, and before the other is touched.
+  const forGitHub = commands.filter(([args]) => args[1] !== 'limit')
+  writeFileSync(paths[0], encrypted[0]!)
+  writeFileSync(paths[1], encrypted[1]!.slice(0, 80))
+  await allRefused(withKey(KEY), /github\.json is encrypted, but it is damaged/, forGitHub)
   writeFileSync(paths[0], '{}\n')
-  const forGitHub = commands.filter(([[name]]) => name === 'serve' || name === 'decrypt')
+  writeFileSync(paths[1], encrypted[1]!)
   await allRefused({}, /github\.json is encrypted and there is no key/, forGitHub)
   writeFileSync(paths[1], encrypted[0]!)
   await allRefused(withKey(KEY), /github\.json is encrypted, but .* is not the GitHub token file/, forGitHub)
 
   paths.forEach((path, index) => writeFileSync(path, encrypted[index]!))
   assert.deepEqual(kept(KEY), whole)
+})
+
+test('a command changes the database and a token file together or not at all, whenever the server got its key', async (t) => {
+  const { paths, open, bytes, run, store, slack } = await volume(t)
+  const linked = () => store((each) => Boolean(each.bot('bot-1')?.slack))
+  for (const env of [{}, withKey(KEY)]) {
+    const { code } = await run(['slack', 'remove', 'bot-1'], env, { fault: '1 full' })
+    assert.deepEqual([code, linked(), bytes()], [1, true, open])
+  }
+  // The server starts with a key, and encrypts, while the command asks Slack. There are no Slack tokens yet.
+  rmSync(paths[0])
+  slack.meanwhile('bots.info', () => assert.ok(new GitHubTokens(paths[1], encryptionKeys(withKey(KEY))).encrypt()))
+  store((each) => new SlackStore(each).removeApp('bot-1'))
+  const add = ['slack', 'add', 'bot-1', '--channel', CHANNEL]
+  const input = `${TOKENS.app} ${TOKENS.bot}`
+  for (const calls of [1, 1]) {
+    // The second time it is refused before Slack is asked.
+    const { code, err } = await run(add, {}, { input })
+    assert.deepEqual([code, /github\.json is encrypted and there is no key/.test(err)], [1, true])
+    assert.deepEqual([existsSync(paths[0]), linked(), slack.callsTo('bots.info').length], [false, false, calls])
+  }
+  assert.equal((await run(add, withKey(KEY), { input, fault: 'any locked' })).code, 0)
+  assert.equal((await run(['slack', 'remove', 'bot-1'], withKey(KEY), { fault: 'any locked' })).code, 0)
+  assert.doesNotMatch(bytes().join(), SECRETS)
+})
+
+test('the server encrypts inside a transaction, so that no command writes meanwhile', async (t) => {
+  const { serve, kept, whole } = await volume(t)
+  await (await serve({ ...withKey(KEY), TEST_FAULT: 'any locked' })).stop()
+  assert.deepEqual(kept(KEY), whole)
+})
+
+test('only what an earlier version left is deleted, and nothing is written through a planted link', async (t) => {
+  const { dir, paths, open, bytes, run, kept, whole } = await volume(t)
+  const left = [`${paths[0]}.new`, `${paths[1]}.0123456789abcdef.new`]
+  const others = ['.backup.new', '.my notes.new', '.0123456789ABCDEF.new', '.0123456789abcde.new', '.new.old'].map((end) => paths[0] + end)
+  const folder = `${paths[0]}.0123456789abcdef.new`
+  const target = join(dir, 'another file')
+  mkdirSync(folder)
+  others.forEach((path) => writeFileSync(path, 'mine'))
+  writeFileSync(target, 'mine')
+  symlinkSync(target, left[0]!)
+  writeFileSync(left[1]!, open[1]!)
+  const keys = encryptionKeys(withKey(KEY))
+  assert.ok(new TokenFile(paths[0], keys).encrypt())
+  assert.ok(new GitHubTokens(paths[1], keys).encrypt())
+  assert.deepEqual([...others, target].map((path) => readFileSync(path, 'utf8')), Array(others.length + 1).fill('mine'))
+  assert.deepEqual([existsSync(folder), ...left.map((path) => existsSync(path))], [true, false, false])
+  assert.deepEqual(kept(KEY), whole)
+  assert.doesNotMatch(bytes().join(), SECRETS)
+
+  // A token file that is a link itself: the server would encrypt a copy and leave the tokens where they are.
+  for (const index of [0, 1]) {
+    writeFileSync(target, open[index]!)
+    rmSync(paths[index]!)
+    symlinkSync(target, paths[index]!)
+    for (const args of [['serve', '--port', '0'], ['slack', 'remove', 'bot-1'], ['decrypt']]) {
+      const { code, err } = await run(args, withKey(KEY))
+      assert.deepEqual([code, /json is a symbolic link/.test(err), /\n\s+at /.test(err)], [1, true, false], args[0])
+    }
+    assert.ok(lstatSync(paths[index]!).isSymbolicLink())
+    assert.equal(readFileSync(target, 'utf8'), open[index])
+    rmSync(paths[index]!)
+    writeFileSync(paths[index]!, open[index]!)
+  }
+  // Without a key it is as it was.
+  rmSync(paths[0])
+  writeFileSync(target, open[0]!)
+  symlinkSync(target, paths[0])
+  assert.equal((await run(['slack', 'remove', 'bot-1'])).code, 0)
+  assert.deepEqual([lstatSync(paths[0]).isSymbolicLink(), readFileSync(target, 'utf8')], [false, open[0]])
+  assert.equal(bytes()[1], open[1])
+})
+
+test('a token in the wrong place of an open file is not quoted', async (t) => {
+  const { paths, run } = await volume(t)
+  for (const [text, env] of [[`{"bot-1":"${TOKENS.bot}"}`, {}], [`"${TOKENS.bot}"`, {}], [`{"bot-1":"${TOKENS.bot}"}`, withKey(KEY)]] as const) {
+    writeFileSync(paths[0], text)
+    for (const args of [['serve', '--port', '0'], ['slack', 'remove', 'bot-1']]) {
+      const { code, out, err } = await run([...args], env)
+      assert.deepEqual([code, out], [1, ''])
+      assert.match(err, /^\S+slack\.json is damaged; [^\n]+\n$/)
+      assert.doesNotMatch(err, SECRETS)
+    }
+    assert.equal(readFileSync(paths[0], 'utf8'), text)
+  }
+})
+
+test('a server that can no longer read the file still ends what is overdue', async (t) => {
+  const { db, paths, serve, store } = await volume(t)
+  store((each) => {
+    each.addBot('test-bot', 'desk', 'U0OWNER', true)
+    each.setConnected(1, 'test-bot', true)
+    each.run("UPDATE bots SET agent = 'claude' WHERE id = 'test-bot'")
+  })
+  // Its minute passes at once.
+  const hurry = 'const real = setInterval; globalThis.setInterval = (run, ms, ...rest) => real(run, ms === 60000 ? 50 : ms, ...rest)'
+  const server = await serve({ NODE_OPTIONS: `--import data:text/javascript,${encodeURIComponent(hurry)}` })
+  // Its start is over, which reads the file too.
+  await until('connected', () => server.said.out.includes('"slack-connected"'))
+  assert.ok(new TokenFile(paths[0], encryptionKeys(withKey(KEY))).encrypt())
+  await until('refused', () => server.said.out.includes('"event":"error"'))
+  store((each) => {
+    each.ask({ botId: 'test-bot', userId: 'U0OWNER', text: 'hello', conversation: undefined }, Date.now())
+    each.run('UPDATE deliveries SET expires_at = 1')
+  })
+  // Only reads: a Store takes the lock that the server waits for.
+  const reader = new DatabaseSync(db, { readOnly: true })
+  t.after(() => reader.close())
+  const state = reader.prepare('SELECT state FROM deliveries')
+  await until('expired', () => state.get()!.state === 'expired')
+  await server.stop()
 })
 
 test('the key is changed by one start with both, killed on the way and repeated', async (t) => {

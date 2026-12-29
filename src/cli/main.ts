@@ -173,11 +173,15 @@ async function run(): Promise<void> {
       publicUrl: values['public-url'],
       github,
       githubTokens,
+      encryption: keys.length > 0,
       keepMs: number(values['keep-days'], '--keep-days') * 24 * 60 * 60_000,
       maxBytes: number(values['max-db-mb'], '--max-db-mb') * 1024 * 1024
     })
     return
   }
+  const files = [tokenFile, githubTokens]
+  // With no key, or the wrong one, for either file nothing may be written.
+  const checkFiles = (): void => files.forEach((file) => file.check())
   const accounts = new GitHubStore(store)
   const auditToken = (event: string, computer: string): void => {
     const owner = accounts.ownerOf(computer)
@@ -237,13 +241,15 @@ async function run(): Promise<void> {
           throw new Refused(`no bot ${botId}; add it with: bot add`)
         }
         limitsOver(bot.slack)
-        tokenFile.check()
+        checkFiles()
         const tokens = readTokenText(readFileSync(values.tokens ?? 0, 'utf8'))
         const { app, missing } = await checkTokens(tokens, bot.owner, SLACK_API)
         // Channels of another workspace say nothing about this one's.
         const limits = limitsOver(bot.slack?.teamId === app.teamId ? bot.slack : null)
         warn(await checkChannels(tokens.bot, limits.channels, SLACK_API))
         store.tx(() => {
+          // Again: the server may have started with a key since.
+          checkFiles()
           slack.setApp(botId, { ...app, ...limits })
           tokenFile.set(botId, tokens)
         })
@@ -282,16 +288,17 @@ async function run(): Promise<void> {
       }
       case 'slack remove': {
         const botId = need(args[0], 'a bot id')
-        tokenFile.check()
-        // In this order, so that the server's next start finishes it if this dies in between.
-        slack.removeApp(botId)
-        store.tx(() => tokenFile.set(botId, undefined))
+        // All or nothing. If this dies right after the file is written, the same command again finishes it.
+        store.tx(() => {
+          checkFiles()
+          slack.removeApp(botId)
+          tokenFile.set(botId, undefined)
+        })
         break
       }
       case 'decrypt': {
-        const files = [tokenFile, githubTokens]
         const decrypted = store.tx(() => {
-          files.forEach((file) => file.check())
+          checkFiles()
           return files.filter((file) => file.decrypt()).map((file) => file.path)
         })
         print({ decrypted })
@@ -339,6 +346,7 @@ type ServeOptions = {
   publicUrl: string | undefined
   github: GitHubSettings | undefined
   githubTokens: GitHubTokens
+  encryption: boolean
   keepMs: number
   maxBytes: number
 }
@@ -391,13 +399,14 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
     try {
       const now = Date.now()
       void computersPage?.upkeep().catch(() => log('github-membership-check-failed', { reason: 'internal_error' }))
-      connect.forgetOldCredentials()
       store.expire(now)
       slack.endLost(now)
       const deleted = slack.clean(now, keepMs, maxBytes)
       if (deleted) {
         log('cleaned', { deleted, bytes: store.size() })
       }
+      // Last: a token file that can't be read must not hold up the rest.
+      connect.forgetOldCredentials()
     } catch (error) {
       const { name, code } = error as NodeJS.ErrnoException
       log('error', { name, code })
@@ -430,6 +439,9 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
       // The files are as they were, or done: the next start goes on from there.
       fail(error instanceof Refused ? error.message : `cannot encrypt the token files: ${(error as NodeJS.ErrnoException).code}`)
       return
+    }
+    if (options.encryption) {
+      log('token-encryption-on', {})
     }
     connect.settle()
     upkeep()

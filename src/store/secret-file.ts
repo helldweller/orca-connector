@@ -1,6 +1,6 @@
 // A file of credentials beside the database, encrypted if the server has a key. Without one it stays open.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from 'node:crypto'
-import { chmodSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { chmodSync, lstatSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
 import { basename, dirname, join } from 'node:path'
 import { Refused } from './store.js'
 
@@ -15,33 +15,35 @@ const TAG_BYTES = 16
 
 /** The first key encrypts. A second one, of before a change, only reads. None: the files stay open. */
 export function encryptionKeys(env = process.env): Buffer[] {
-  const file = env[`${KEY}_FILE`]
-  const previous = env[`${KEY}_PREVIOUS`]
-  let given = env[KEY]
-  if (given !== undefined && file !== undefined) {
-    throw new Refused(`Set ${KEY} or ${KEY}_FILE, not both.`)
+  const key = keyFrom(KEY, env)
+  const previous = keyFrom(`${KEY}_PREVIOUS`, env)
+  if (!key && previous) {
+    throw new Refused(`${KEY}_PREVIOUS is only for changing the key: set the new one too.`)
+  }
+  return [key, previous].filter((each) => each !== undefined)
+}
+
+/** From the variable, or from the file that the same one with _FILE names. */
+function keyFrom(name: string, env: NodeJS.ProcessEnv): Buffer | undefined {
+  const file = env[`${name}_FILE`]
+  let text = env[name]
+  if (text !== undefined && file !== undefined) {
+    throw new Refused(`Set ${name} or ${name}_FILE, not both.`)
   }
   if (file !== undefined) {
     try {
-      given = readFileSync(file, 'utf8')
+      text = readFileSync(file, 'utf8')
     } catch {
-      throw new Refused(`Cannot read the file that ${KEY}_FILE names.`)
+      throw new Refused(`Cannot read the file that ${name}_FILE names.`)
     }
   }
-  if (given === undefined) {
-    if (previous !== undefined) {
-      throw new Refused(`${KEY}_PREVIOUS is only for changing the key: set the new one too.`)
-    }
-    return []
+  if (text === undefined) {
+    return undefined
   }
-  const keys = [keyOf(given, file === undefined ? KEY : `The file that ${KEY}_FILE names`)]
-  return previous === undefined ? keys : [...keys, keyOf(previous, `${KEY}_PREVIOUS`)]
-}
-
-function keyOf(given: string, where: string): Buffer {
-  const text = given.trim()
+  text = text.trim()
   const key = Buffer.from(text, 'base64')
   if (key.length !== 32 || key.toString('base64') !== text) {
+    const where = file === undefined ? name : `The file that ${name}_FILE names`
     throw new Refused(`${where} must hold exactly 32 bytes in base64. Make a key with: openssl rand -base64 32`)
   }
   return key
@@ -58,7 +60,7 @@ export abstract class SecretFile {
     readonly path: string,
     /** Part of what is authenticated, so that one file can't take another's place. */
     private readonly purpose: string,
-    private readonly keys: readonly Buffer[]
+    protected readonly keys: readonly Buffer[]
   ) {}
 
   /** What the file holds. Throws, without quoting it, when that isn't what belongs there. */
@@ -83,31 +85,30 @@ export abstract class SecretFile {
     }
   }
 
-  /** Encrypts a file that is open, or under the previous key. Says whether it was. */
+  /** Encrypts a file that is open, or under the previous key. Says whether it was. For a file that was checked. */
   encrypt(): boolean {
     const [key] = this.keys
     if (!key) {
       return false
     }
-    this.read()
-    const text = this.load()
-    const due = text !== undefined && !this.raw()!.startsWith(`${FORMAT}${idOf(key)} `)
+    const due = this.raw()?.startsWith(`${FORMAT}${idOf(key)} `) === false
     if (due) {
-      this.save(text)
+      this.save(this.load()!)
     }
     // A write of an earlier version that was cut short may have left the tokens in one of these.
     const folder = dirname(this.path)
-    for (const name of readdirSync(folder)) {
-      if (name.startsWith(`${basename(this.path)}.`) && name.endsWith('.new')) {
-        rmSync(join(folder, name))
+    const file = basename(this.path)
+    for (const entry of readdirSync(folder, { withFileTypes: true })) {
+      const isOurs = entry.name.startsWith(file) && /^(\.[0-9a-f]{16})?\.new$/.test(entry.name.slice(file.length))
+      if (isOurs && !entry.isDirectory()) {
+        rmSync(join(folder, entry.name))
       }
     }
     return due
   }
 
-  /** Puts the file back as it is without a key. Says whether it was encrypted. */
+  /** Puts the file back as it is without a key. Says whether it was encrypted. For a file that was checked. */
   decrypt(): boolean {
-    this.check()
     if (!this.encrypted()) {
       return false
     }
@@ -125,6 +126,12 @@ export abstract class SecretFile {
 
   private raw(): string | undefined {
     try {
+      if (this.keys.length && lstatSync(this.path).isSymbolicLink()) {
+        throw new Refused(
+          `${this.path} is a symbolic link, and the file it points to would stay open. ` +
+            'To use an encryption key, put that file here in place of the link.'
+        )
+      }
       chmodSync(this.path, 0o600)
       return readFileSync(this.path, 'utf8')
     } catch (error) {
@@ -139,8 +146,9 @@ export abstract class SecretFile {
   private replace(text: string): void {
     const next = `${this.path}.new`
     try {
-      writeFileSync(next, text, { mode: 0o600, flush: true })
-      chmodSync(next, 0o600)
+      // Always a file of our own making, whatever was left or put there.
+      rmSync(next, { force: true })
+      writeFileSync(next, text, { flag: 'wx', mode: 0o600, flush: true })
       renameSync(next, this.path)
     } finally {
       rmSync(next, { force: true })

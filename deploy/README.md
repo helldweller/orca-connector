@@ -153,12 +153,20 @@ kubectl -n orca-connector rollout restart deploy/orca-connector &&
 kubectl -n orca-connector rollout status deploy/orca-connector
 ```
 
-The server encrypts the files once when it starts and logs `token-file-encrypted` for each. Save a copy
-of the key, for example in a password manager, apart from the backups of the volume. Without the key
-the tokens in them are lost.
+The server encrypts the files once and logs `token-file-encrypted` for each. Check that the log also has
+`token-encryption-on`: without it the pod did not get the key, for example because the name of the Secret
+is wrong. Save a copy of the key, for example in a password manager, apart from the backups of the
+volume, and delete `encryption.env`.
 
-**Change the key.** In `encryption.env`, rename the current variable to
-`ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS` and add `ORCA_CONNECTOR_ENCRYPTION_KEY` with a new key. Then run:
+An earlier restore leaves `/data/private-before-<time>` on the volume with the tokens as they were then,
+open. Once the server works, delete it:
+
+```sh
+kubectl -n orca-connector exec deploy/orca-connector -c connector -- sh -c 'rm -rf /data/private-before-*'
+```
+
+**Change the key.** Write `encryption.env` again, with the current key in
+`ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS` and a new one in `ORCA_CONNECTOR_ENCRYPTION_KEY`. Then run:
 
 ```sh
 kubectl -n orca-connector create secret generic orca-connector-encryption --from-env-file=encryption.env \
@@ -192,5 +200,4 @@ kubectl -n orca-connector exec orca-connector-backup -- rm -f \
 ```
 
 Replace the Secret with a new key, delete the pod and start the server as above. Then connect the bots
-to Slack again, as [the README](../README.md#encrypt-the-tokens) says. Directories left by a restore,
-`/data/private-before-<time>`, keep the token files as they were then. Delete them too.
+to Slack again, as [the README](../README.md#encrypt-the-tokens) says.

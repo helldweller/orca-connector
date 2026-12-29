@@ -161,6 +161,8 @@ export type PendingApp = {
 }
 type Kept = SlackTokens | { pending: PendingApp }
 
+const isObject = (value: unknown): value is object => typeof value === 'object' && value !== null
+
 /** Each bot's tokens, or the app that waits to be installed. */
 export class TokenFile extends SecretFile {
   constructor(path: string, keys: readonly Buffer[] = []) {
@@ -185,10 +187,15 @@ export class TokenFile extends SecretFile {
       return {}
     }
     try {
-      return JSON.parse(text) as Record<string, Kept>
+      const all: unknown = JSON.parse(text)
+      if (!isObject(all) || !Object.values(all).every(isObject)) {
+        throw new Error()
+      }
+      return all as Record<string, Kept>
     } catch {
-      // The parser's own words would quote the file.
-      throw new Refused(`${this.path} is damaged; delete it and add the bots' Slack apps again`)
+      // The parser's own words would quote the file, and so would those about a token in place of an object.
+      const remedy = this.keys.length ? 'restore it from a backup' : "delete it and add the bots' Slack apps again"
+      throw new Refused(`${this.path} is damaged; ${remedy}`)
     }
   }
 

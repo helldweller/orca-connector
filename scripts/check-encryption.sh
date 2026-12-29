@@ -58,6 +58,7 @@ secrets='xapp-example-token|example-client-secret|gho_example'
 
 echo '== without a key nothing changes'
 compose up -d --wait --wait-timeout 60 || fail 'does not start without a key'
+[[ $(compose logs) != *encrypt* ]] || fail 'the log mentions encryption without a key'
 compose stop
 [[ $(sums) == "$open" ]] || fail 'the files changed without a key'
 
@@ -65,6 +66,7 @@ echo '== a key in .env encrypts them'
 cp "$work/.env" "$work/without-key"
 printf 'ORCA_CONNECTOR_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)" >> "$work/.env"
 compose up -d --wait --wait-timeout 60 || fail 'does not start with a key'
+[[ $(compose logs) == *'"token-encryption-on"'* ]] || fail 'the log does not say that encryption is on'
 in_volume "! grep -rlE '$secrets' /data" || fail 'an open token is left on the volume'
 [[ $(in_volume 'stat -c "%a %u" /data/orca-connector.db.*.json | sort -u') == '600 10001' ]] || fail 'the mode is not 600'
 compose stop

@@ -6,4 +6,4 @@ dist/
 *.db-wal
 *.db.slack.json*
 *.db.github.json*
-.env
+*.env
