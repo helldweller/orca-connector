@@ -322,7 +322,7 @@ GitHub sign-in is optional. With no GitHub settings, `/computers` and `/github/o
    [GitHub's OAuth app approval instructions](https://docs.github.com/en/organizations/managing-oauth-access-to-your-organizations-data/approving-oauth-apps-for-your-organization)
 
 Owners and members of any allowed organization can visit `/computers` and manage up to ten computers each,
-including revoked entries. Each computer has its own token. On issue or replacement the page
+including entries kept after revocation. Each computer has its own token. On issue or replacement the page
 shows it once, along with what to enter in **Settings → Bots → Your own connector server** in Orca.
 Replacing or revoking a token disconnects the computer using it. The page shows the last reported
 host name when available, last seen time and registered bots. Members can set the Latin display
@@ -331,12 +331,21 @@ Existing Slack apps and bot records stay on the server. An unfinished Slack setu
 again after replacement, revocation or suspension, because its configuration grant and install
 link are tied to the old token.
 
+After revoking a token, use **Delete computer** to free the name and a slot. Deletion also removes
+the computer's unowned, disconnected bots and their data. If a bot has a Slack app or an owner,
+ask the administrator to move it to another computer with `bot add <bot-id> --computer <other-computer> --owner <Slack-user-id>`.
+The move disconnects the bot from the old computer and works with its token already revoked.
+The administrator can use `slack remove <bot-id>` first to remove the bot's Slack app.
+
 An administrator can give a CLI-issued computer to a member with
-`orca-connector token assign existing-computer example-user`. The command looks up that exact
+`orca-connector token assign desk example-user`. The command looks up that exact
 login on GitHub and records its numeric account ID immediately. The member sees the computer
 after signing in. The existing token works in the meantime, and the first sign-in starts
-periodic membership checks. Only administrators can assign CLI computers. In CLI commands,
-web-created computers are named `github:<numeric GitHub id>:<computer name>`.
+periodic membership checks. Use `orca-connector token unassign desk` to take an assigned CLI
+computer back. It leaves the member's list and membership checks cease to apply to it. Its active
+token and connection keep working. If membership checks suspended its token, the command restores
+the same token and reports that it is active again. In CLI commands, web-created computers are
+named `github:<numeric GitHub id>:<computer name>`. Manage those computers from `/computers`.
 
 **People who leave.** The server checks membership at sign-in and about daily thereafter. One allowed
 organization can confirm the person as an active owner or member. If every allowed organization clearly
@@ -350,6 +359,15 @@ organization counts if none confirms the person. The server suspends access afte
 last confirmation, with a `github-suspension-ahead` warning in the log at least a day before suspension.
 Signing in as an active member brings the person's computers back. The limit also covers failures
 a former member can cause, for example by using up their GitHub rate limit.
+
+With GitHub sign-in and `/metrics` enabled, `orca_connector_github_suspension_timestamp_seconds`
+reports the earliest confirmation deadline for members with active tokens and a prior confirmation.
+The gauge has no labels and is absent when there are no eligible members. A late warning can move
+the deadline later. This PromQL expression alerts when less than three days remain:
+
+```promql
+orca_connector_github_suspension_timestamp_seconds - time() < 3 * 24 * 60 * 60
+```
 
 **When GitHub no longer accepts a person's authorization** (`401` from the account or membership
 endpoint, or a rejected refresh token), the server retries after an hour. A repeat refusal suspends
@@ -377,11 +395,10 @@ proxy to set the header to the actual client's address or to append that address
 Without the header, clients behind the same proxy share its connection address. Refused callbacks
 from unknown people are counted in a single `github-callbacks-refused` log entry per minute.
 
-The previous server version without GitHub sign-in can open the same database. On rollback, active tokens keep
-working and suspended tokens stay rejected. A rollback or disabling sign-in stops membership
-checks. To restore suspended tokens, run this version with GitHub sign-in enabled and have the
-owner sign in again. An administrator can permanently revoke a suspended token with this
-version's `token revoke`.
+Server v0.2.0 can open the same database after a rollback. Active tokens keep working and suspended
+tokens stay rejected. Disabling sign-in stops membership checks. To restore suspended tokens, enable
+GitHub sign-in and have the owner sign in again. An administrator can permanently revoke a suspended
+token with `token revoke`.
 
 If GitHub sign-in is enabled, the server needs outbound HTTPS on port 443 to `github.com` and
 `api.github.com`. The user's browser follows the callback to the connector, including over the

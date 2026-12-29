@@ -8,10 +8,12 @@ import { createInterface } from 'node:readline'
 import { test, type TestContext } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import * as z from 'zod'
+import { GitHubStore, MEMBERSHIP_INTERVAL, UNCONFIRMED_MS, WARNING_MS } from '../src/github/store.js'
 import { TokenFile } from '../src/slack/setup.js'
 import { SlackStore } from '../src/store/slack-store.js'
 import { Store } from '../src/store/store.js'
 import { FakeOrca } from './fake-orca.js'
+import { GITHUB_ID, GITHUB_ORG, GITHUB_ORIGIN, GITHUB_SECRET } from './fake-github.js'
 import { APP, BOT, FakeSlack, TEAM } from './fake-slack.js'
 import { ConnectorBotSlackViaOrcaResponse } from './orca-client.generated.mjs'
 import { TOKENS, until } from './slack-harness.js'
@@ -26,9 +28,12 @@ function database(t: TestContext) {
   return join(dir, 'connector.db')
 }
 
-async function serve(t: TestContext, db: string, apiUrl: string, envPort?: string, ...args: string[]) {
-  const child = spawn(process.execPath, [MAIN, 'serve', '--port', '0', '--db', db, ...args], {
-    env: { ...process.env, ORCA_CONNECTOR_SLACK_API: apiUrl, ORCA_CONNECTOR_METRICS_PORT: envPort },
+async function serve(t: TestContext, db: string, apiUrl: string, options: { envPort?: string; github?: boolean; args?: string[] } = {}) {
+  const args = options.github ? ['--github-client-id', GITHUB_ID, '--github-org', GITHUB_ORG, '--public-url', GITHUB_ORIGIN] : []
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => !key.startsWith('ORCA_CONNECTOR_GITHUB_')))
+  const child = spawn(process.execPath, [MAIN, 'serve', '--port', '0', '--db', db, ...args, ...(options.args ?? [])], {
+    env: { ...env, ORCA_CONNECTOR_SLACK_API: apiUrl, ORCA_CONNECTOR_METRICS_PORT: options.envPort,
+      ORCA_CONNECTOR_GITHUB_CLIENT_SECRET: options.github ? GITHUB_SECRET : undefined },
     stdio: ['ignore', 'pipe', 'inherit']
   })
   const exited = once(child, 'exit')
@@ -67,7 +72,7 @@ test('serve leaves metrics off by default and the main port has no metrics route
 })
 
 test('the metrics port serves only metrics and works when enabled through the environment', async (t) => {
-  const { origin, metrics, child, exited } = await serve(t, database(t), 'http://127.0.0.1:1/', '0')
+  const { origin, metrics, child, exited } = await serve(t, database(t), 'http://127.0.0.1:1/', { envPort: '0' })
   assert.ok(metrics)
   assert.deepEqual(await samples(metrics), [])
   assert.equal((await fetch(metrics + '/connected')).status, 404)
@@ -75,6 +80,45 @@ test('the metrics port serves only metrics and works when enabled through the en
   assert.equal((await fetch(origin + '/metrics')).status, 401)
   child.kill('SIGTERM')
   assert.deepEqual(await exited, [0, null])
+})
+
+test('GitHub metrics expose only the earliest deadline for confirmed members with live tokens', async (t) => {
+  const db = database(t)
+  const store = new Store(db)
+  t.after(() => store.close())
+  const accounts = new GitHubStore(store)
+  const org = { id: 1000, login: GITHUB_ORG }
+  const now = Date.now()
+  const older = { id: 10, login: 'example-user' }
+  const newer = { id: 11, login: 'other-user' }
+  const suspended = { id: 12, login: 'suspended-user' }
+  const unconfirmed = { id: 13, login: 'unconfirmed-user' }
+  store.issueToken('spare')
+  accounts.assign('spare', unconfirmed)
+  store.issueToken('old-desk')
+  accounts.assign('old-desk', suspended)
+  accounts.confirmed(suspended, org, now - 7 * MEMBERSHIP_INTERVAL)
+  accounts.suspend(suspended)
+  store.issueToken('desk')
+  accounts.assign('desk', older)
+  accounts.confirmed(older, org, now - UNCONFIRMED_MS + WARNING_MS / 4)
+  store.revokeToken('desk')
+
+  const { metrics } = await serve(t, db, 'http://127.0.0.1:1/', { envPort: '0', github: true })
+  assert.ok(metrics)
+  assert.deepEqual(await samples(metrics), [])
+  // A late warning can move the older confirmation's deadline past the other member's.
+  const newerConfirmation = now - UNCONFIRMED_MS + WARNING_MS / 2
+  accounts.confirmed(newer, org, newerConfirmation)
+  accounts.unconfirmed({ ...accounts.member(older.id)!, warnedAt: now }, now)
+  store.issueToken('desk')
+  const metric = 'orca_connector_github_suspension_timestamp_seconds'
+  assert.deepEqual(await samples(metrics), [`${metric} ${(now + WARNING_MS) / 1000}`])
+  accounts.issue(newer.id, 'laptop')
+  assert.deepEqual(await samples(metrics), [`${metric} ${(newerConfirmation + UNCONFIRMED_MS) / 1000}`])
+  const disabled = await serve(t, db, 'http://127.0.0.1:1/', { envPort: '0' })
+  assert.ok(disabled.metrics)
+  assert.deepEqual(await samples(disabled.metrics), [])
 })
 
 test('only an approved Slack app has a metrics series, even with a test workspace bot present', async (t) => {
@@ -85,7 +129,7 @@ test('only an approved Slack app has a metrics series, even with a test workspac
   const token = store.issueToken('desk')
   store.addBot('test-bot', 'desk', 'U0OWNER', true)
   store.close()
-  const { origin, metrics, logs } = await serve(t, db, slack.url, '0')
+  const { origin, metrics, logs } = await serve(t, db, slack.url, { envPort: '0' })
   assert.ok(origin && metrics)
   const orca = new FakeOrca(origin, token, [
     { id: 'new-bot', members: [] },
@@ -143,7 +187,7 @@ test('Slack metrics follow the socket and include app records without tokens', a
 
   const firstOpen = Promise.withResolvers<void>()
   slack.meanwhile(OPEN, () => firstOpen.promise)
-  const { origin, metrics, logs } = await serve(t, db, slack.url, undefined, '--metrics-port', '0')
+  const { origin, metrics, logs } = await serve(t, db, slack.url, { args: ['--metrics-port', '0'] })
   assert.ok(metrics)
   const headers = { authorization: 'Bearer ' + token }
   assert.equal((await fetch(origin + '/metrics', { headers })).status, 404)

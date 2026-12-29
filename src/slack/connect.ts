@@ -106,6 +106,11 @@ export class SlackConnect {
     }
   }
 
+  unlist(computer: number): void {
+    this.listed(computer, [])
+    this.lists.delete(computer)
+  }
+
   /** Takes the picture at once. Slack and grant renewal can take longer than Orca's request. */
   setAvatar(computer: number, bot: Bot, picture: AvatarUpload): void {
     this.avatars.set(bot.id, { ...picture, computer, attempts: 0 })

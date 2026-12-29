@@ -6,13 +6,10 @@ import { Refused, type Store } from '../store/store.js'
 import {
   COMPUTERS_PATH, GITHUB_CALLBACK, GitHubOAuth, GitHubRefusal, type GitHubSettings, type GitHubUser, type Membership
 } from './client.js'
-import { COMPUTER_NAME, GitHubStore, GitHubTokens, type Member } from './store.js'
+import { COMPUTER_NAME, GitHubStore, GitHubTokens, UNCONFIRMED_MS, WARNING_MS, type Member } from './store.js'
 
 const FLOW_MS = 10 * 60_000
 const SESSION_MS = 8 * 60 * 60_000
-// How long people keep their computers while GitHub confirms nothing, and how long before the end the log says so.
-const UNCONFIRMED_MS = 7 * 24 * 60 * 60_000
-const WARNING_MS = 24 * 60 * 60_000
 // Sign-in codes at GitHub at once: a stranger can send made-up ones, and must not use up everyone's turn.
 const MAX_EXCHANGES = 4
 const MAX_EXCHANGE_ADDRESSES = 16
@@ -404,7 +401,7 @@ export class ComputersPage {
     await this.recheck?.catch(() => undefined)
   }
 
-  async answer(request: IncomingMessage, response: ServerResponse, url: URL): Promise<void> {
+  async answer(request: IncomingMessage, response: ServerResponse, url: URL): Promise<number | void> {
     response.setHeader('content-security-policy',
       "default-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self' https://github.com")
     response.setHeader('x-frame-options', 'DENY')
@@ -463,7 +460,7 @@ export class ComputersPage {
             this.setCookie(response, 'session', '', 0)
             redirect(response, COMPUTERS_PATH)
           } else {
-            this.change(response, session, user, action, data)
+            return this.change(response, session, user, action, data)
           }
           return
         }
@@ -486,7 +483,7 @@ export class ComputersPage {
       ${form('add', csrf, '<label>Computer name <input name="name" maxlength="64" required></label> ', 'Add computer')}
       ${computers.length ? '' : '<p>You have no computers yet.</p>'}
       ${computers.map((computer) => {
-        const { id, name, hostname, seenAt, hash: tokenHash } = computer
+        const { id, name, hostname, seenAt, hash: tokenHash, suspendedHash } = computer
         const names = new Map(Object.entries(JSON.parse(computer.botNames) as Record<string, string>))
         const mine = bots.filter((bot) => bot.computerId === id)
         return `<section><h2>${escape(name)}</h2>
@@ -494,7 +491,8 @@ export class ComputersPage {
           <dt>Last seen (UTC)</dt><dd>${seenAt ? new Date(seenAt).toISOString() : 'Never'}</dd>
           <dt>Bots</dt><dd>${mine.length}</dd><dt>Token</dt><dd>${tokenHash ? 'Issued' : 'Revoked'}</dd></dl>
           ${form('confirm-replace', csrf, hidden('computer', id), tokenHash ? 'Replace token' : 'Issue new token')}
-          ${tokenHash ? form('confirm-revoke', csrf, hidden('computer', id), 'Revoke token') : ''}
+          ${tokenHash ? form('confirm-revoke', csrf, hidden('computer', id), 'Revoke token') :
+            suspendedHash ? '' : form('confirm-delete', csrf, hidden('computer', id), 'Delete computer')}
           ${mine.length ? '<h3>Slack bot names</h3><p>Changes apply to the next Slack app Orca makes.</p><ul>' : ''}
           ${mine.map((bot) => {
             const label = names.get(bot.id)
@@ -508,12 +506,13 @@ export class ComputersPage {
 
   private confirmation(csrf: string, action: string, computer: Computer): string {
     // This confirmation applies only to the token displayed when the person chose the action.
-    return createHmac('sha256', csrf).update(`${action}:${computer.id}:`).update(computer.hash ?? '').digest('base64url')
+    const token = action === 'delete' ? String(computer.epoch) : computer.hash ?? ''
+    return createHmac('sha256', csrf).update(`${action}:${computer.id}:`).update(token).digest('base64url')
   }
 
   private change(
     response: ServerResponse, session: Session, user: GitHubUser, action: string | null, data: URLSearchParams
-  ): void {
+  ): number | void {
     const { csrf } = session
     try {
       if (action === 'add') {
@@ -537,6 +536,20 @@ export class ComputersPage {
         return
       }
       const id = Number(data.get('computer'))
+      if (action === 'confirm-delete') {
+        const computer = this.accounts.deletableComputer(user.id, id)
+        document(response, 200, `<h2>Delete ${escape(computer.name)}?</h2>
+          <p>This permanently removes the computer and its bots’ data. The name becomes available again.</p>
+          ${form('delete', csrf, hidden('computer', id) + hidden('confirm', this.confirmation(csrf, 'delete', computer)),
+            'Delete computer')}${back}`)
+        return
+      }
+      if (action === 'delete') {
+        this.accounts.deleteComputer(user.id, id, (computer) => same(data.get('confirm'), this.confirmation(csrf, action, computer)))
+        this.audit('github-computer-deleted', user, { computer: id })
+        redirect(response, COMPUTERS_PATH)
+        return id
+      }
       if (action === 'confirm-replace' || action === 'confirm-revoke') {
         const computer = this.accounts.computers(user.id).find((row) => row.id === id)
         if (!computer) throw new Refused('That computer is not in your list.')

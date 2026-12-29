@@ -22,6 +22,7 @@ const USAGE = `orca-connector: an unofficial connector server for Orca
   token issue <computer>                 make a computer's token; it is shown once, and is for one computer only
   token revoke <computer>                its bots stay on record; issue again to put another computer in its place
   token assign <computer> <GitHub login>  give a CLI computer to a GitHub account
+  token unassign <computer>              take back an assigned CLI computer and restore any suspended token
   org accept <organization>             let in the GitHub organization that has this name now
   slack name <bot id> <name>            set the bot user's name for the next Slack app Orca makes
   slack limit <bot id> [limits]          change who may ask and where, at once; prints the result
@@ -201,6 +202,13 @@ async function run(): Promise<void> {
         log('github-computer-assigned', { computer, githubId: user.id, login: user.login })
         break
       }
+      case 'token unassign': {
+        if (args.length !== 1) throw new Refused('Use token unassign <computer>.')
+        const { tokenRestored, ...owner } = accounts.unassign(args[0]!)
+        log('github-computer-unassigned', owner)
+        if (tokenRestored) console.error('The suspended token is active again.')
+        break
+      }
       case 'org accept': {
         const org = await lookupGitHubOrg(need(args[0], 'an organization')).catch(unresolved)
         accounts.acceptOrg(org)
@@ -378,7 +386,7 @@ function serve(store: Store, tokenFile: TokenFile, options: ServeOptions): void 
   }
   // A damaged file stops the server here.
   tokenFile.read()
-  const metrics = metricsPort === undefined ? undefined : createMetricsServer(store, bots)
+  const metrics = metricsPort === undefined ? undefined : createMetricsServer(store, bots, !!computersPage)
   let timer: NodeJS.Timeout | undefined
   const start = (): void => {
     if (ending) {
