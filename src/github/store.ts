@@ -5,8 +5,11 @@ import { Refused, type Store } from '../store/store.js'
 import { GitHubRefusal, OAUTH_TOKEN, type GitHubCredential, type GitHubUser, type Organization } from './client.js'
 
 export const MAX_COMPUTERS = 10
-export const MEMBERSHIP_INTERVAL = 24 * 60 * 60_000
+const DAY_MS = 24 * 60 * 60_000
+export const MEMBERSHIP_INTERVAL = DAY_MS
 export const RETRY_INTERVAL = 60 * 60_000
+export const UNCONFIRMED_MS = 7 * DAY_MS
+export const WARNING_MS = DAY_MS
 export const COMPUTER_NAME = /^[\p{L}\p{M}\p{N} ._-]{1,64}$/u
 
 export type Member = GitHubUser & {
@@ -29,6 +32,8 @@ type Computer = {
   hostname: string | null
   seenAt: number
   hash: Uint8Array | null
+  suspendedHash: Uint8Array | null
+  epoch: number
   botNames: string
 }
 type OwnedBot = { id: string; computerId: number; slackName: string | null }
@@ -100,6 +105,12 @@ export class GitHubStore {
     return due
   }
 
+  nextSuspension(): number | null {
+    return this.store.get<{ deadline: number | null }>(`SELECT min(max(gm.confirmed_at + ?,
+      coalesce(gm.warned_at + ?, gm.confirmed_at))) AS deadline
+      FROM github_members gm WHERE gm.confirmed_at IS NOT NULL AND ${LIVE}`, UNCONFIRMED_MS, WARNING_MS)!.deadline
+  }
+
   orgs(): Map<string, number> {
     return new Map(this.store.all<Organization>('SELECT login, id FROM github_orgs').map(({ login, id }) => [login, id]))
   }
@@ -162,10 +173,12 @@ export class GitHubStore {
   computers(owner: number): Computer[] {
     return this.store.all<Computer>(`SELECT c.id, gc.name, c.name AS storeName,
       json_extract(nullif(h.host, ''), '$[0]') AS hostname, c.seen_at AS seenAt,
-      c.token_hash AS hash, coalesce(cd.bot_names, '{}') AS botNames
+      c.token_hash AS hash, gc.suspended_hash AS suspendedHash, coalesce(e.epoch, 0) AS epoch,
+      coalesce(cd.bot_names, '{}') AS botNames
       FROM github_computers gc JOIN computers c ON c.id = gc.computer_id
       LEFT JOIN computer_hosts h ON h.computer_id = c.id
       LEFT JOIN computer_bot_names cd ON cd.computer_id = c.id
+      LEFT JOIN computer_token_epochs e ON e.computer_id = c.id
       WHERE gc.github_id = ? ORDER BY gc.name, c.id`, owner)
   }
 
@@ -198,6 +211,24 @@ export class GitHubStore {
     })
   }
 
+  unassign(name: string) {
+    return this.store.tx(() => {
+      const owner = this.ownerOf(name)
+      if (!owner) throw new Refused('No computer with that name is assigned to a GitHub account.')
+      const { name: displayName, suspended_hash: hash } = this.store.get<{ name: string; suspended_hash: Uint8Array | null }>(
+        'SELECT name, suspended_hash FROM github_computers WHERE computer_id = ?', owner.computer
+      )!
+      // Only a computer created on the page has a different name in the CLI.
+      if (displayName !== name) throw new Refused('This computer was created on the computers page.')
+      this.store.run('DELETE FROM github_computers WHERE computer_id = ?', owner.computer)
+      // The trigger allows a token to be restored after the link to the suspended member is gone.
+      if (hash) {
+        this.store.run('UPDATE computers SET token_hash = ?, hello_rev = hello_rev + 1 WHERE id = ?', hash, owner.computer)
+      }
+      return { ...owner, tokenRestored: !!hash }
+    })
+  }
+
   private checkRoom(owner: number, name: string): void {
     const computers = this.computers(owner)
     if (computers.length >= MAX_COMPUTERS) throw new Refused(`You can have up to ${MAX_COMPUTERS} computers.`)
@@ -226,6 +257,43 @@ export class GitHubStore {
       if (!replace && !computer.hash) throw new Refused('This token has already been revoked.')
       if (computer.hash) this.store.revokeToken(computer.storeName)
       return { token: replace ? this.store.issueToken(computer.storeName) : undefined, hadToken: !!computer.hash }
+    })
+  }
+
+  deletableComputer(owner: number, id: number): Computer {
+    const computer = this.computers(owner).find((row) => row.id === id)
+    if (!computer) throw new Refused('That computer is not in your list.')
+    if (computer.hash || computer.suspendedHash) throw new Refused('Revoke this computer’s token before deleting it.')
+    const blockers = this.store.all<{ id: string }>(`SELECT id FROM bots WHERE computer_id = ?
+      AND (connected <> 0 OR slack IS NOT NULL) ORDER BY id`, id)
+    if (blockers.length) {
+      throw new Refused(`Disconnect these bots from Slack before deleting the computer: ${blockers.map((bot) => bot.id).join(', ')}. ` +
+        'Issue a new computer token, use it in Orca to disconnect the bots, then revoke the token. ' +
+        'You can also ask the server administrator to run slack remove <bot-id> for each bot.')
+    }
+    return computer
+  }
+
+  deleteComputer(owner: number, id: number, confirmed: (computer: Computer) => boolean) {
+    return this.store.tx(() => {
+      const computer = this.deletableComputer(owner, id)
+      if (!confirmed(computer)) {
+        throw new Refused('The computer or its token has changed. Check the list again.')
+      }
+      const bots = 'SELECT id FROM bots WHERE computer_id = ?'
+      const botIds = this.store.all<{ id: string }>(bots, id).map((bot) => bot.id)
+      const conversations = `SELECT external_id FROM conversations WHERE bot_id IN (${bots})`
+      for (const table of ['slack_posts', 'replies', 'deliveries', 'prompts']) {
+        this.store.run(`DELETE FROM ${table} WHERE external_id IN (${conversations})`, id)
+      }
+      for (const table of ['conversations', 'slack_inbox', 'slack_presses', 'slack_bot_names']) {
+        this.store.run(`DELETE FROM ${table} WHERE bot_id IN (${bots})`, id)
+      }
+      for (const table of ['bots', 'computer_hosts', 'computer_bot_names', 'computer_token_epochs', 'github_computers']) {
+        this.store.run(`DELETE FROM ${table} WHERE computer_id = ?`, id)
+      }
+      this.store.run('DELETE FROM computers WHERE id = ?', id)
+      return { id, storeName: computer.storeName, botIds }
     })
   }
 
