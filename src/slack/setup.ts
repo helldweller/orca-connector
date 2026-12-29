@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
+import { SecretFile } from '../store/secret-file.js'
 import { Refused, type SlackApp } from '../store/store.js'
 import { slackApi, SlackError } from './api.js'
 import { channelTrouble, isMember, SLACK_API, type SlackTokens } from './bot.js'
@@ -161,12 +161,11 @@ export type PendingApp = {
 }
 type Kept = SlackTokens | { pending: PendingApp }
 
-/**
- * Each bot's tokens, or the app that waits to be installed, in a file only its owner may read. The server and
- * the command line both write it: do so inside a transaction of the database, which keeps the other out.
- */
-export class TokenFile {
-  constructor(private readonly path: string) {}
+/** Each bot's tokens, or the app that waits to be installed. */
+export class TokenFile extends SecretFile {
+  constructor(path: string, keys: readonly Buffer[] = []) {
+    super(path, 'Slack', keys)
+  }
 
   read(): Record<string, SlackTokens> {
     return Object.fromEntries(
@@ -181,12 +180,12 @@ export class TokenFile {
   }
 
   private all(): Record<string, Kept> {
-    if (!existsSync(this.path)) {
+    const text = this.load()
+    if (text === undefined) {
       return {}
     }
-    chmodSync(this.path, 0o600)
     try {
-      return JSON.parse(readFileSync(this.path, 'utf8')) as Record<string, Kept>
+      return JSON.parse(text) as Record<string, Kept>
     } catch {
       // The parser's own words would quote the file.
       throw new Refused(`${this.path} is damaged; delete it and add the bots' Slack apps again`)
@@ -194,10 +193,6 @@ export class TokenFile {
   }
 
   set(botId: string, kept: Kept | undefined): void {
-    const all = { ...this.all(), [botId]: kept }
-    const next = `${this.path}.new`
-    writeFileSync(next, `${JSON.stringify(all, null, 2)}\n`, { mode: 0o600, flush: true })
-    chmodSync(next, 0o600)
-    renameSync(next, this.path)
+    this.save(`${JSON.stringify({ ...this.all(), [botId]: kept }, null, 2)}\n`)
   }
 }

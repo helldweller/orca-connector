@@ -1,5 +1,4 @@
-import { randomBytes } from 'node:crypto'
-import { chmodSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs'
+import { SecretFile } from '../store/secret-file.js'
 import { SlackStore } from '../store/slack-store.js'
 import { Refused, type Store } from '../store/store.js'
 import { GitHubRefusal, OAUTH_TOKEN, type GitHubCredential, type GitHubUser, type Organization } from './client.js'
@@ -38,36 +37,31 @@ type Computer = {
 }
 type OwnedBot = { id: string; computerId: number; slackName: string | null }
 
-/** GitHub access tokens live beside the Slack token file, in their own private file. */
-export class GitHubTokens {
-  constructor(private readonly path: string) {}
+/** Each member's GitHub access token. */
+export class GitHubTokens extends SecretFile {
+  constructor(path: string, keys: readonly Buffer[] = []) {
+    super(path, 'GitHub', keys)
+  }
 
   read(): Record<string, GitHubCredential> {
     try {
-      chmodSync(this.path, 0o600)
-      const tokens: unknown = JSON.parse(readFileSync(this.path, 'utf8'))
+      const text = this.load()
+      if (text === undefined) return {}
+      const tokens: unknown = JSON.parse(text)
       if (!tokens || typeof tokens !== 'object' ||
           Object.entries(tokens).some(([id, credential]) => !/^[1-9]\d*$/.test(id) || !validCredential(credential))) {
         throw new Error()
       }
       return tokens as Record<string, GitHubCredential>
     } catch (error) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') return {}
+      if (error instanceof Refused) throw error
       // Neither a parser error nor a token belongs in the logs.
       throw new Refused('Cannot read the GitHub token file.')
     }
   }
 
-  /** Called inside a database transaction, as with the Slack token file. */
   set(id: number, token: GitHubCredential): void {
-    const tokens = { ...this.read(), [id]: token }
-    const next = `${this.path}.${randomBytes(8).toString('hex')}.new`
-    try {
-      writeFileSync(next, `${JSON.stringify(tokens)}\n`, { flag: 'wx', mode: 0o600, flush: true })
-      renameSync(next, this.path)
-    } finally {
-      rmSync(next, { force: true })
-    }
+    this.save(`${JSON.stringify({ ...this.read(), [id]: token })}\n`)
   }
 }
 

@@ -12,7 +12,7 @@ import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 import { githubSettings, lookupGitHubUser, type GitHubSettings } from '../src/github/client.js'
 import { ComputersPage } from '../src/github/page.js'
-import { GitHubStore, MAX_COMPUTERS, MEMBERSHIP_INTERVAL, RETRY_INTERVAL } from '../src/github/store.js'
+import { GitHubStore, GitHubTokens, MAX_COMPUTERS, MEMBERSHIP_INTERVAL, RETRY_INTERVAL } from '../src/github/store.js'
 import { createConnectorServer } from '../src/host/server.js'
 import { SlackBot } from '../src/slack/bot.js'
 import { SlackConnect } from '../src/slack/connect.js'
@@ -105,7 +105,7 @@ async function setup(
   let time = Date.now()
   const now = () => time
   const log = (event: string, facts: object) => { logs.push(JSON.stringify({ event, ...facts })) }
-  const computersPage = new ComputersPage(store, tokenPath, settings, log, now, github.fetch)
+  const computersPage = new ComputersPage(store, new GitHubTokens(tokenPath), settings, log, now, github.fetch)
   const { server, stop } = createConnectorServer({
     store, publicUrl: () => settings.origin, log, computersPage, connect: makeConnect?.(store, path), now, tickMs: 5, holdMs: 2000
   })

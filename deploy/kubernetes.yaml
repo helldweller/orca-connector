@@ -107,6 +107,13 @@ spec:
             - name: ORCA_CONNECTOR_GITHUB_ORGS
               valueFrom:
                 secretKeyRef: { name: orca-connector-github, key: ORCA_CONNECTOR_GITHUB_ORGS, optional: true }
+            # Optional encryption of the token files. See "Encrypt the tokens" in deploy/README.md.
+            - name: ORCA_CONNECTOR_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef: { name: orca-connector-encryption, key: ORCA_CONNECTOR_ENCRYPTION_KEY, optional: true }
+            - name: ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS
+              valueFrom:
+                secretKeyRef: { name: orca-connector-encryption, key: ORCA_CONNECTOR_ENCRYPTION_KEY_PREVIOUS, optional: true }
             - name: ORCA_CONNECTOR_METRICS_PORT
               value: "9464"
             - name: SQLITE_TMPDIR

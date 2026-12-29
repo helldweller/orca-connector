@@ -6,7 +6,7 @@ import { Refused, type Store } from '../store/store.js'
 import {
   COMPUTERS_PATH, GITHUB_CALLBACK, GitHubOAuth, GitHubRefusal, type GitHubSettings, type GitHubUser, type Membership
 } from './client.js'
-import { COMPUTER_NAME, GitHubStore, GitHubTokens, UNCONFIRMED_MS, WARNING_MS, type Member } from './store.js'
+import { COMPUTER_NAME, GitHubStore, UNCONFIRMED_MS, WARNING_MS, type GitHubTokens, type Member } from './store.js'
 
 const FLOW_MS = 10 * 60_000
 const SESSION_MS = 8 * 60 * 60_000
@@ -98,7 +98,6 @@ const organizations = (answer?: Membership) =>
 export class ComputersPage {
   private readonly oauth: GitHubOAuth
   private readonly accounts: GitHubStore
-  private readonly tokens: GitHubTokens
   /** Seals a sign-in under way into its browser's cookie, so that strangers fill nothing here. */
   private readonly flowKey = randomBytes(32)
   private readonly sessions = new Map<string, Session>()
@@ -113,14 +112,13 @@ export class ComputersPage {
 
   constructor(
     store: Store,
-    tokenPath: string,
+    private readonly tokens: GitHubTokens,
     private readonly settings: GitHubSettings,
     private readonly log: Log,
     private readonly now = Date.now,
     request = fetch
   ) {
     this.accounts = new GitHubStore(store)
-    this.tokens = new GitHubTokens(tokenPath)
     this.tokens.read()
     this.oauth = new GitHubOAuth(settings, request, this.abort.signal)
     this.secure = settings.origin.startsWith('https:')
