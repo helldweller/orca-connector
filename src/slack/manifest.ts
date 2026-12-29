@@ -9,6 +9,7 @@ const FILE = new URL('../../../slack-manifest.yaml', import.meta.url)
 const MAX_APP_NAME = 35
 const MAX_BOT_NAME = 80
 const MAX_SLACK_USERNAME = 21
+const MAX_DESCRIPTION = 140
 
 const CYRILLIC: Readonly<Record<string, string>> = {
   а: 'a', б: 'b', в: 'v', г: 'g', д: 'd', е: 'e', ё: 'yo', ж: 'zh', з: 'z', и: 'i', й: 'y',
@@ -65,11 +66,15 @@ export function slackBotName(name: string): string {
 const hasSlackUsername = (name: string): boolean => /[a-z0-9]/i.test(name.slice(0, MAX_SLACK_USERNAME))
 
 /** A bot's name on one line, without characters nobody sees, cut between characters. */
-export function shortName(name: string, max: number): string {
-  const line = name
+export const shortName = (name: string, max: number): string => cut(oneLine(name), max) || 'Orca bot'
+
+const oneLine = (text: string): string =>
+  text
     .replace(/[\p{Cc}\s]+/gu, ' ')
     .replace(/[\p{Cf}\p{Cs}\p{Co}\p{Cn}]/gu, '')
     .trim()
+
+function cut(line: string, max: number): string {
   let short = ''
   for (const character of line) {
     if (short.length + character.length > max) {
@@ -77,8 +82,43 @@ export function shortName(name: string, max: number): string {
     }
     short += character
   }
-  return short.trim() || 'Orca bot'
+  return short.trim()
 }
+
+/** Whose a bot is and what for, as its app's short description. Only the purpose is cut. '' without a name. */
+export function appDescription(owner: string, purpose = ''): string {
+  const name = cut(plainLine(owner), MAX_BOT_NAME)
+  if (!name) {
+    return ''
+  }
+  const what = plainLine(purpose)
+  const label = /\p{Script=Cyrillic}/u.test(what || name) ? 'Владелец' : 'Owner'
+  const whose = `${label}: ${name}${/[.!?]$/.test(name) ? '' : '.'}`
+  const room = MAX_DESCRIPTION - whose.length - 1
+  if (what.length <= room) {
+    return `${whose} ${what}`.trim()
+  }
+  const end = what.lastIndexOf(' ', room - 1)
+  // A word longer than all the room there is gets cut inside.
+  const words = end > 0 ? what.slice(0, end) : cut(what, room - 1)
+  return `${whose} ${words.replace(/[\s.,;:(–—-]+$/u, '')}…`
+}
+
+/** Slack escapes these three in most texts it gives back. */
+export const unescaped = (text: string): string =>
+  text.replaceAll('&lt;', '<').replaceAll('&gt;', '>').replaceAll('&amp;', '&')
+
+/** Words alone: no mentions, links, Markdown or characters nobody sees. */
+const plainLine = (text: string): string =>
+  oneLine(
+    unescaped(text)
+      .replace(/<[@!#][^<>|]*(?:\|([^<>]*))?>/g, '$1')
+      .replace(/<([^<>|\s]+)\|([^<>]*)>/g, '$2')
+      .replace(/!?\[([^[\]]*)\]\([^()\s]*\)/g, '$1')
+      .replace(/^\s*(?:#{1,6}|[-+*>•])\s+/gm, '')
+      .replace(/[*~`<>]|(?<![\p{L}\p{N}])[@_]+|_+(?![\p{L}\p{N}_])/gu, '')
+      .replace(/\p{Default_Ignorable_Code_Point}/gu, '')
+  )
 
 // ponytail: only what that file is made of, which is groups, lists of words, single values and comments.
 // Anything else stops the server at its start. Take a YAML package if the file ever needs more.

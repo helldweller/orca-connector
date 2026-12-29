@@ -204,6 +204,8 @@ export class Database {
       // A name can be set before the bot is registered. Older versions ignore this table.
       this.db.exec(`CREATE TABLE IF NOT EXISTS slack_bot_names (bot_id TEXT PRIMARY KEY, name TEXT NOT NULL) STRICT`)
       this.db.exec(`CREATE TABLE IF NOT EXISTS slack_app_icons (app_id TEXT PRIMARY KEY, version TEXT NOT NULL) STRICT`)
+      // What this server wrote there itself, so that it never replaces what a person wrote.
+      this.db.exec(`CREATE TABLE IF NOT EXISTS slack_app_descriptions (app_id TEXT PRIMARY KEY, texts TEXT NOT NULL) STRICT`)
       // Which computer said the last hello, as [hostName, platform, runtime], the ids of all its bots, and the
       // hash of the token it used: another token there now means another computer may take its place. Older
       // versions ignore this table. host is '' for a computer that hasn't said hello to this version yet.

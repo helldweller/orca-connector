@@ -48,7 +48,10 @@ const STOP_GRACE_MS = 3_000
 // Refused computers whose refusal is kept, the latest ones.
 const MAX_IN_USE = 100
 
-const HelloBot = ConnectorBotSchema.pick({ id: true, agent: true, members: true }).extend({ name: z.string().catch('') })
+const HelloBot = ConnectorBotSchema.pick({ id: true, agent: true, members: true }).extend({
+  name: z.string().catch(''),
+  botPurpose: ConnectorBotSchema.shape.botPurpose.catch(undefined)
+})
 const Poll = z.object({ v: z.literal(1), helloRev: SequenceSchema })
 const Acks = Poll.extend({ acks: z.array(z.unknown()) })
 const Ack = ConnectorAcksRequestSchema.shape.acks.element
@@ -497,7 +500,7 @@ export function createConnectorServer(options: ConnectorServerOptions): {
     stop: () =>
       new Promise((resolve) => {
         stopping = true
-        connect?.stopIcons()
+        connect?.stop()
         server.close(() => resolve())
         server.closeIdleConnections()
         setTimeout(() => server.closeAllConnections(), STOP_GRACE_MS).unref()

@@ -8,10 +8,10 @@ import { ConnectorBotSlackAppRequestSchema } from '../contract/slack-bot-message
 import { CALLBACK_PATH, INVALID, NO_CONTENT, refusal, UNKNOWN_BOT, type Answer, type Log } from '../host/server.js'
 import { SlackStore } from '../store/slack-store.js'
 import { Refused, TEST_TEAM_ID, type Bot, type Store } from '../store/store.js'
-import { slackApi, SlackError } from './api.js'
+import { slackApi, SlackError, type SlackCall } from './api.js'
 import type { AvatarUpload } from './avatar.js'
-import { SLACK_API, type SlackTokens } from './bot.js'
-import { readManifest, shortName, slackBotName } from './manifest.js'
+import { namesOf, SLACK_API, type SlackTokens } from './bot.js'
+import { appDescription, readManifest, shortName, slackBotName, unescaped } from './manifest.js'
 import { checkTokens, type PendingApp, type TokenFile } from './setup.js'
 
 const GRANTS = '/v1/connector/slack/grants'
@@ -29,7 +29,9 @@ const MADE_IN_PART = new Set([
 ])
 const MAX_REFUSAL = 480
 const SET_ICON = 'apps.icon.set'
-const MAX_ICON_ATTEMPTS = 3
+const MAX_ATTEMPTS = 3
+// How long an owner's name is taken as read.
+const NAME_KNOWN_MS = 60 * 60_000
 
 const GrantRequest = z.object({ v: z.literal(1), refreshToken: z.string().trim().max(2048).regex(/^xoxe-[\w.-]+$/) })
 const Rotated = z.object({
@@ -42,6 +44,9 @@ const MadeApp = z.object({
   app_token: z.string().startsWith('xapp-'),
   credentials: z.object({ client_id: z.string().min(1), client_secret: z.string().min(1) })
 })
+const Exported = z.object({
+  manifest: z.looseObject({ display_information: z.looseObject({ description: z.string().nullish() }) })
+})
 const Installed = z.object({
   access_token: z.string().startsWith('xoxb-'),
   app_id: z.string(),
@@ -49,12 +54,39 @@ const Installed = z.object({
   authed_user: z.object({ id: z.string() })
 })
 
-type ListedBot = Pick<ConnectorBot, 'id' | 'agent' | 'members' | 'name'>
+type ListedBot = Pick<ConnectorBot, 'id' | 'agent' | 'members' | 'name' | 'botPurpose'>
 type Page = { status: number; html: string }
-type Grant = { computer: number; epoch: number; token: string; userId: string; until: number }
+type Grant = {
+  computer: number
+  teamId: string
+  epoch: number
+  token: string
+  userId: string
+  until: number
+  /** By bot. */
+  descriptions: Map<string, Description>
+}
 const TOKEN_CHANGED = refusal(401, 'invalid_token')
-/** `attempts` were made with `grant`; null: none was live at the last look. */
+/** `attempts` were made with `grant`, and none is left once one worked; null: none was live at the last look. */
 type Avatar = AvatarUpload & { computer: number; attempts: number; grant?: Grant | null }
+/** What was done with a grant about a bot's description, so that a hello that changes nothing asks Slack nothing. */
+type Description = {
+  /** What it is made from, all but the owner's name. */
+  from: string
+  at: number
+  attempts: number
+  text?: string
+  /** What an earlier look at the name led to. Slack was asked about that text already. */
+  before?: string | undefined
+}
+/** What a workspace takes one at a time. */
+type Queue = { busy: boolean; pausedUntil: number }
+type Step = {
+  botId: string
+  grant: Grant
+  tried: { attempts: number }
+  run: (call: SlackCall, signal: AbortSignal) => Promise<void>
+}
 
 export type SlackConnectOptions = {
   store: Store
@@ -66,8 +98,9 @@ export type SlackConnectOptions = {
   stopBot: (botId: string) => Promise<void>
   apiUrl?: string
   now?: () => number
-  /** How long an icon waits after a call that may not have reached Slack. */
-  iconRetryMs?: number
+  /** How long icons and descriptions wait after a call that may not have reached Slack, and descriptions
+   *  after each update: Slack takes about one a minute with a configuration token. */
+  pauseMs?: number
 }
 
 export class SlackConnect {
@@ -75,13 +108,15 @@ export class SlackConnect {
   private readonly slack: SlackStore
   private readonly apiUrl: string
   private readonly now: () => number
+  private readonly pauseMs: number
   /** By computer and workspace. In memory only: a restart asks the owner for a token again. */
   private readonly grants = new Map<string, Grant>()
   /** Each bot's last picture, also once it is set: the bot may get another app. In memory only. */
   private readonly avatars = new Map<string, Avatar>()
-  /** By workspace, which takes one icon at a time. */
-  private readonly icons = new Map<string, { busy: boolean; pausedUntil: number }>()
-  private readonly iconStop = new AbortController()
+  /** By workspace. */
+  private readonly icons = new Map<string, Queue>()
+  private readonly descriptions = new Map<string, Queue>()
+  private readonly stopping = new AbortController()
   private readonly lists = new Map<number, readonly ListedBot[]>()
   /** The last step under way for a bot; the next one waits for it. */
   private readonly turns = new Map<string, Promise<unknown>>()
@@ -94,6 +129,7 @@ export class SlackConnect {
     this.slack = new SlackStore(options.store)
     this.apiUrl = options.apiUrl ?? SLACK_API
     this.now = options.now ?? Date.now
+    this.pauseMs = options.pauseMs ?? 60_000
   }
 
   /** The bots of a computer's last hello. Every computer says one after this server starts. */
@@ -102,6 +138,11 @@ export class SlackConnect {
     for (const [botId, avatar] of this.avatars) {
       if (avatar.computer === computer && !bots.some(({ id }) => id === botId)) {
         this.avatars.delete(botId)
+      }
+    }
+    for (const grant of this.grants.values()) {
+      if (grant.computer === computer) {
+        void this.setDescriptions(grant.teamId)
       }
     }
   }
@@ -124,71 +165,81 @@ export class SlackConnect {
   /** Orca sends a picture once, so the app a bot has from now on gets the last one. */
   connected(computer: number, botId: string): void {
     const bot = this.options.store.botOf(computer, botId)
+    if (bot?.slack) {
+      void this.setDescriptions(bot.slack.teamId)
+    }
     const avatar = this.avatars.get(botId)
     if (bot && avatar?.computer === computer) {
       this.setAvatar(computer, bot, avatar)
     }
   }
 
-  stopIcons(): void {
-    this.iconStop.abort()
+  stop(): void {
+    this.stopping.abort()
   }
 
-  private async setIcons(teamId: string): Promise<void> {
-    const { signal } = this.iconStop
-    const icons = this.icons.get(teamId) ?? { busy: false, pausedUntil: 0 }
-    this.icons.set(teamId, icons)
-    if (icons.busy) {
+  private setIcons(teamId: string): Promise<void> {
+    return this.work('slack-icon-error', this.icons, teamId, () => this.nextIcon(teamId))
+  }
+
+  private setDescriptions(teamId: string): Promise<void> {
+    return this.work('slack-description-error', this.descriptions, teamId, (queue) => this.nextDescription(teamId, queue))
+  }
+
+  /** Does what is left to do in a workspace, unless that is under way. */
+  private async work(
+    failed: string,
+    queues: Map<string, Queue>,
+    teamId: string,
+    next: (queue: Queue) => Step | undefined
+  ): Promise<void> {
+    const { signal } = this.stopping
+    const queue = queues.get(teamId) ?? { busy: false, pausedUntil: 0 }
+    queues.set(teamId, queue)
+    if (queue.busy) {
       return
     }
-    const { log, iconRetryMs = 60_000 } = this.options
-    icons.busy = true
+    const { log } = this.options
+    queue.busy = true
     try {
-      for (let next; !signal.aborted && (next = this.nextIcon(teamId)); ) {
-        const pause = icons.pausedUntil - performance.now()
+      for (let step; !signal.aborted && (step = next(queue)); ) {
+        const pause = queue.pausedUntil - performance.now()
         if (pause > 0) {
           await sleep(pause, undefined, { signal, ref: false })
           continue
         }
-        const { botId, appId, avatar, grant } = next
-        const form = new FormData()
-        form.set('app_id', appId)
-        form.set('file', new Blob([avatar.png], { type: 'image/png' }), 'avatar.png')
-        // Until Slack answers, the app may have either picture.
-        this.slack.setIconVersion(appId, '')
+        const { botId, grant, tried, run } = step
         try {
-          avatar.attempts++
-          await slackApi(grant.token, { url: this.apiUrl, signal })(SET_ICON, form)
-          if (signal.aborted) return
-          if (this.options.store.tokenEpoch(grant.computer) !== grant.epoch) continue
-          this.slack.setIconVersion(appId, avatar.version)
-          log('slack-icon-set', { computer: avatar.computer, bot: botId, app: appId })
+          tried.attempts++
+          await run(slackApi(grant.token, { url: this.apiUrl, signal }), signal)
+          tried.attempts = MAX_ATTEMPTS
         } catch (error) {
           if (signal.aborted) return
           if (!(error instanceof SlackError)) throw error
           log('slack-error', { bot: botId, ...error.facts })
           if (error.unsure || error.retryMs) {
-            icons.pausedUntil = performance.now() + (error.retryMs || iconRetryMs)
+            queue.pausedUntil = performance.now() + (error.retryMs || this.pauseMs)
           } else {
             // The same call would be refused again. The next grant may do better.
-            avatar.attempts = MAX_ICON_ATTEMPTS
+            tried.attempts = MAX_ATTEMPTS
           }
-          // Any other refusal says nothing about whether the grant can make apps.
-          const key = `${avatar.computer}:${teamId}`
-          if ((error.code === 'token_expired' || error.code === 'token_revoked') && this.grants.get(key) === grant) {
+          // Any other refusal says nothing about whether the grant can make apps, and a name is read with the bot's token.
+          const key = `${grant.computer}:${teamId}`
+          const expired = error.code === 'token_expired' || error.code === 'token_revoked'
+          if (expired && error.method.startsWith('apps.') && this.grants.get(key) === grant) {
             this.grants.delete(key)
           }
         }
       }
     } catch {
-      if (!signal.aborted) log('slack-icon-error', { team: teamId })
+      if (!signal.aborted) log(failed, { team: teamId })
     } finally {
-      icons.busy = false
+      queue.busy = false
     }
   }
 
   /** A picture its bot's app in this workspace lacks, with a grant that may still set it. */
-  private nextIcon(teamId: string) {
+  private nextIcon(teamId: string): Step | undefined {
     const { store, log } = this.options
     for (const [botId, avatar] of this.avatars) {
       const { computer, version } = avatar
@@ -204,11 +255,99 @@ export class SlackConnect {
           log('slack-icon-waiting', { computer, bot: botId, team: teamId, reason: 'no_live_configuration_token' })
         }
       }
-      if (grant && avatar.attempts < MAX_ICON_ATTEMPTS) {
-        return { botId, appId: bot.slack.appId, avatar, grant }
+      if (grant && avatar.attempts < MAX_ATTEMPTS) {
+        const { appId } = bot.slack
+        return { botId, grant, tried: avatar, run: (call, signal) => this.setIcon(call, signal, grant, botId, appId, avatar) }
       }
     }
     return undefined
+  }
+
+  private async setIcon(
+    call: SlackCall,
+    signal: AbortSignal,
+    grant: Grant,
+    botId: string,
+    appId: string,
+    avatar: Avatar
+  ): Promise<void> {
+    const form = new FormData()
+    form.set('app_id', appId)
+    form.set('file', new Blob([avatar.png], { type: 'image/png' }), 'avatar.png')
+    // Until Slack answers, the app may have either picture.
+    this.slack.setIconVersion(appId, '')
+    await call(SET_ICON, form)
+    if (signal.aborted || this.options.store.tokenEpoch(grant.computer) !== grant.epoch) return
+    this.slack.setIconVersion(appId, avatar.version)
+    this.options.log('slack-icon-set', { computer: avatar.computer, bot: botId, app: appId })
+  }
+
+  /** A bot whose description wasn't seen to with this grant, or was made from something else. */
+  private nextDescription(teamId: string, queue: Queue): Step | undefined {
+    for (const { computer } of this.grants.values()) {
+      const grant = this.grantOf(computer, teamId)
+      for (const { id: botId, botPurpose } of (grant && this.lists.get(computer)) ?? []) {
+        const bot = this.options.store.botOf(computer, botId)
+        if (!grant || !bot?.connected || bot.slack?.teamId !== teamId) {
+          continue
+        }
+        const { appId } = bot.slack
+        const from = JSON.stringify([appId, bot.owner, botPurpose])
+        const last = grant.descriptions.get(botId)
+        let tried = last
+        if (tried?.from !== from || this.now() - tried.at >= NAME_KNOWN_MS) {
+          tried = { from, at: this.now(), attempts: 0, before: last?.from === from ? last.text : undefined }
+          grant.descriptions.set(botId, tried)
+        }
+        if (tried.attempts < MAX_ATTEMPTS) {
+          const facts = { botId, appId, owner: bot.owner, purpose: botPurpose, tried }
+          return { botId, grant, tried, run: (call, signal) => this.setDescription(call, signal, grant, queue, facts) }
+        }
+      }
+    }
+    return undefined
+  }
+
+  /** Writes whose a bot is and what for into its app's manifest, unless a person wrote something there. */
+  private async setDescription(
+    call: SlackCall,
+    signal: AbortSignal,
+    grant: Grant,
+    queue: Queue,
+    bot: { botId: string; appId: string; owner: string; purpose: string | undefined; tried: Description }
+  ): Promise<void> {
+    const { store, tokenFile, log } = this.options
+    const { computer, teamId } = grant
+    const { botId, appId, owner, purpose, tried } = bot
+    const over = () =>
+      signal.aborted || this.grantOf(computer, teamId) !== grant || store.botOf(computer, botId)?.slack?.appId !== appId
+    const tokens = tokenFile.read()[botId]
+    if (!tokens) return
+    const { user } = await slackApi(tokens.bot, { url: this.apiUrl, signal })('users.info', { user: owner })
+    const text = appDescription(namesOf(user ?? {})[0] ?? '', purpose)
+    if (!text || over()) return
+    tried.text = text
+    const ours = this.slack.descriptions(appId)
+    if (text === tried.before || (ours.length === 1 && ours[0] === text)) return
+    const exported = Exported.safeParse(await call('apps.manifest.export', { app_id: appId }))
+    if (!exported.success) {
+      throw new SlackError('apps.manifest.export', 'unreadable', false)
+    }
+    if (over()) return
+    const { manifest } = exported.data
+    const { display_information: display } = manifest
+    const there = unescaped(display.description ?? '').trim()
+    if (there !== text) {
+      if (there && !ours.includes(there)) return
+      // Until Slack answers, the app may have either one.
+      this.slack.setDescriptions(appId, [there, text])
+      queue.pausedUntil = performance.now() + this.pauseMs
+      const changed = { ...manifest, display_information: { ...display, description: text } }
+      await call('apps.manifest.update', { app_id: appId, manifest: JSON.stringify(changed) })
+      if (signal.aborted) return
+      log('slack-description-set', { computer, bot: botId, app: appId })
+    }
+    this.slack.setDescriptions(appId, [text])
   }
 
   /**
@@ -312,10 +451,11 @@ export class SlackConnect {
       const key = `${computer}:${teamId}`
       if (this.options.store.tokenEpoch(computer) !== epoch) return TOKEN_CHANGED
       const until = this.now() + GRANT_MS
-      this.grants.set(key, { computer, epoch, token, userId, until })
+      this.grants.set(key, { computer, teamId, epoch, token, userId, until, descriptions: new Map() })
       setTimeout(() => this.grants.get(key)?.until === until && this.grants.delete(key), GRANT_MS).unref()
       log('slack-grant', { computer, team: teamId })
       void this.setIcons(teamId)
+      void this.setDescriptions(teamId)
       return { status: 200, body: { teamId } }
     } catch (error) {
       if (error instanceof SlackError && (error.badToken || error.code === 'invalid_refresh_token')) {

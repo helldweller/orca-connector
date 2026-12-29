@@ -441,6 +441,10 @@ the app's settings under **Tools & settings → Manage apps** in Slack and edit 
 Run `orca-connector slack name <bot-id> Researcher` on the connector host to set the name for the next
 Slack app Orca creates for that bot.
 
+**App description.** The bot's profile in Slack shows whose it is and, if your Orca sends it, what it is for:
+`Owner: Jane Doe. Reviews pull requests.` The connector writes this right after the install and updates it, also
+in apps made earlier, while it has the workspace's configuration token; a description somebody wrote in Slack stays.
+
 **App icon.** Orca sends the bot's uploaded picture or drawn mascot, and the connector sets it as the
 Slack app icon in the background with the workspace's configuration token. The connector keeps each bot's
 last picture in memory. A bot you disconnect from Slack and connect again gets a new app, and that app
